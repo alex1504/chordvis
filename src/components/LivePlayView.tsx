@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronLeft,
+  ChevronRight,
   Disc,
   Download,
   Headphones,
@@ -7,6 +9,8 @@ import {
   Layers,
   Mic,
   Music2,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
   RefreshCw,
@@ -107,6 +111,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     structuredClone(VISUALIZER_PRESETS[0].config)
   );
   const [rightTab, setRightTab] = useState<'loop' | 'visual'>('loop');
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
 
   // Hardware WebMIDI & input state
   const [midiStatus, setMidiStatus] = useState<'idle' | 'ready' | 'unsupported' | 'denied'>('idle');
@@ -1266,8 +1271,8 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
         }
       />
 
-      {/* Main Split Workspace: Stage + Loop/Settings Sidebar */}
-      <div className="flex-1 flex flex-col lg:flex-row min-h-0">
+      {/* Main Split Workspace: Stage + Collapsible Loop/Settings Sidebar */}
+      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-x-hidden">
         {/* Left: Live Input Telemetry Strip + Interactive Particle Stage */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
           {/* Compact Hardware & Chord Readout Toolbar */}
@@ -1416,6 +1421,34 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
               >
                 {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
+
+              {/* Right Panel Collapse / Expand Toggle */}
+              <button
+                type="button"
+                onClick={() => setRightPanelCollapsed((v) => !v)}
+                className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors shrink-0 ${
+                  rightPanelCollapsed
+                    ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
+                    : 'border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06]'
+                }`}
+                title={
+                  rightPanelCollapsed
+                    ? L('展开右侧操作面板', 'Expand right control panel')
+                    : L('向右折叠操作面板', 'Collapse right control panel')
+                }
+                aria-label={
+                  rightPanelCollapsed
+                    ? L('展开右侧操作面板', 'Expand right control panel')
+                    : L('向右折叠操作面板', 'Collapse right control panel')
+                }
+                aria-expanded={!rightPanelCollapsed}
+              >
+                {rightPanelCollapsed ? (
+                  <PanelRightOpen className="w-3.5 h-3.5" />
+                ) : (
+                  <PanelRightClose className="w-3.5 h-3.5" />
+                )}
+              </button>
             </div>
           </div>
 
@@ -1509,8 +1542,51 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           </div>
         </div>
 
-        {/* Right Dock: Loop Station & Live Visual Settings */}
-        <aside className="w-full lg:w-[360px] bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col shrink-0">
+        {/* Docked Right-Edge Collapse / Expand Pull Tab (Desktop) */}
+        <button
+          type="button"
+          onClick={() => setRightPanelCollapsed((v) => !v)}
+          style={{ right: rightPanelCollapsed ? 0 : 360 }}
+          className={`hidden lg:flex items-center justify-center absolute top-1/2 -translate-y-1/2 z-30 h-14 rounded-l-xl border border-r-0 backdrop-blur-md shadow-lg transition-[right,background-color,border-color,color,width] duration-300 ease-out group ${
+            rightPanelCollapsed
+              ? 'w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
+              : 'w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
+          }`}
+          title={
+            rightPanelCollapsed
+              ? L('展开右侧操作面板', 'Expand right control panel')
+              : L('向右折叠操作面板', 'Collapse right control panel')
+          }
+          aria-label={
+            rightPanelCollapsed
+              ? L('展开右侧操作面板', 'Expand right control panel')
+              : L('向右折叠操作面板', 'Collapse right control panel')
+          }
+          aria-expanded={!rightPanelCollapsed}
+        >
+          {rightPanelCollapsed ? (
+            <ChevronLeft className="w-4 h-4 transition-transform group-hover:-translate-x-0.5" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+          )}
+        </button>
+
+        {/* Right Dock: Loop Station & Live Visual Settings (Smooth Rightward Collapse / Expand) */}
+        <div
+          className={`shrink-0 transition-[width] duration-300 ease-out ${
+            rightPanelCollapsed
+              ? 'hidden lg:block lg:w-0 overflow-hidden'
+              : 'w-full lg:w-[360px] overflow-visible'
+          }`}
+        >
+        <aside
+          aria-hidden={rightPanelCollapsed}
+          className={`w-full lg:w-[360px] h-full bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
+            rightPanelCollapsed
+              ? 'lg:translate-x-full lg:opacity-0 lg:pointer-events-none'
+              : 'translate-x-0 opacity-100'
+          }`}
+        >
           {/* Inspector Tabs */}
           <div className="grid grid-cols-2 border-b border-white/[0.08] shrink-0">
             <button
@@ -2703,6 +2779,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
             )}
           </div>
         </aside>
+        </div>
       </div>
 
       {/* Unsaved Recording Leave Guard Modal */}

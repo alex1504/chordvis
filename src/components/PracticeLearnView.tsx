@@ -3,8 +3,12 @@ import {
   Award,
   BookmarkPlus,
   Check,
+  ChevronLeft,
+  ChevronRight,
   FileUp,
   Keyboard,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
   RefreshCw,
@@ -303,8 +307,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     };
   });
 
-  // Right inspector tab
+  // Right inspector tab & collapse state
   const [rightTab, setRightTab] = useState<'mode' | 'loop' | 'device'>('mode');
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
   const [projectActionNotice, setProjectActionNotice] = useState<{ cn: string; en: string } | null>(
     null
   );
@@ -1466,11 +1471,39 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               }
             }}
           />
+
+          {/* Right Panel Collapse / Expand Toggle */}
+          <button
+            type="button"
+            onClick={() => setRightPanelCollapsed((v) => !v)}
+            className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors shrink-0 ${
+              rightPanelCollapsed
+                ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
+                : 'border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06]'
+            }`}
+            title={
+              rightPanelCollapsed
+                ? L('展开右侧操作面板', 'Expand right control panel')
+                : L('向右折叠操作面板', 'Collapse right control panel')
+            }
+            aria-label={
+              rightPanelCollapsed
+                ? L('展开右侧操作面板', 'Expand right control panel')
+                : L('向右折叠操作面板', 'Collapse right control panel')
+            }
+            aria-expanded={!rightPanelCollapsed}
+          >
+            {rightPanelCollapsed ? (
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRightClose className="w-3.5 h-3.5" />
+            )}
+          </button>
         </div>
       </div>
 
       {/* Main Content Split */}
-      <div className="flex-1 flex flex-col lg:flex-row min-h-0">
+      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-x-hidden">
         {/* Left: Practice Status HUD + Stage + Timeline */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
           {practiceMode === 'intervals' || practiceMode === 'sight-reading' ? (
@@ -1878,8 +1911,51 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           )}
         </div>
 
-        {/* Right Panel: 3-Tab Practice Control Dock */}
-        <aside className="w-full lg:w-[360px] bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col shrink-0">
+        {/* Docked Right-Edge Collapse / Expand Pull Tab (Desktop) */}
+        <button
+          type="button"
+          onClick={() => setRightPanelCollapsed((v) => !v)}
+          style={{ right: rightPanelCollapsed ? 0 : 360 }}
+          className={`hidden lg:flex items-center justify-center absolute top-1/2 -translate-y-1/2 z-30 h-14 rounded-l-xl border border-r-0 backdrop-blur-md shadow-lg transition-[right,background-color,border-color,color,width] duration-300 ease-out group ${
+            rightPanelCollapsed
+              ? 'w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
+              : 'w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
+          }`}
+          title={
+            rightPanelCollapsed
+              ? L('展开右侧操作面板', 'Expand right control panel')
+              : L('向右折叠操作面板', 'Collapse right control panel')
+          }
+          aria-label={
+            rightPanelCollapsed
+              ? L('展开右侧操作面板', 'Expand right control panel')
+              : L('向右折叠操作面板', 'Collapse right control panel')
+          }
+          aria-expanded={!rightPanelCollapsed}
+        >
+          {rightPanelCollapsed ? (
+            <ChevronLeft className="w-4 h-4 transition-transform group-hover:-translate-x-0.5" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+          )}
+        </button>
+
+        {/* Right Panel: 3-Tab Practice Control Dock (Smooth Rightward Collapse / Expand) */}
+        <div
+          className={`shrink-0 transition-[width] duration-300 ease-out ${
+            rightPanelCollapsed
+              ? 'hidden lg:block lg:w-0 overflow-hidden'
+              : 'w-full lg:w-[360px] overflow-visible'
+          }`}
+        >
+        <aside
+          aria-hidden={rightPanelCollapsed}
+          className={`w-full lg:w-[360px] h-full bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
+            rightPanelCollapsed
+              ? 'lg:translate-x-full lg:opacity-0 lg:pointer-events-none'
+              : 'translate-x-0 opacity-100'
+          }`}
+        >
           {/* 3 Clean Practice Tabs */}
           <div className="grid grid-cols-3 border-b border-white/[0.08] shrink-0">
             {(
@@ -3354,6 +3430,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             )}
           </div>
         </aside>
+        </div>
       </div>
     </div>
   );

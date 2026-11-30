@@ -1,5 +1,7 @@
 # Chordvis MIDI Studio
 
+English | [简体中文](./README.zh-CN.md)
+
 **A browser-native MIDI piano visualizer, teaching studio, and 4K MP4 exporter.** Drop a `.mid` file—or plug in a USB MIDI keyboard—to drive 21 particle and score engines, display real-time chords, grand staff, and dual-line Jianpu notation, practice with wait-mode and adaptive sight-reading drills, and render frame-accurate MP4 videos up to 4K 60fps.
 
 Everything runs 100% locally in one browser tab. No install, no upload, no server, no watermark.
@@ -14,7 +16,7 @@ Everything runs 100% locally in one browser tab. No install, no upload, no serve
 - **21 visual engines, 65 curated presets** across four categories (*Teaching*, *Stage*, *Ambient*, *Cosmic*)—including Pure Teaching Mode, Waterfall, Mirror, Radial, Aurora, Fountain, Constellation, Orbit, Scroll, Tunnel, Cascade, Ripple, Prism, Strings, Lightning, Spectrum, Kaleidoscope, Fireworks, Vortex, Ribbon, and Laser Stage.
 - **88 / 76 / 61-key or Auto-fit piano keyboard** with adjustable height ratio, four note styles (`solid-glow`, `hollow-neon`, `capsule`, `led-bar`), four color modes (`dual-hand`, `pitch-spectrum`, `monochrome-glow`, `velocity-heat`), and five particle shapes with full physics controls.
 - **Zero-banding stage backgrounds**—defaults to `pure-solid` for crisp dark output under H.264 compression, with optional dithered `smooth-glow` and `horizon-wash` ambience.
-- **WYSIWYG stage aspect ratios** (`16:9`, `9:16`, `1:1`, `auto`), A–B clip brackets, cinema preview mode, undo/redo history, and portable JSON preset import/export.
+- **WYSIWYG stage aspect ratios** (`16:9`, `9:16`, `1:1`, `auto`), smooth rightward collapsible inspector panel, A–B clip brackets, undo/redo history, and portable JSON preset import/export.
 
 **Teaching Mode & Score Notation**
 - **Draggable, resizable canvas widgets** for:
@@ -93,7 +95,7 @@ npm run build      # static bundle + bilingual SEO pages → dist/
 | `0` / `Home` | Jump to beginning |
 | `[` / `]` | Set A / B clip start & end points |
 | `M` | Toggle mute |
-| `F` | Toggle cinema preview (hide inspector) |
+| `F` | Collapse / expand right inspector panel |
 | `H` | Toggle teaching widget drag/resize handles |
 | `Alt + Drag` | Temporarily disable widget snap alignment |
 | `Ctrl/⌘ + Z` · `Shift + Z` | Undo / redo parameter changes |
@@ -123,20 +125,23 @@ src/
 ├── components/
 │   ├── GalleryView.tsx       # Landing stage, quick actions, local project library
 │   ├── PresetGalleryView.tsx # 21-family / 65-variant live-preview style gallery
-│   ├── StudioEditorView.tsx  # Main MIDI studio, inspector, timeline, undo/redo, A-B clips
+│   ├── StudioEditorView.tsx  # Main MIDI studio, collapsible inspector, timeline, undo/redo, A-B clips
 │   ├── VisualizerCanvas.tsx  # Real-time 2D Canvas loop + rAF-coalesced ResizeObserver
+│   ├── InstrumentSelector.tsx# 13-voice HD sampled & synthesized instrument picker
 │   ├── StageScoreOverlays.tsx / TeachingScoreStage.tsx / TeachingWidgetHandles.tsx
 │   ├── LivePlayView.tsx      # USB MIDI live stage, loop station, MIDI + audio recorder
 │   ├── PracticeLearnView.tsx # Wait/Flow/Watch/Sheet song practice & drill hub
 │   ├── DrillPracticeStage.tsx# Zero-particle sight-reading & interval drill canvas
+│   ├── StudioLoadingScreen.tsx # Piano-waterfall animated loading screen
 │   └── ExportModal.tsx       # 720p–4K, 30/60fps, aspect ratio, audio mix & progress UI
 └── lib/
     ├── visualizerEngine.ts   # 21-mode 2D Canvas engine, particles, keyboard & key labels
     ├── stageWidgetsCanvas.ts # Shared Canvas renderer for Chord, Staff & dual-line Jianpu
     ├── scoreNotation.ts      # Chord detection, key signatures, staff spelling & Jianpu engine
+    ├── instruments.ts        # 13-instrument registry, lazy HD sample loader & decoded buffer cache
     ├── presets.ts / presetI18n.ts
     ├── midiParser.ts / midiWriter.ts / midiInput.ts
-    ├── audioEngine.ts        # Polyphonic Web Audio piano synth & offline audio renderer
+    ├── audioEngine.ts        # 13-voice Web Audio sampler/synth & zero-node offline PCM renderer
     ├── hardwareAudioRecorder.ts
     ├── mp4Exporter.ts        # Deterministic Canvas + WebCodecs + mp4-muxer pipeline
     ├── drillEngine.ts        # Sight-reading & interval generator + weak-spot weighting
@@ -148,7 +153,7 @@ src/
 
 **Music theory & notation** — Pure TypeScript engine (`scoreNotation.ts`) handling chord recognition with slash bass and Roman numeral degrees, key-signature-aware enharmonic spelling for grand staff rendering, and dual-line melody/bass Jianpu layout with rhythm underlines and anti-overlap spacing.
 
-**MIDI & audio** — Zero-dependency binary `.mid` parser (`midiParser.ts`) and encoder (`midiWriter.ts`) with sustain pedal (CC64) and hand splitting, paired with a multi-harmonic Web Audio piano synthesizer (`audioEngine.ts`: 5-oscillator harmonic stack, felt hammer strike transient, velocity-sensitive lowpass filter, and stereo convolution reverb) that runs both live and offline via `OfflineAudioContext`.
+**MIDI & audio** — Zero-dependency binary `.mid` parser (`midiParser.ts`) and encoder (`midiWriter.ts`) with sustain pedal (CC64) and hand splitting, paired with a 13-voice hybrid Web Audio engine (`instruments.ts` + `audioEngine.ts`: 5 lazy-loaded MIT-licensed HD sampled instruments + 8 multi-timbre synthesizers) supporting both low-latency live playback and zero-AudioNode offline PCM rendering for MP4 export.
 
 **Video export** — Frame-by-frame deterministic stepping via WebCodecs (`VideoEncoder` + `AudioEncoder`) muxed directly in memory with [`mp4-muxer`](https://github.com/Vanilagy/mp4-muxer). Queue backpressure, abort cancellation, and automatic H.264 profile/level negotiation keep 4K 60fps exports stable across browsers.
 
