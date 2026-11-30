@@ -3,16 +3,18 @@ import {
   ArrowLeft,
   BookOpen,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   FileMusic,
   Film,
   GraduationCap,
   Keyboard,
   LayoutGrid,
-  Maximize2,
-  Minimize2,
   MoreHorizontal,
   Palette,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   Redo2,
   RotateCcw,
@@ -1179,19 +1181,32 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             ))}
           </div>
 
-          {/* Cinema Fullscreen Toggle */}
+          {/* Right Inspector Collapse / Expand Toggle */}
           <button
             type="button"
             onClick={() => setCinemaMode((v) => !v)}
-            className={`hidden lg:flex items-center justify-center w-8 h-8 rounded-lg border transition-colors ${
+            className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors shrink-0 ${
               cinemaMode
                 ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
                 : 'border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06]'
             }`}
-            title={cinemaMode ? L('退出剧场预览 (F)', 'Exit cinema preview (F)') : L('剧场大屏预览 (F)', 'Cinema preview (F)')}
-            aria-label={L('切换剧场大屏预览', 'Toggle cinema preview')}
+            title={
+              cinemaMode
+                ? L('展开右侧操作面板 (F)', 'Expand right inspector panel (F)')
+                : L('向右折叠操作面板 (F)', 'Collapse right inspector panel (F)')
+            }
+            aria-label={
+              cinemaMode
+                ? L('展开右侧操作面板', 'Expand right inspector panel')
+                : L('向右折叠操作面板', 'Collapse right inspector panel')
+            }
+            aria-expanded={!cinemaMode}
           >
-            {cinemaMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            {cinemaMode ? (
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRightClose className="w-3.5 h-3.5" />
+            )}
           </button>
 
           <button
@@ -1322,8 +1337,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         </div>
       </header>
 
-      {/* Main Studio Split: Stage + Inspector */}
-      <div className="flex-1 flex flex-col lg:flex-row min-h-0">
+      {/* Main Studio Split: Stage + Collapsible Right Inspector */}
+      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-x-hidden">
         {/* Left/Center Canvas Stage + Transport */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
           <div className="relative flex-1 min-h-[340px] sm:min-h-[420px] lg:min-h-0 flex items-center justify-center overflow-hidden p-0 sm:p-2">
@@ -1422,9 +1437,51 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           />
         </div>
 
-        {/* Right Parameter Inspector Sidebar (hidden in Cinema Mode) */}
-        {!cinemaMode && (
-        <aside className="w-full lg:w-[352px] border-t lg:border-t-0 lg:border-l border-white/[0.08] bg-[#0E1017] flex flex-col shrink-0">
+        {/* Docked Right-Edge Collapse / Expand Pull Tab (Desktop) */}
+        <button
+          type="button"
+          onClick={() => setCinemaMode((v) => !v)}
+          style={{ right: cinemaMode ? 0 : 352 }}
+          className={`hidden lg:flex items-center justify-center absolute top-1/2 -translate-y-1/2 z-30 h-14 rounded-l-xl border border-r-0 backdrop-blur-md shadow-lg transition-[right,background-color,border-color,color,width] duration-300 ease-out group ${
+            cinemaMode
+              ? 'w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
+              : 'w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
+          }`}
+          title={
+            cinemaMode
+              ? L('展开右侧操作面板 (F)', 'Expand right inspector panel (F)')
+              : L('向右折叠操作面板 (F)', 'Collapse right inspector panel (F)')
+          }
+          aria-label={
+            cinemaMode
+              ? L('展开右侧操作面板', 'Expand right inspector panel')
+              : L('向右折叠操作面板', 'Collapse right inspector panel')
+          }
+          aria-expanded={!cinemaMode}
+        >
+          {cinemaMode ? (
+            <ChevronLeft className="w-4 h-4 transition-transform group-hover:-translate-x-0.5" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+          )}
+        </button>
+
+        {/* Right Parameter Inspector Sidebar (Smooth Rightward Collapse / Expand) */}
+        <div
+          className={`shrink-0 transition-[width] duration-300 ease-out ${
+            cinemaMode
+              ? 'hidden lg:block lg:w-0 overflow-hidden'
+              : 'w-full lg:w-[352px] overflow-visible'
+          }`}
+        >
+        <aside
+          aria-hidden={cinemaMode}
+          className={`w-full lg:w-[352px] h-full border-t lg:border-t-0 lg:border-l border-white/[0.08] bg-[#0E1017] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
+            cinemaMode
+              ? 'lg:translate-x-full lg:opacity-0 lg:pointer-events-none'
+              : 'translate-x-0 opacity-100'
+          }`}
+        >
           {/* 4 Clean, High-Clarity Inspector Tabs */}
           <div className="grid grid-cols-4 border-b border-white/[0.08] shrink-0">
             {(
@@ -2577,7 +2634,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             )}
           </div>
         </aside>
-        )}
+        </div>
       </div>
 
       {/* Lazy-Loaded MP4 Export Modal */}

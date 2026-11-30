@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { GalleryView } from './components/GalleryView';
+import { StudioLoadingScreen } from './components/StudioLoadingScreen';
 import { DEMO_MIDI_TRACKS } from './lib/demoMidis';
 import { useI18n } from './lib/i18n';
 import { parseMidiFile } from './lib/midiParser';
@@ -367,16 +368,18 @@ export default function App() {
 
   if (!isLoaded) {
     return (
-      <div className="min-h-screen bg-[#08090D] flex items-center justify-center text-sm text-zinc-400">
-        {L('正在加载本地 MIDI 作品库...', 'Loading local MIDI library...')}
-      </div>
+      <StudioLoadingScreen
+        message={L('正在加载本地 MIDI 作品库...', 'Loading local MIDI library...')}
+        subtitle={L('纯前端本地初始化 · 即将进入钢琴舞台', 'Initializing local studio · Preparing piano stage')}
+      />
     );
   }
 
   const viewFallback = (
-    <div className="min-h-screen bg-[#08090D] flex items-center justify-center text-sm text-zinc-400">
-      {L('正在加载工作台模块...', 'Loading studio workspace...')}
-    </div>
+    <StudioLoadingScreen
+      message={L('正在加载工作台模块...', 'Loading studio workspace...')}
+      subtitle={L('准备粒子视觉引擎与音频模块', 'Preparing visual engine & audio modules')}
+    />
   );
 
   return (

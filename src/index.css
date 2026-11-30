@@ -77,3 +77,109 @@ input[type='range'].studio-slider::-moz-range-thumb {
 .studio-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.22);
 }
+
+/* Chordvis Signature Piano-Waterfall Loading Animation */
+@keyframes chordvis-note-fall {
+  0% {
+    transform: translateY(-44px);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.98;
+  }
+  54% {
+    transform: translateY(52px);
+    opacity: 1;
+  }
+  72% {
+    transform: translateY(78px);
+    opacity: 0;
+  }
+  100% {
+    transform: translateY(78px);
+    opacity: 0;
+  }
+}
+
+@keyframes chordvis-key-hit-gold {
+  0%, 46%, 80%, 100% {
+    background-color: #E7E9EE;
+    box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.16);
+    transform: translateY(0);
+  }
+  54%, 66% {
+    background-color: #F2B705;
+    box-shadow: 0 0 18px rgba(242, 183, 5, 0.7), inset 0 -1px 0 rgba(255, 255, 255, 0.5);
+    transform: translateY(1.5px);
+  }
+}
+
+@keyframes chordvis-key-hit-coral {
+  0%, 46%, 80%, 100% {
+    background-color: #E7E9EE;
+    box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.16);
+    transform: translateY(0);
+  }
+  54%, 66% {
+    background-color: #F97316;
+    box-shadow: 0 0 18px rgba(249, 115, 22, 0.7), inset 0 -1px 0 rgba(255, 255, 255, 0.45);
+    transform: translateY(1.5px);
+  }
+}
+
+@keyframes chordvis-spark-rise {
+  0%, 48% {
+    transform: translate(-50%, 0) scale(0.4);
+    opacity: 0;
+  }
+  55% {
+    transform: translate(-50%, -4px) scale(1.15);
+    opacity: 1;
+  }
+  76%, 100% {
+    transform: translate(-50%, -26px) scale(0.2);
+    opacity: 0;
+  }
+}
+
+@keyframes chordvis-shimmer-rail {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.chordvis-note-fall {
+  animation: chordvis-note-fall 2.4s linear infinite;
+  will-change: transform, opacity;
+}
+
+.chordvis-key-hit-gold {
+  animation: chordvis-key-hit-gold 2.4s ease-out infinite;
+}
+
+.chordvis-key-hit-coral {
+  animation: chordvis-key-hit-coral 2.4s ease-out infinite;
+}
+
+.chordvis-spark-rise {
+  animation: chordvis-spark-rise 2.4s ease-out infinite;
+  will-change: transform, opacity;
+}
+
+.chordvis-shimmer-rail {
+  animation: chordvis-shimmer-rail 1.55s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chordvis-note-fall,
+  .chordvis-key-hit-gold,
+  .chordvis-key-hit-coral,
+  .chordvis-spark-rise,
+  .chordvis-shimmer-rail {
+    animation: none;
+  }
+}
+
