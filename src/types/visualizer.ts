@@ -95,9 +95,25 @@ export interface ExportClipRange {
   endSec: number;
 }
 
+export type InstrumentId =
+  | 'piano'
+  | 'upright'
+  | 'digital'
+  | 'rhodes'
+  | 'guitar'
+  | 'violin'
+  | 'flute'
+  | 'marimba'
+  | 'bells'
+  | 'strings'
+  | 'pad'
+  | 'pluck'
+  | 'bass';
+
 export interface VisualizerConfig {
   layoutMode: VisualizerLayoutMode;
   aspectRatio?: StageAspectRatio; // default '16:9' for WYSIWYG export parity
+  instrumentId?: InstrumentId; // default 'piano' (warm acoustic grand)
   colorMode: ColorMode;
   primaryColor: string;
   secondaryColor: string;

@@ -52,10 +52,12 @@ import {
   getPresetVariantDisplayName,
 } from '../lib/presetI18n';
 import { loadProjectAudioBytes } from '../lib/storage';
+import { normalizeInstrumentId, saveStoredInstrumentId } from '../lib/instruments';
 import {
   AppView,
   ColorMode,
   ExportAspectRatio,
+  InstrumentId,
   KeyLabelMode,
   KeyRangeMode,
   NoteStyle,
@@ -70,6 +72,7 @@ import {
   VisualizerLayoutMode,
   VisualizerPreset,
 } from '../types/visualizer';
+import { InstrumentSelector } from './InstrumentSelector';
 import { LanguageToggle } from './LanguageToggle';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 import { StudioTimelineBar } from './StudioTimelineBar';
@@ -242,6 +245,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   useEffect(() => {
     const audio = new MidiAudioEngine();
     audio.setNotes(project.parsedMidi.notes);
+    audio.setInstrument(normalizeInstrumentId(project.config.instrumentId));
     audio.setSpeed(speed);
     audio.setVolume(volume, muted);
     audioRef.current = audio;
@@ -314,6 +318,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   useEffect(() => {
     audioRef.current?.setNotes(project.parsedMidi.notes);
   }, [project.parsedMidi]);
+
+  // Keep MIDI audio engine instrument in sync with project config
+  useEffect(() => {
+    audioRef.current?.setInstrument(normalizeInstrumentId(config.instrumentId));
+  }, [config.instrumentId]);
 
   // Reload custom audio buffer when loadedCustomAudioBytes changes on same project
   useEffect(() => {
@@ -1126,6 +1135,19 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               <Redo2 className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* Instrument Timbre Picker */}
+          <InstrumentSelector
+            value={config.instrumentId}
+            onChange={(nextId: InstrumentId) => {
+              updateConfig('instrumentId', nextId);
+              saveStoredInstrumentId(nextId);
+              audioRef.current?.setInstrument(nextId);
+              if (!isPlaying && !muted && !isCustomAudioReady) {
+                audioRef.current?.playPreviewNote(60, 0.72);
+              }
+            }}
+          />
 
           {/* Quick Aspect Ratio Switcher */}
           <div
@@ -2375,6 +2397,29 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
                 {/* Real Piano / Custom Audio Track Section (unified in Teach & Audio tab) */}
                 <div className="pt-4 border-t border-white/[0.08] space-y-4">
+                  <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] flex items-center justify-between gap-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-white">
+                        {L('内置乐器音色', 'Built-in Instrument')}
+                      </div>
+                      <div className="text-[11px] text-zinc-500 mt-0.5">
+                        {L('实时回放与 MP4 导出同步生效', 'Applies to playback & MP4 export')}
+                      </div>
+                    </div>
+                    <InstrumentSelector
+                      value={config.instrumentId}
+                      direction="up"
+                      onChange={(nextId: InstrumentId) => {
+                        updateConfig('instrumentId', nextId);
+                        saveStoredInstrumentId(nextId);
+                        audioRef.current?.setInstrument(nextId);
+                        if (!isPlaying && !muted && !isCustomAudioReady) {
+                          audioRef.current?.playPreviewNote(60, 0.72);
+                        }
+                      }}
+                    />
+                  </div>
+
                   <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-white">
@@ -2548,6 +2593,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             customAudioBytes={loadedCustomAudioBytes}
             customAudioName={project.customAudioName}
             customAudioOffsetSec={customAudioOffsetSec}
+            onInstrumentChange={(nextId: InstrumentId) => {
+              updateConfig('instrumentId', nextId);
+              saveStoredInstrumentId(nextId);
+              audioRef.current?.setInstrument(nextId);
+            }}
             preferredAudioSource={audioSourceMode}
             onAttachCustomAudio={(payload) => void handleAttachOrUpdateCustomAudio(payload)}
             onOffsetChange={(sec) => void handleOffsetChange(sec)}

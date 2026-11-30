@@ -1,0 +1,3 @@
+Audio samples in this directory (piano, guitar-acoustic, violin, flute) are sourced from
+nbrosowsky/tonejs-instruments (MIT License, https://github.com/nbrosowsky/tonejs-instruments)
+and Salamander Grand Piano by Alexander Holm (CC-BY-3.0).

@@ -4,7 +4,7 @@
 
 Everything runs 100% locally in one browser tab. No install, no upload, no server, no watermark.
 
-![Chordvis MIDI Studio](./public/og-image.jpg)
+![Chordvis MIDI Studio](./public/assets/aistudio/image_76e5b75f.png)
 
 ---
 
@@ -35,10 +35,14 @@ Everything runs 100% locally in one browser tab. No install, no upload, no serve
 - **Interval & ear training** — *Ear Play*, *Read & Play*, and *Ear Choice* across ascending, descending, and harmonic intervals (`basic`, `diatonic`, `all` tiers).
 - **Grand staff sight-reading** — *Flash* (single notes, dyads, triads), *Phrase Wait*, and *Metronome Sight-Reading* across 2- or 4-bar phrases, selectable clefs (`grand`, `treble`, `bass`), all 12 key signatures, diatonic/chromatic accidentals, optional 3-second gentle key hints, and **local weak-spot adaptive weighting**.
 
+**Audio & 13 Built-In Instruments**
+- **13 switchable voices** across Studio, Live Play, Practice, and MP4 export: **HD sampled** *Piano (Grand)*, *Upright Piano*, *Acoustic Nylon Guitar*, *Violin*, and *Flute* (MIT-licensed local samples, lazy-loaded on demand), plus **synthesized** *Digital Stage Piano*, *Rhodes*, *Marimba*, *Bells*, *Strings*, *Pad*, *Pluck*, and *Bass*.
+- **Full export parity** — the selected instrument renders identically in real-time playback and offline 4K MP4 export.
+
 **4K 60fps MP4 Export**
 - **720p, 1080p, 2K (1440p), and 4K UHD (2160p)** at **30 fps or 60 fps**, in **16:9**, **9:16** (Shorts / Reels / TikTok), or **1:1**, for either the full piece or an **A–B clip range**.
 - **Rendered locally via WebCodecs (`VideoEncoder` / `AudioEncoder`) + `mp4-muxer`** — no `ffmpeg.wasm`, no `COOP/COEP` headers, no server round-trips, no watermark.
-- **Quality-first H.264 VBR encoding** with 60fps bitrate headroom, baked-in offline Web Audio piano synthesis, or user-attached custom audio (`.mp3` / `.wav` / `.m4a`) with millisecond sync offset, plus silent video export.
+- **Quality-first H.264 VBR encoding** with 60fps bitrate headroom, baked-in offline multi-instrument synthesis/sampling, or user-attached custom audio (`.mp3` / `.wav` / `.m4a`) with millisecond sync offset, plus silent video export.
 
 **Polish & Privacy**
 - **Bilingual (`EN` / `中文`)** across UI, preset catalog, music theory labels, and canvas notation, with static multi-route SEO generation (`dist/en/**` and `dist/zh/**`).

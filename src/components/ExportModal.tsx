@@ -21,10 +21,12 @@ import {
   ExportFps,
   ExportProgress,
   ExportResolution,
+  InstrumentId,
   ParsedMidi,
   ProjectAudioSource,
   VisualizerConfig,
 } from '../types/visualizer';
+import { getInstrumentDescription, getInstrumentName, normalizeInstrumentId } from '../lib/instruments';
 import {
   ExportCapabilityReport,
   ExportResult,
@@ -34,6 +36,7 @@ import {
   getExportDimensions,
   probeExportCapabilities,
 } from '../lib/mp4Exporter';
+import { InstrumentSelector } from './InstrumentSelector';
 
 export type ExportAudioChoice = 'synth' | 'custom' | 'none';
 
@@ -48,6 +51,7 @@ interface ExportModalProps {
   customAudioName?: string;
   customAudioOffsetSec?: number;
   preferredAudioSource?: ProjectAudioSource;
+  onInstrumentChange?: (id: InstrumentId) => void;
   onOffsetChange?: (offsetSec: number) => void;
   onAttachCustomAudio?: (payload: {
     bytes: Uint8Array;
@@ -76,6 +80,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   customAudioName,
   customAudioOffsetSec = 0,
   preferredAudioSource,
+  onInstrumentChange,
   onOffsetChange,
   onAttachCustomAudio,
   onClose,
@@ -88,6 +93,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [clipStartSec, setClipStartSec] = useState<number>(0);
   const [clipEndSec, setClipEndSec] = useState<number>(Math.max(1, parsedMidi.duration));
   const [audioChoice, setAudioChoice] = useState<ExportAudioChoice>('synth');
+  const [selectedInstrument, setSelectedInstrument] = useState<InstrumentId>(() =>
+    normalizeInstrumentId(config.instrumentId)
+  );
   const [localAudioBytes, setLocalAudioBytes] = useState<Uint8Array | undefined>(customAudioBytes);
   const [localAudioName, setLocalAudioName] = useState<string | undefined>(customAudioName);
   const [offsetMs, setOffsetMs] = useState<number>(Math.round(customAudioOffsetSec * 1000));
@@ -122,6 +130,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setAspectRatio(initialAspectRatio);
+    setSelectedInstrument(normalizeInstrumentId(config.instrumentId));
     setLocalAudioBytes(customAudioBytes);
     setLocalAudioName(customAudioName);
     setOffsetMs(Math.round((customAudioOffsetSec ?? 0) * 1000));
@@ -251,6 +260,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           : null,
         includeAudio: audioChoice !== 'none',
         audioSourceMode: audioChoice === 'custom' ? 'custom' : 'synth',
+        instrumentId: selectedInstrument,
         customAudioBytes: audioChoice === 'custom' ? localAudioBytes : undefined,
         customAudioOffsetSec: audioChoice === 'custom' ? offsetMs / 1000 : 0,
         signal: controller.signal,
@@ -559,7 +569,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <div className="grid grid-cols-3 gap-2">
               {(
                 [
-                  { id: 'synth', label: L('合成钢琴', 'Synth Piano'), icon: Volume2 },
+                  { id: 'synth', label: L('内置乐器音色', 'Built-in Voice'), icon: Volume2 },
                   { id: 'custom', label: L('原声 / 自定义', 'Acoustic / Custom'), icon: Music2 },
                   { id: 'none', label: L('静音导出', 'Mute Video'), icon: VolumeX },
                 ] as const
@@ -584,6 +594,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 );
               })}
             </div>
+
+            {audioChoice === 'synth' && (
+              <div className="p-3 rounded-xl bg-[#090A0F] border border-white/[0.08] flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-zinc-200 truncate">
+                    {L('导出音色：', 'Export Voice: ')}
+                    <span className="text-[#F2B705]">
+                      {getInstrumentName(selectedInstrument, locale)}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-500 mt-0.5 truncate">
+                    {getInstrumentDescription(selectedInstrument, locale)}
+                  </div>
+                </div>
+                <InstrumentSelector
+                  value={selectedInstrument}
+                  direction="up"
+                  disabled={isExporting}
+                  onChange={(nextId) => {
+                    setSelectedInstrument(nextId);
+                    onInstrumentChange?.(nextId);
+                  }}
+                />
+              </div>
+            )}
 
             {audioChoice === 'custom' && (
               <div className="p-3.5 rounded-xl bg-[#090A0F] border border-white/[0.08] space-y-3">

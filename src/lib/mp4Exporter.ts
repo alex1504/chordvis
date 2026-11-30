@@ -5,6 +5,7 @@ import {
   ExportFps,
   ExportProgress,
   ExportResolution,
+  InstrumentId,
   ParsedMidi,
   ProjectAudioSource,
   VisualizerConfig,
@@ -12,6 +13,7 @@ import {
 import { renderMidiToAudioBuffer } from './audioEngine';
 import { decodeCustomAudioTo48kStereoBuffer } from './hardwareAudioRecorder';
 import { tl } from './i18n';
+import { getInstrumentName, normalizeInstrumentId } from './instruments';
 import { VisualizerEngine } from './visualizerEngine';
 
 export interface ResolutionSpec {
@@ -314,6 +316,7 @@ export async function exportMidiToMp4(options: {
   clipRange?: ExportClipRange | null;
   includeAudio: boolean;
   audioSourceMode?: ProjectAudioSource;
+  instrumentId?: InstrumentId;
   customAudioBytes?: Uint8Array;
   customAudioOffsetSec?: number;
   signal: AbortSignal;
@@ -329,11 +332,13 @@ export async function exportMidiToMp4(options: {
     clipRange = null,
     includeAudio,
     audioSourceMode = 'synth',
+    instrumentId: explicitInstrumentId,
     customAudioBytes,
     customAudioOffsetSec = 0,
     signal,
     onProgress,
   } = options;
+  const activeInstrumentId = normalizeInstrumentId(explicitInstrumentId ?? config.instrumentId);
 
   const dims = getExportDimensions(resolution, aspectRatio);
   const spec: ResolutionSpec = {
@@ -398,6 +403,8 @@ export async function exportMidiToMp4(options: {
           customAudioOffsetSec - clipStartSec
         );
       } else {
+        const instLabelCn = getInstrumentName(activeInstrumentId, 'cn');
+        const instLabelEn = getInstrumentName(activeInstrumentId, 'en');
         onProgress({
           phase: 'audio',
           progress: 0.04,
@@ -405,8 +412,8 @@ export async function exportMidiToMp4(options: {
           totalFrames,
           etaSeconds: 0,
           statusText: tl(
-            `正在离线合成钢琴音轨 (${parsedMidi.notes.length} 音符)...`,
-            `Synthesizing piano audio track (${parsedMidi.notes.length} notes)...`
+            `正在离线渲染「${instLabelCn}」音轨 (${parsedMidi.notes.length} 音符)...`,
+            `Rendering "${instLabelEn}" audio track (${parsedMidi.notes.length} notes)...`
           ),
         });
         audioBuffer = await renderMidiToAudioBuffer(
@@ -418,6 +425,7 @@ export async function exportMidiToMp4(options: {
             signal,
             clipStartSec,
             clipEndSec,
+            instrumentId: activeInstrumentId,
             onProgress: (frac) => {
               onProgress({
                 phase: 'audio',
@@ -426,8 +434,8 @@ export async function exportMidiToMp4(options: {
                 totalFrames,
                 etaSeconds: 0,
                 statusText: tl(
-                  `正在离线合成钢琴音轨 (${Math.round(frac * 100)}%)...`,
-                  `Synthesizing piano audio track (${Math.round(frac * 100)}%)...`
+                  `正在离线渲染「${instLabelCn}」音轨 (${Math.round(frac * 100)}%)...`,
+                  `Rendering "${instLabelEn}" audio track (${Math.round(frac * 100)}%)...`
                 ),
               });
             },
@@ -687,6 +695,7 @@ export async function exportMidiToMp4(options: {
     fps,
     includeAudio,
     audioSourceMode,
+    instrumentId: activeInstrumentId,
     customAudioBytes,
     customAudioOffsetSec,
     clipStartSec,
@@ -711,6 +720,7 @@ async function exportViaMediaRecorderFallback(params: {
   fps: ExportFps;
   includeAudio: boolean;
   audioSourceMode: ProjectAudioSource;
+  instrumentId: InstrumentId;
   customAudioBytes?: Uint8Array;
   customAudioOffsetSec: number;
   clipStartSec: number;
@@ -733,6 +743,7 @@ async function exportViaMediaRecorderFallback(params: {
     fps,
     includeAudio,
     audioSourceMode,
+    instrumentId,
     customAudioBytes,
     customAudioOffsetSec,
     clipStartSec,
@@ -789,6 +800,7 @@ async function exportViaMediaRecorderFallback(params: {
           : await renderMidiToAudioBuffer(parsedMidi, leadInSeconds, tailOutSeconds, sampleRate, {
               clipStartSec,
               clipEndSec,
+              instrumentId,
             });
 
       audioCtx = new AudioContext({ sampleRate });

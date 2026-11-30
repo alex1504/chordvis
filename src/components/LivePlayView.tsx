@@ -52,8 +52,10 @@ import {
 } from '../lib/presetI18n';
 import { LiveJianpuTracker, LiveTeachingCanvasState } from '../lib/stageWidgetsCanvas';
 import { VisualizerEngine } from '../lib/visualizerEngine';
+import { getStoredInstrumentId, saveStoredInstrumentId } from '../lib/instruments';
 import {
   AppView,
+  InstrumentId,
   KeyLabelMode,
   KeyRangeMode,
   LiveNoteBar,
@@ -67,6 +69,7 @@ import {
   VisualizerConfig,
   VisualizerPreset,
 } from '../types/visualizer';
+import { InstrumentSelector } from './InstrumentSelector';
 import { StageTeachingToolbar, TeachingWidgetHandles } from './TeachingWidgetHandles';
 import { TopNavHeader } from './TopNavHeader';
 
@@ -121,6 +124,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   const [qwertyVelocity, setQwertyVelocity] = useState(0.82);
   const [showKeyHints, setShowKeyHints] = useState(true);
   const [volume, setVolume] = useState(0.85);
+  const [instrumentId, setInstrumentId] = useState<InstrumentId>(() => getStoredInstrumentId());
   const [muted, setMuted] = useState(false);
 
   // Live performance readouts
@@ -430,6 +434,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   // Init Audio & WebMIDI
   useEffect(() => {
     const audio = new LivePianoAudioEngine();
+    audio.setInstrument(instrumentId);
     audio.setVolume(volume, muted);
     audioRef.current = audio;
 
@@ -494,6 +499,10 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     audioRef.current?.setVolume(volume, muted);
     wavPreviewPlayerRef.current?.setVolume(volume, muted);
   }, [volume, muted]);
+
+  useEffect(() => {
+    audioRef.current?.setInstrument(instrumentId);
+  }, [instrumentId]);
 
   useEffect(() => {
     audioRef.current?.setPianoMuted(hwAudioEnabled && hwDirectMonitor);
@@ -1077,6 +1086,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     const now = Date.now();
     const savedConfig = structuredClone(config);
     savedConfig.midiOriginalKey = savedConfig.fingeringDisplayKey ?? 0;
+    savedConfig.instrumentId = instrumentId;
 
     const project: SavedProject = {
       id: `proj_live_${now}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1384,6 +1394,19 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                 {L('延音踏板：', 'Sustain: ')}
                 {sustainPressed ? L('踩下 (ON)', 'ON') : L('松开', 'OFF')}
               </div>
+
+              <InstrumentSelector
+                value={instrumentId}
+                compact
+                onChange={(nextId: InstrumentId) => {
+                  setInstrumentId(nextId);
+                  saveStoredInstrumentId(nextId);
+                  audioRef.current?.setInstrument(nextId);
+                  if (!muted && !(hwAudioEnabled && hwDirectMonitor)) {
+                    audioRef.current?.playPreviewNote(60, 0.74);
+                  }
+                }}
+              />
 
               <button
                 type="button"

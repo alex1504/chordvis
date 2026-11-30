@@ -34,8 +34,10 @@ import {
   getVisualSemitoneShift,
 } from '../lib/presets';
 import { VisualizerEngine } from '../lib/visualizerEngine';
+import { getStoredInstrumentId, saveStoredInstrumentId } from '../lib/instruments';
 import {
   AppView,
+  InstrumentId,
   IntervalDirection,
   IntervalDrillConfig,
   IntervalRootMode,
@@ -71,6 +73,7 @@ import {
   getPresetVariantDisplayName,
 } from '../lib/presetI18n';
 import { DrillPracticeStage } from './DrillPracticeStage';
+import { InstrumentSelector } from './InstrumentSelector';
 import { StageOverlayToolbar, StageScoreOverlays } from './StageScoreOverlays';
 import { TeachingScoreStage } from './TeachingScoreStage';
 import { TopNavHeader } from './TopNavHeader';
@@ -344,6 +347,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   const [qwertyOctaveOffset, setQwertyOctaveOffset] = useState(0);
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
+  const [instrumentId, setInstrumentId] = useState<InstrumentId>(() => getStoredInstrumentId());
 
   // Zero-particle Teaching Score Mode state
   const [teachingConfig, setTeachingConfig] = useState<TeachingScoreConfig>(loadInitialTeachingConfig);
@@ -840,6 +844,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     const songAudio = new MidiAudioEngine();
     const liveAudio = new LivePianoAudioEngine();
     songAudio.setNotes(activeParsedMidi.notes);
+    songAudio.setInstrument(instrumentId);
+    liveAudio.setInstrument(instrumentId);
     songAudio.setVolume(volume, muted);
     liveAudio.setVolume(volume, muted);
     songAudioRef.current = songAudio;
@@ -872,6 +878,11 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     songAudioRef.current?.setVolume(volume, muted);
     liveAudioRef.current?.setVolume(volume, muted);
   }, [volume, muted]);
+
+  useEffect(() => {
+    songAudioRef.current?.setInstrument(instrumentId);
+    liveAudioRef.current?.setInstrument(instrumentId);
+  }, [instrumentId]);
 
   useEffect(() => {
     songAudioRef.current?.setSpeed(speed);
@@ -1441,6 +1452,20 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               {L('大谱表 + 双行简谱 + 和弦同步精学视图', 'Grand Staff + Two-Line Jianpu + Chords Teaching Stage')}
             </span>
           )}
+
+          <InstrumentSelector
+            value={instrumentId}
+            compact
+            onChange={(nextId: InstrumentId) => {
+              setInstrumentId(nextId);
+              saveStoredInstrumentId(nextId);
+              songAudioRef.current?.setInstrument(nextId);
+              liveAudioRef.current?.setInstrument(nextId);
+              if (!muted && !isPlaying) {
+                liveAudioRef.current?.playPreviewNote(60, 0.72);
+              }
+            }}
+          />
         </div>
       </div>
 
