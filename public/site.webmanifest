@@ -1,0 +1,19 @@
+{
+  "name": "Chordvis — MIDI Piano Visualizer & Live Teaching Studio",
+  "short_name": "Chordvis",
+  "description": "Free browser-based MIDI piano visualizer, particle waterfall renderer, USB MIDI live chord/staff/Jianpu studio, wait-mode practice, and 4K 60fps MP4 exporter.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#08090D",
+  "theme_color": "#08090D",
+  "lang": "en",
+  "categories": ["music", "education", "multimedia", "utilities"],
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

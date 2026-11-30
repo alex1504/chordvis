@@ -1,0 +1,2704 @@
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  BookOpen,
+  Check,
+  Copy,
+  FileMusic,
+  Film,
+  GraduationCap,
+  Keyboard,
+  LayoutGrid,
+  Maximize2,
+  Minimize2,
+  MoreHorizontal,
+  Palette,
+  Play,
+  Redo2,
+  RotateCcw,
+  Sliders,
+  Sparkles,
+  BookmarkPlus,
+  Download,
+  Trash2,
+  Undo2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { CustomAudioTrackPlayer, MidiAudioEngine } from '../lib/audioEngine';
+import { downloadAudioBytes } from '../lib/hardwareAudioRecorder';
+import { parseMidiFile } from '../lib/midiParser';
+import {
+  KEY_SIGNATURE_OPTIONS,
+  NOTE_STYLE_NAMES,
+  PARTICLE_SHAPE_NAMES,
+  PRESET_FAMILIES,
+  buildPresetStyleLabel,
+  cloneDefaultTeachingWidgets,
+  ensureTeachingWidgets,
+  exportPresetToFile,
+  getPresetById,
+  getVisualSemitoneShift,
+} from '../lib/presets';
+import { Locale, useI18n } from '../lib/i18n';
+import {
+  buildLocalizedPresetStyleLabel,
+  getFamilyDisplayName,
+  getKeySignatureLabel,
+  getLayoutName,
+  getNoteStyleName,
+  getParticleShapeName,
+  getPresetDisplayName,
+  getPresetVariantDisplayName,
+} from '../lib/presetI18n';
+import { loadProjectAudioBytes } from '../lib/storage';
+import {
+  AppView,
+  ColorMode,
+  ExportAspectRatio,
+  KeyLabelMode,
+  KeyRangeMode,
+  NoteStyle,
+  ParticleShape,
+  ProjectAudioSource,
+  SavedProject,
+  StageAspectRatio,
+  TeachingStaffClefMode,
+  TeachingTaiwanVoice,
+  TeachingWidgetsConfig,
+  VisualizerConfig,
+  VisualizerLayoutMode,
+  VisualizerPreset,
+} from '../types/visualizer';
+import { LanguageToggle } from './LanguageToggle';
+import { ShortcutsHelpModal } from './ShortcutsHelpModal';
+import { StudioTimelineBar } from './StudioTimelineBar';
+import {
+  StageTeachingToolbar,
+  TEACHING_LAYOUT_TEMPLATES,
+  TeachingLayoutTemplateId,
+  TeachingWidgetHandles,
+  applyTeachingLayoutTemplate,
+} from './TeachingWidgetHandles';
+import { VisualizerCanvas } from './VisualizerCanvas';
+
+const ExportModal = lazy(() => import('./ExportModal'));
+
+interface StudioEditorViewProps {
+  project: SavedProject;
+  customPresets: VisualizerPreset[];
+  fromView: Exclude<AppView, 'editor'>;
+  onUpdateProject: (updated: SavedProject) => Promise<void>;
+  onDuplicateProject?: (project: SavedProject) => Promise<void>;
+  onSaveCustomPreset: (preset: VisualizerPreset) => Promise<void>;
+  onOpenInPractice: () => void;
+  onBack: () => void;
+}
+
+type InspectorTab = 'visual' | 'colors' | 'keys' | 'teaching-audio';
+
+const MAX_UNDO_STEPS = 30;
+
+function getBackLabel(fromView: Exclude<AppView, 'editor'>, locale: Locale): string {
+  if (fromView === 'live-play') return locale === 'en' ? 'Back to Live Play' : '返回实时弹奏';
+  if (fromView === 'practice') return locale === 'en' ? 'Back to Practice' : '返回练习与学习';
+  if (fromView === 'preset-gallery') return locale === 'en' ? 'Back to Gallery' : '返回预设画廊';
+  return locale === 'en' ? 'Back Home' : '返回首页';
+}
+
+const COLOR_SWATCHES = [
+  { labelCn: '琥珀金 / 赤铜', labelEn: 'Amber Gold / Copper', primary: '#F5B82E', secondary: '#D95D39', glow: '#FFE082', bg: '#07080D' },
+  { labelCn: '冰川青 / 钴蓝', labelEn: 'Glacier Cyan / Cobalt', primary: '#5EEAD4', secondary: '#3B82F6', glow: '#A5F3FC', bg: '#050911' },
+  { labelCn: '绯红 / 橙焰', labelEn: 'Crimson / Flame', primary: '#F43F5E', secondary: '#FB923C', glow: '#FDA4AF', bg: '#0A0609' },
+  { labelCn: '翠绿 / 鎏金', labelEn: 'Emerald / Gold', primary: '#34D399', secondary: '#FBBF24', glow: '#A7F3D0', bg: '#060A09' },
+  { labelCn: '象牙 / 香槟', labelEn: 'Ivory / Champagne', primary: '#F5E6C8', secondary: '#C59B4E', glow: '#FFF7E6', bg: '#09090B' },
+];
+
+function captureStageThumbnail(sourceCanvas: HTMLCanvasElement | null): string | undefined {
+  if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return undefined;
+  try {
+    const targetW = 480;
+    const ratio = sourceCanvas.height / sourceCanvas.width;
+    const targetH = Math.max(120, Math.min(480, Math.round(targetW * ratio)));
+    const off = document.createElement('canvas');
+    off.width = targetW;
+    off.height = targetH;
+    const ctx = off.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.drawImage(sourceCanvas, 0, 0, targetW, targetH);
+    const webp = off.toDataURL('image/webp', 0.72);
+    if (webp.startsWith('data:image/webp')) return webp;
+    return off.toDataURL('image/jpeg', 0.72);
+  } catch {
+    return undefined;
+  }
+}
+
+export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
+  project,
+  customPresets,
+  fromView,
+  onUpdateProject,
+  onDuplicateProject,
+  onSaveCustomPreset,
+  onOpenInPractice,
+  onBack,
+}) => {
+  const { locale, L } = useI18n();
+  const [localName, setLocalName] = useState(project.name);
+  const [config, setConfig] = useState<VisualizerConfig>(project.config);
+  const [activePresetTemplateId, setActivePresetTemplateId] = useState(project.presetId);
+  const [activeTab, setActiveTab] = useState<InspectorTab>('visual');
+
+  const [undoStack, setUndoStack] = useState<VisualizerConfig[]>([]);
+  const [redoStack, setRedoStack] = useState<VisualizerConfig[]>([]);
+
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [speed, setSpeed] = useState(1);
+  const [volume, setVolume] = useState(0.85);
+  const [muted, setMuted] = useState(false);
+
+  // A-B clip loop & export range
+  const [clipStartSec, setClipStartSec] = useState<number | null>(null);
+  const [clipEndSec, setClipEndSec] = useState<number | null>(null);
+  const [loopClip, setLoopClip] = useState(false);
+
+  // Cinema fullscreen & UI modals
+  const [cinemaMode, setCinemaMode] = useState(false);
+  const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
+  const [isExportOpen, setIsExportOpen] = useState(false);
+
+  // Save custom preset modal state
+  const [isSavePresetOpen, setIsSavePresetOpen] = useState(false);
+  const [presetNameInput, setPresetNameInput] = useState('');
+  const [presetNotice, setPresetNotice] = useState<{
+    cn: string;
+    en: string;
+    canUndo?: boolean;
+  } | null>(null);
+
+  // Interactive handles visibility for Canvas-native teaching widgets
+  const [editingWidgetHandles, setEditingWidgetHandles] = useState(true);
+
+  // Real Piano / Custom Audio Track state (supports lazy hydration from IndexedDB project_audio store)
+  const [loadedCustomAudioBytes, setLoadedCustomAudioBytes] = useState<Uint8Array | undefined>(
+    project.customAudioBytes
+  );
+  const [audioSourceMode, setAudioSourceMode] = useState<ProjectAudioSource>(
+    project.preferredAudioSource ??
+      (project.customAudioBytes || project.hasCustomAudio ? 'custom' : 'synth')
+  );
+  const [customAudioOffsetSec, setCustomAudioOffsetSec] = useState<number>(
+    project.customAudioOffsetSec ?? 0
+  );
+  const [customAudioDuration, setCustomAudioDuration] = useState<number | null>(null);
+
+  const audioRef = useRef<MidiAudioEngine | null>(null);
+  const customAudioPlayerRef = useRef<CustomAudioTrackPlayer | null>(null);
+  const customAudioInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceMidiInputRef = useRef<HTMLInputElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const saveTimeoutRef = useRef<number | null>(null);
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const configRef = useRef(config);
+  configRef.current = config;
+  const localNameRef = useRef(localName);
+  localNameRef.current = localName;
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const loadedCustomAudioBytesRef = useRef<Uint8Array | undefined>(loadedCustomAudioBytes);
+  loadedCustomAudioBytesRef.current = loadedCustomAudioBytes;
+  const clipStartRef = useRef(clipStartSec);
+  clipStartRef.current = clipStartSec;
+  const clipEndRef = useRef(clipEndSec);
+  clipEndRef.current = clipEndSec;
+  const loopClipRef = useRef(loopClip);
+  loopClipRef.current = loopClip;
+  const lastPushMetaRef = useRef<{ time: number; key: string | null }>({
+    time: 0,
+    key: null,
+  });
+  const priorVisualStateRef = useRef<{
+    layoutMode: VisualizerLayoutMode;
+    showNoteBars: boolean;
+  } | null>(null);
+
+  const hasCustomAudio = Boolean(
+    (loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0) || project.hasCustomAudio
+  );
+  const isCustomAudioReady =
+    audioSourceMode === 'custom' &&
+    Boolean(loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0);
+
+  // Initialize audio engines & reset when project changes
+  useEffect(() => {
+    const audio = new MidiAudioEngine();
+    audio.setNotes(project.parsedMidi.notes);
+    audio.setSpeed(speed);
+    audio.setVolume(volume, muted);
+    audioRef.current = audio;
+
+    const customPlayer = new CustomAudioTrackPlayer();
+    customPlayer.setSpeed(speed);
+    customPlayer.setVolume(volume, muted);
+    customPlayer.setOffsetSec(project.customAudioOffsetSec ?? 0);
+    customAudioPlayerRef.current = customPlayer;
+
+    setLocalName(project.name);
+    setConfig(project.config);
+    setUndoStack([]);
+    setRedoStack([]);
+    setClipStartSec(null);
+    setClipEndSec(null);
+    setLoopClip(false);
+    priorVisualStateRef.current = null;
+    setActivePresetTemplateId(project.presetId);
+    setAudioSourceMode(
+      project.preferredAudioSource ??
+        (project.customAudioBytes || project.hasCustomAudio ? 'custom' : 'synth')
+    );
+    setCustomAudioOffsetSec(project.customAudioOffsetSec ?? 0);
+    setCurrentTime(0);
+    setIsPlaying(false);
+
+    let cancelled = false;
+    if (project.customAudioBytes && project.customAudioBytes.byteLength > 0) {
+      setLoadedCustomAudioBytes(project.customAudioBytes);
+      void customPlayer
+        .loadBytes(project.customAudioBytes)
+        .then((dur) => {
+          if (!cancelled) setCustomAudioDuration(dur);
+        })
+        .catch(() => {
+          if (!cancelled) setCustomAudioDuration(null);
+        });
+    } else if (project.hasCustomAudio) {
+      setLoadedCustomAudioBytes(undefined);
+      setCustomAudioDuration(null);
+      void loadProjectAudioBytes(project.id).then((bytes) => {
+        if (cancelled || !bytes) return;
+        setLoadedCustomAudioBytes(bytes);
+        void customPlayer
+          .loadBytes(bytes)
+          .then((dur) => {
+            if (!cancelled) setCustomAudioDuration(dur);
+          })
+          .catch(() => {
+            if (!cancelled) setCustomAudioDuration(null);
+          });
+      });
+    } else {
+      setLoadedCustomAudioBytes(undefined);
+      setCustomAudioDuration(null);
+    }
+
+    return () => {
+      cancelled = true;
+      audio.dispose();
+      audioRef.current = null;
+      customPlayer.dispose();
+      customAudioPlayerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
+
+  // Keep MIDI audio engine in sync if user replaces the MIDI file on the same project
+  useEffect(() => {
+    audioRef.current?.setNotes(project.parsedMidi.notes);
+  }, [project.parsedMidi]);
+
+  // Reload custom audio buffer when loadedCustomAudioBytes changes on same project
+  useEffect(() => {
+    const player = customAudioPlayerRef.current;
+    if (!player) return;
+    if (loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0) {
+      void player
+        .loadBytes(loadedCustomAudioBytes)
+        .then((dur) => setCustomAudioDuration(dur))
+        .catch(() => setCustomAudioDuration(null));
+    } else {
+      void player.loadBytes(null);
+      setCustomAudioDuration(null);
+    }
+  }, [loadedCustomAudioBytes]);
+
+  // Close More menu on outside click
+  useEffect(() => {
+    if (!isMoreMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setIsMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleOutside);
+    return () => window.removeEventListener('mousedown', handleOutside);
+  }, [isMoreMenuOpen]);
+
+  // Capture an initial lightweight cover thumbnail if this project doesn't have one yet
+  useEffect(() => {
+    if (project.thumbnailDataUrl) return;
+    const timer = window.setTimeout(() => {
+      const thumb = captureStageThumbnail(stageCanvasRef.current);
+      if (thumb) {
+        void onUpdateProject({
+          ...projectRef.current,
+          thumbnailDataUrl: thumb,
+        });
+      }
+    }, 850);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.id]);
+
+  // Sync audio volume, speed & offset
+  useEffect(() => {
+    audioRef.current?.setVolume(volume, muted);
+    customAudioPlayerRef.current?.setVolume(volume, muted);
+  }, [volume, muted]);
+
+  useEffect(() => {
+    audioRef.current?.setSpeed(speed);
+    customAudioPlayerRef.current?.setSpeed(speed);
+  }, [speed]);
+
+  useEffect(() => {
+    customAudioPlayerRef.current?.setOffsetSec(customAudioOffsetSec);
+  }, [customAudioOffsetSec]);
+
+  // Debounced auto-save to IndexedDB whenever config or name changes (captures fresh cover thumbnail)
+  const scheduleSave = useCallback(
+    (nextName: string, nextConfig: VisualizerConfig) => {
+      setSaveStatus('saving');
+      if (saveTimeoutRef.current !== null) {
+        window.clearTimeout(saveTimeoutRef.current);
+      }
+      saveTimeoutRef.current = window.setTimeout(async () => {
+        const thumb =
+          captureStageThumbnail(stageCanvasRef.current) ??
+          projectRef.current.thumbnailDataUrl;
+        await onUpdateProject({
+          ...projectRef.current,
+          name: nextName.trim() || projectRef.current.name,
+          config: nextConfig,
+          thumbnailDataUrl: thumb,
+          updatedAt: Date.now(),
+        });
+        setSaveStatus('saved');
+      }, 320);
+    },
+    [onUpdateProject]
+  );
+
+  const commitConfigChange = useCallback(
+    (updater: (prev: VisualizerConfig) => VisualizerConfig, coalesceKey?: string) => {
+      const prev = configRef.current;
+      const next = updater(prev);
+      const now = Date.now();
+      const shouldCoalesce =
+        Boolean(coalesceKey) &&
+        lastPushMetaRef.current.key === coalesceKey &&
+        now - lastPushMetaRef.current.time < 350;
+
+      if (!shouldCoalesce) {
+        const snapshot = structuredClone(prev);
+        setUndoStack((stack) => [...stack.slice(-(MAX_UNDO_STEPS - 1)), snapshot]);
+      }
+      lastPushMetaRef.current = { time: now, key: coalesceKey ?? null };
+      setRedoStack([]);
+      setConfig(next);
+      configRef.current = next;
+      scheduleSave(localNameRef.current, next);
+    },
+    [scheduleSave]
+  );
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prevUndo) => {
+      if (prevUndo.length === 0) return prevUndo;
+      const target = prevUndo[prevUndo.length - 1];
+      const currentSnap = structuredClone(configRef.current);
+      setRedoStack((prevRedo) => [...prevRedo.slice(-(MAX_UNDO_STEPS - 1)), currentSnap]);
+      setConfig(target);
+      configRef.current = target;
+      scheduleSave(localNameRef.current, target);
+      lastPushMetaRef.current = { time: 0, key: null };
+      return prevUndo.slice(0, -1);
+    });
+  }, [scheduleSave]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prevRedo) => {
+      if (prevRedo.length === 0) return prevRedo;
+      const target = prevRedo[prevRedo.length - 1];
+      const currentSnap = structuredClone(configRef.current);
+      setUndoStack((prevUndo) => [...prevUndo.slice(-(MAX_UNDO_STEPS - 1)), currentSnap]);
+      setConfig(target);
+      configRef.current = target;
+      scheduleSave(localNameRef.current, target);
+      lastPushMetaRef.current = { time: 0, key: null };
+      return prevRedo.slice(0, -1);
+    });
+  }, [scheduleSave]);
+
+  const showNotice = useCallback(
+    (cn: string, en: string, canUndo = false) => {
+      setPresetNotice({ cn, en, canUndo });
+      window.setTimeout(() => {
+        setPresetNotice((prev) => (prev && prev.cn === cn ? null : prev));
+      }, canUndo ? 4500 : 3000);
+    },
+    []
+  );
+
+  const updateConfig = <K extends keyof VisualizerConfig>(key: K, value: VisualizerConfig[K]) => {
+    commitConfigChange((prev) => ({ ...prev, [key]: value }), String(key));
+  };
+
+  const applySwatch = (swatch: (typeof COLOR_SWATCHES)[number]) => {
+    commitConfigChange((prev) => ({
+      ...prev,
+      primaryColor: swatch.primary,
+      secondaryColor: swatch.secondary,
+      glowColor: swatch.glow,
+      backgroundColor: swatch.bg,
+    }));
+  };
+
+  const handleNameChange = (val: string) => {
+    setLocalName(val);
+    scheduleSave(val, config);
+  };
+
+  const handleResetPreset = () => {
+    const basePreset = getPresetById(project.presetId, customPresets);
+    const cloned = structuredClone(basePreset.config);
+    setActivePresetTemplateId(basePreset.id);
+    priorVisualStateRef.current = null;
+    commitConfigChange(() => cloned);
+    showNotice('已重置为初始预设', 'Reset to initial preset', true);
+  };
+
+  const handleApplyTeachingTemplate = (templateId: TeachingLayoutTemplateId) => {
+    commitConfigChange((prev) => {
+      const nextWidgets = applyTeachingLayoutTemplate(prev.teachingWidgets, templateId);
+      const nextRatio: StageAspectRatio | undefined =
+        templateId === 'vertical-short' ? '9:16' : prev.aspectRatio;
+      return {
+        ...prev,
+        aspectRatio: nextRatio,
+        teachingWidgets: nextWidgets,
+      };
+    });
+  };
+
+  const handleReplaceMidiFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const parsed = parseMidiFile(bytes, file.name);
+      stopAllAudio();
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setClipStartSec(null);
+      setClipEndSec(null);
+      setLoopClip(false);
+      setSaveStatus('saving');
+      await onUpdateProject({
+        ...projectRef.current,
+        midiFileName: file.name,
+        midiSourceType: 'upload',
+        midiBytes: bytes,
+        parsedMidi: parsed,
+        updatedAt: Date.now(),
+      });
+      setSaveStatus('saved');
+      showNotice(`已替换 MIDI 曲目：${file.name}`, `Replaced MIDI track: ${file.name}`);
+    } catch {
+      showNotice('MIDI 文件解析失败，请确认格式有效', 'Failed to parse MIDI file');
+    }
+  };
+
+  const teachingWidgets = ensureTeachingWidgets(config.teachingWidgets);
+
+  const handleUpdateWidgets = (nextWidgets: TeachingWidgetsConfig) => {
+    commitConfigChange((prev) => ({ ...prev, teachingWidgets: nextWidgets }), 'teachingWidgets');
+  };
+
+  const handleToggleWidget = (key: 'chord' | 'staff' | 'jianpu') => {
+    const cur = ensureTeachingWidgets(config.teachingWidgets);
+    const next: TeachingWidgetsConfig = {
+      ...cur,
+      [key]: {
+        ...cur[key],
+        visible: !cur[key].visible,
+      },
+    };
+    commitConfigChange((prev) => ({ ...prev, teachingWidgets: next }));
+  };
+
+  const handleResetWidgets = () => {
+    commitConfigChange((prev) => ({
+      ...prev,
+      teachingWidgets: cloneDefaultTeachingWidgets(true),
+    }));
+  };
+
+  const switchLayoutMode = (targetLayout: VisualizerLayoutMode) => {
+    commitConfigChange((prev) => {
+      if (targetLayout === 'teaching') {
+        const wasTeaching = prev.layoutMode === 'teaching';
+        if (!wasTeaching) {
+          priorVisualStateRef.current = {
+            layoutMode: prev.layoutMode,
+            showNoteBars: prev.showNoteBars ?? true,
+          };
+        }
+        const curW = ensureTeachingWidgets(prev.teachingWidgets);
+        const nextWidgets: TeachingWidgetsConfig = wasTeaching
+          ? curW
+          : {
+              chord: { ...curW.chord, visible: true },
+              staff: { ...curW.staff, visible: true },
+              jianpu: { ...curW.jianpu, visible: true },
+            };
+        return {
+          ...prev,
+          layoutMode: 'teaching',
+          showKeyboard: true,
+          showKeyLabels: true,
+          showNoteBars: false,
+          particlesEnabled: false,
+          teachingWidgets: nextWidgets,
+        };
+      }
+
+      const leavingTeaching = prev.layoutMode === 'teaching';
+      const curW = ensureTeachingWidgets(prev.teachingWidgets);
+      const nextWidgets = leavingTeaching
+        ? {
+            chord: { ...curW.chord, visible: false },
+            staff: { ...curW.staff, visible: false },
+            jianpu: { ...curW.jianpu, visible: false },
+          }
+        : prev.teachingWidgets;
+
+      const prior = priorVisualStateRef.current;
+      if (leavingTeaching && prior) {
+        priorVisualStateRef.current = null;
+        return {
+          ...prev,
+          layoutMode: targetLayout,
+          showNoteBars: prior.showNoteBars,
+          particlesEnabled: true,
+          teachingWidgets: nextWidgets,
+        };
+      }
+      return {
+        ...prev,
+        layoutMode: targetLayout,
+        particlesEnabled: true,
+        showNoteBars: leavingTeaching ? true : prev.showNoteBars,
+        teachingWidgets: nextWidgets,
+      };
+    });
+  };
+
+  const handleToggleTeachingMode = () => {
+    if (config.layoutMode === 'teaching') {
+      const targetLayout =
+        priorVisualStateRef.current && priorVisualStateRef.current.layoutMode !== 'teaching'
+          ? priorVisualStateRef.current.layoutMode
+          : 'waterfall';
+      switchLayoutMode(targetLayout);
+    } else {
+      switchLayoutMode('teaching');
+    }
+  };
+
+  const handleApplyPresetTemplate = (presetId: string) => {
+    const template = getPresetById(presetId, customPresets);
+    setActivePresetTemplateId(template.id);
+    priorVisualStateRef.current = null;
+    commitConfigChange((prev) => ({
+      ...structuredClone(template.config),
+      midiOriginalKey: prev.midiOriginalKey ?? 0,
+      fingeringDisplayKey: prev.fingeringDisplayKey ?? 0,
+      fingeringOctaveShift: prev.fingeringOctaveShift ?? 0,
+      keyLabelScale: template.isCustom
+        ? (template.config.keyLabelScale ?? 1)
+        : (prev.keyLabelScale ?? 1),
+      teachingWidgets: template.config.teachingWidgets
+        ? structuredClone(template.config.teachingWidgets)
+        : prev.teachingWidgets,
+    }));
+  };
+
+  const handleOpenSavePresetModal = () => {
+    const basePreset = getPresetById(project.presetId, customPresets);
+    setPresetNameInput(
+      `${localName.trim() || getPresetDisplayName(basePreset, locale)} · ${L('自定义', 'Custom')}`
+    );
+    setIsSavePresetOpen(true);
+  };
+
+  const handleConfirmSavePreset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = presetNameInput.trim();
+    if (!trimmed) return;
+    const now = Date.now();
+    const newPreset: VisualizerPreset = {
+      id: `custom_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      name: trimmed,
+      subtitle: 'Custom Preset',
+      description: L(
+        `基于「${localName}」参数微调保存的本地自定义预设。`,
+        `Custom preset tuned and saved locally from "${localName}".`
+      ),
+      styleLabel: buildPresetStyleLabel(config),
+      config: structuredClone(config),
+      isCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await onSaveCustomPreset(newPreset);
+    setIsSavePresetOpen(false);
+    setPresetNotice({
+      cn: `已保存预设「${trimmed}」至本地`,
+      en: `Saved preset "${trimmed}" locally`,
+    });
+    window.setTimeout(() => setPresetNotice(null), 3200);
+  };
+
+  const handleExportCurrentPreset = () => {
+    exportPresetToFile(localName || L('自定义预设', 'Custom Preset'), config);
+    setPresetNotice({
+      cn: '已导出当前预设 JSON 文件',
+      en: 'Exported preset JSON file',
+    });
+    window.setTimeout(() => setPresetNotice(null), 2800);
+  };
+
+  const startActiveAudio = useCallback(
+    (atTimeSec: number, modeOverride?: ProjectAudioSource) => {
+      const mode = modeOverride ?? audioSourceMode;
+      const bytes = loadedCustomAudioBytesRef.current;
+      const useCustom =
+        mode === 'custom' &&
+        Boolean(bytes && bytes.byteLength > 0) &&
+        Boolean(customAudioPlayerRef.current?.hasBuffer());
+
+      if (useCustom) {
+        audioRef.current?.stop();
+        customAudioPlayerRef.current?.start(atTimeSec);
+      } else {
+        customAudioPlayerRef.current?.stop();
+        audioRef.current?.start(atTimeSec);
+      }
+    },
+    [audioSourceMode]
+  );
+
+  const stopAllAudio = useCallback(() => {
+    audioRef.current?.stop();
+    customAudioPlayerRef.current?.stop();
+  }, []);
+
+  const handleSwitchAudioSource = async (nextSource: ProjectAudioSource) => {
+    setAudioSourceMode(nextSource);
+    if (isPlaying) {
+      startActiveAudio(currentTime, nextSource);
+    }
+    setSaveStatus('saving');
+    await onUpdateProject({
+      ...projectRef.current,
+      name: localName.trim() || projectRef.current.name,
+      config,
+      preferredAudioSource: nextSource,
+      updatedAt: Date.now(),
+    });
+    setSaveStatus('saved');
+  };
+
+  const handleAttachOrUpdateCustomAudio = async (
+    payload: {
+      bytes: Uint8Array;
+      mimeType: string;
+      name: string;
+      offsetSec: number;
+    } | null
+  ) => {
+    stopAllAudio();
+    setIsPlaying(false);
+    setSaveStatus('saving');
+    if (payload) {
+      setLoadedCustomAudioBytes(payload.bytes);
+      setAudioSourceMode('custom');
+      setCustomAudioOffsetSec(payload.offsetSec);
+      await onUpdateProject({
+        ...projectRef.current,
+        name: localName.trim() || projectRef.current.name,
+        config,
+        hasCustomAudio: true,
+        customAudioBytes: payload.bytes,
+        customAudioMimeType: payload.mimeType,
+        customAudioName: payload.name,
+        customAudioOffsetSec: payload.offsetSec,
+        preferredAudioSource: 'custom',
+        updatedAt: Date.now(),
+      });
+    } else {
+      setLoadedCustomAudioBytes(undefined);
+      setAudioSourceMode('synth');
+      setCustomAudioOffsetSec(0);
+      await onUpdateProject({
+        ...projectRef.current,
+        name: localName.trim() || projectRef.current.name,
+        config,
+        hasCustomAudio: false,
+        customAudioBytes: undefined,
+        customAudioMimeType: undefined,
+        customAudioName: undefined,
+        customAudioOffsetSec: 0,
+        preferredAudioSource: 'synth',
+        updatedAt: Date.now(),
+      });
+    }
+    setSaveStatus('saved');
+  };
+
+  const handleUploadCustomAudioInStudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    await handleAttachOrUpdateCustomAudio({
+      bytes: new Uint8Array(buf),
+      mimeType: file.type || 'audio/wav',
+      name: file.name,
+      offsetSec: customAudioOffsetSec,
+    });
+  };
+
+  const handleOffsetChange = async (offsetSec: number) => {
+    setCustomAudioOffsetSec(offsetSec);
+    setSaveStatus('saving');
+    await onUpdateProject({
+      ...projectRef.current,
+      name: localName.trim() || projectRef.current.name,
+      config,
+      customAudioOffsetSec: offsetSec,
+      updatedAt: Date.now(),
+    });
+    setSaveStatus('saved');
+  };
+
+  const togglePlay = useCallback(() => {
+    if (isPlayingRef.current) {
+      setIsPlaying(false);
+      stopAllAudio();
+    } else {
+      const dur = projectRef.current.parsedMidi.duration;
+      let startAt = currentTimeRef.current >= dur + 0.8 ? 0 : currentTimeRef.current;
+      if (
+        loopClipRef.current &&
+        clipStartRef.current !== null &&
+        clipEndRef.current !== null &&
+        clipEndRef.current > clipStartRef.current + 0.25 &&
+        (startAt < clipStartRef.current || startAt >= clipEndRef.current)
+      ) {
+        startAt = clipStartRef.current;
+      }
+      setCurrentTime(startAt);
+      currentTimeRef.current = startAt;
+      setIsPlaying(true);
+      startActiveAudio(startAt);
+    }
+  }, [startActiveAudio, stopAllAudio]);
+
+  const handleRestart = useCallback(() => {
+    const target =
+      loopClipRef.current && clipStartRef.current !== null ? clipStartRef.current : 0;
+    setCurrentTime(target);
+    currentTimeRef.current = target;
+    if (isPlayingRef.current) {
+      startActiveAudio(target);
+    } else {
+      audioRef.current?.seek(target);
+      customAudioPlayerRef.current?.seek(target);
+    }
+  }, [startActiveAudio]);
+
+  const handleScrub = useCallback(
+    (val: number) => {
+      const clamped = Math.max(0, Math.min(projectRef.current.parsedMidi.duration + 1.5, val));
+      setCurrentTime(clamped);
+      currentTimeRef.current = clamped;
+      if (isPlayingRef.current) {
+        startActiveAudio(clamped);
+      } else {
+        audioRef.current?.seek(clamped);
+        customAudioPlayerRef.current?.seek(clamped);
+      }
+    },
+    [startActiveAudio]
+  );
+
+  const handleSetClipStart = useCallback(() => {
+    const t = Number(currentTimeRef.current.toFixed(1));
+    setClipStartSec(t);
+    if (clipEndRef.current !== null && clipEndRef.current <= t + 0.25) {
+      setClipEndSec(Number(Math.min(projectRef.current.parsedMidi.duration, t + 10).toFixed(1)));
+    }
+    showNotice(`已设片段起点 A (${t.toFixed(1)}s)`, `Set clip start A (${t.toFixed(1)}s)`);
+  }, [showNotice]);
+
+  const handleSetClipEnd = useCallback(() => {
+    const t = Number(Math.max(0.5, currentTimeRef.current).toFixed(1));
+    if (clipStartRef.current === null || clipStartRef.current >= t - 0.25) {
+      setClipStartSec(Math.max(0, Number((t - 10).toFixed(1))));
+    }
+    setClipEndSec(t);
+    setLoopClip(true);
+    showNotice(`已设片段终点 B (${t.toFixed(1)}s) 并开启循环`, `Set clip end B (${t.toFixed(1)}s) & loop on`);
+  }, [showNotice]);
+
+  // Global Studio keyboard shortcuts (Space, arrows, 0/Home, M, F, H, [/], ?, Undo/Redo)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isSavePresetOpen) {
+          setIsSavePresetOpen(false);
+          return;
+        }
+        if (isShortcutsOpen) {
+          setIsShortcutsOpen(false);
+          return;
+        }
+        if (isMoreMenuOpen) {
+          setIsMoreMenuOpen(false);
+          return;
+        }
+        if (cinemaMode) {
+          setCinemaMode(false);
+          return;
+        }
+      }
+      if (isExportOpen || isSavePresetOpen) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && lower === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && lower === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleScrub(currentTimeRef.current - (e.shiftKey ? 1 : 5));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleScrub(currentTimeRef.current + (e.shiftKey ? 1 : 5));
+      } else if (e.key === 'Home' || e.key === '0') {
+        e.preventDefault();
+        handleRestart();
+      } else if (lower === 'm') {
+        e.preventDefault();
+        setMuted((v) => !v);
+      } else if (lower === 'f') {
+        e.preventDefault();
+        setCinemaMode((v) => !v);
+      } else if (lower === 'h') {
+        e.preventDefault();
+        setEditingWidgetHandles((v) => !v);
+      } else if (e.key === '[') {
+        e.preventDefault();
+        handleSetClipStart();
+      } else if (e.key === ']') {
+        e.preventDefault();
+        handleSetClipEnd();
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setIsShortcutsOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    handleUndo,
+    handleRedo,
+    isSavePresetOpen,
+    isShortcutsOpen,
+    isMoreMenuOpen,
+    isExportOpen,
+    cinemaMode,
+    togglePlay,
+    handleScrub,
+    handleRestart,
+    handleSetClipStart,
+    handleSetClipEnd,
+  ]);
+
+  const handleAudioSync = useCallback(
+    (t: number) => {
+      currentTimeRef.current = t;
+      if (
+        loopClipRef.current &&
+        clipStartRef.current !== null &&
+        clipEndRef.current !== null &&
+        clipEndRef.current > clipStartRef.current + 0.25 &&
+        t >= clipEndRef.current
+      ) {
+        const loopStart = clipStartRef.current;
+        setCurrentTime(loopStart);
+        currentTimeRef.current = loopStart;
+        startActiveAudio(loopStart);
+        return;
+      }
+      if (isCustomAudioReady) {
+        customAudioPlayerRef.current?.syncSongTime(t);
+      } else {
+        audioRef.current?.syncSongTime(t);
+      }
+    },
+    [isCustomAudioReady, startActiveAudio]
+  );
+
+  const handleTimeUpdate = useCallback((t: number) => {
+    setCurrentTime(t);
+  }, []);
+
+  const handleEnded = useCallback(() => {
+    if (
+      loopClipRef.current &&
+      clipStartRef.current !== null &&
+      clipEndRef.current !== null &&
+      clipEndRef.current > clipStartRef.current + 0.25
+    ) {
+      const start = clipStartRef.current;
+      setCurrentTime(start);
+      currentTimeRef.current = start;
+      startActiveAudio(start);
+      return;
+    }
+    setIsPlaying(false);
+    stopAllAudio();
+  }, [startActiveAudio, stopAllAudio]);
+
+  const stageAspectRatio: StageAspectRatio = config.aspectRatio ?? 'auto';
+  const exportInitialAspectRatio: ExportAspectRatio =
+    stageAspectRatio === '9:16' || stageAspectRatio === '1:1' ? stageAspectRatio : '16:9';
+  const activeClipRange =
+    clipStartSec !== null && clipEndSec !== null && clipEndSec > clipStartSec + 0.25
+      ? { startSec: clipStartSec, endSec: clipEndSec }
+      : null;
+
+  // Mathematically locked aspect stage wrapper classes so Canvas + Handles match exported aspect ratio 1:1
+  const stageBoxStyle: React.CSSProperties =
+    stageAspectRatio === 'auto'
+      ? { width: '100%', height: '100%' }
+      : stageAspectRatio === '16:9'
+      ? { aspectRatio: '16 / 9', maxWidth: '100%', maxHeight: '100%', width: '100%' }
+      : stageAspectRatio === '9:16'
+      ? { aspectRatio: '9 / 16', maxHeight: '100%', maxWidth: '100%', height: '100%' }
+      : { aspectRatio: '1 / 1', maxHeight: '100%', maxWidth: '100%', height: '100%' };
+
+  return (
+    <div className="min-h-screen lg:h-screen w-full flex flex-col bg-[#08090D] text-zinc-100 lg:overflow-hidden">
+      {/* Hidden Replace MIDI File Input */}
+      <input
+        ref={replaceMidiInputRef}
+        type="file"
+        accept=".mid,.midi"
+        onChange={handleReplaceMidiFile}
+        className="hidden"
+      />
+
+      {/* Studio Top Bar */}
+      <header className="h-14 px-3 sm:px-5 border-b border-white/[0.08] bg-[#0C0E14] flex items-center justify-between gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => {
+              stopAllAudio();
+              setIsPlaying(false);
+              onBack();
+            }}
+            className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span className="hidden sm:inline">{getBackLabel(fromView, locale)}</span>
+          </button>
+
+          <span className="text-white/15 select-none hidden sm:inline" aria-hidden="true">/</span>
+
+          <input
+            type="text"
+            value={localName}
+            onChange={(e) => handleNameChange(e.target.value)}
+            aria-label={L('作品名称', 'Project name')}
+            className="bg-transparent text-sm font-semibold text-white px-2 py-1 rounded-md border border-transparent hover:border-white/10 focus:border-[#F2B705] focus:bg-[#08090D] focus:outline-none truncate max-w-[140px] sm:max-w-[240px]"
+          />
+
+          <span className="hidden xl:inline-flex items-center gap-1 text-xs text-zinc-500 whitespace-nowrap shrink-0">
+            {saveStatus === 'saving' ? (
+              L('保存中...', 'Saving...')
+            ) : (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                {L('已保存', 'Saved')}
+              </>
+            )}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {presetNotice && (
+            <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300 whitespace-nowrap">
+              <Check className="w-3.5 h-3.5" />
+              {L(presetNotice.cn, presetNotice.en)}
+              {presetNotice.canUndo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleUndo();
+                    setPresetNotice(null);
+                  }}
+                  className="ml-1 underline text-[#F2B705] hover:text-white font-medium"
+                >
+                  {L('撤销', 'Undo')}
+                </button>
+              )}
+            </span>
+          )}
+
+          {/* Undo / Redo History Controls */}
+          <div className="hidden sm:flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#08090D] p-0.5">
+            <button
+              type="button"
+              disabled={undoStack.length === 0}
+              onClick={handleUndo}
+              className="p-1.5 rounded text-zinc-300 hover:text-white hover:bg-white/[0.06] disabled:opacity-30 disabled:pointer-events-none transition-colors"
+              title={L('撤销参数调整 (Ctrl/Cmd+Z)', 'Undo parameter change (Ctrl/Cmd+Z)')}
+              aria-label={L('撤销', 'Undo')}
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={redoStack.length === 0}
+              onClick={handleRedo}
+              className="p-1.5 rounded text-zinc-300 hover:text-white hover:bg-white/[0.06] disabled:opacity-30 disabled:pointer-events-none transition-colors"
+              title={L('重做参数调整 (Ctrl/Cmd+Shift+Z)', 'Redo parameter change (Ctrl/Cmd+Shift+Z)')}
+              aria-label={L('重做', 'Redo')}
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Quick Aspect Ratio Switcher */}
+          <div
+            className="hidden md:flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08]"
+            role="group"
+            aria-label={L('画布画幅比例', 'Stage aspect ratio')}
+          >
+            {(
+              [
+                { id: 'auto', label: L('自适应', 'Auto') },
+                { id: '16:9', label: '16:9' },
+                { id: '9:16', label: '9:16' },
+                { id: '1:1', label: '1:1' },
+              ] as { id: StageAspectRatio; label: string }[]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => updateConfig('aspectRatio', opt.id)}
+                className={`px-2 py-1 text-[11px] font-mono rounded transition-colors whitespace-nowrap ${
+                  stageAspectRatio === opt.id
+                    ? 'bg-[#F2B705]/20 text-[#F2B705] font-medium'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+                title={L(`切换画布预览与导出比例：${opt.label}`, `Preview & export aspect ratio: ${opt.label}`)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Cinema Fullscreen Toggle */}
+          <button
+            type="button"
+            onClick={() => setCinemaMode((v) => !v)}
+            className={`hidden lg:flex items-center justify-center w-8 h-8 rounded-lg border transition-colors ${
+              cinemaMode
+                ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
+                : 'border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06]'
+            }`}
+            title={cinemaMode ? L('退出剧场预览 (F)', 'Exit cinema preview (F)') : L('剧场大屏预览 (F)', 'Cinema preview (F)')}
+            aria-label={L('切换剧场大屏预览', 'Toggle cinema preview')}
+          >
+            {cinemaMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              stopAllAudio();
+              setIsPlaying(false);
+              onOpenInPractice();
+            }}
+            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 hover:text-white border border-white/[0.1] hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
+            title={L('带着当前曲目与视觉参数前往练习模式', 'Open this song and visual settings in Practice mode')}
+          >
+            <GraduationCap className="w-3.5 h-3.5 text-[#F2B705]" />
+            {L('去练琴', 'Practice')}
+          </button>
+
+          {/* More Actions Dropdown Menu */}
+          <div className="relative" ref={moreMenuRef}>
+            <button
+              type="button"
+              onClick={() => setIsMoreMenuOpen((v) => !v)}
+              className="w-8 h-8 rounded-lg border border-white/[0.1] text-zinc-300 hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors"
+              aria-label={L('更多工程操作', 'More project actions')}
+              aria-expanded={isMoreMenuOpen}
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+
+            {isMoreMenuOpen && (
+              <div className="absolute right-0 mt-2 w-52 rounded-xl bg-[#12151F] border border-white/[0.12] shadow-2xl py-1.5 z-50 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    replaceMidiInputRef.current?.click();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <FileMusic className="w-3.5 h-3.5 text-[#F2B705]" />
+                  {L('替换 MIDI 曲目（保留样式）', 'Replace MIDI File')}
+                </button>
+                {onDuplicateProject && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMoreMenuOpen(false);
+                      void onDuplicateProject({
+                        ...projectRef.current,
+                        name: localName.trim() || projectRef.current.name,
+                        config,
+                        customAudioBytes: loadedCustomAudioBytes,
+                      });
+                    }}
+                    className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-zinc-400" />
+                    {L('创建作品副本', 'Duplicate Project')}
+                  </button>
+                )}
+                <div className="my-1 border-t border-white/[0.07]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    handleOpenSavePresetModal();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5 text-[#F2B705]" />
+                  {L('保存当前样式为预设', 'Save Style as Preset')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    handleExportCurrentPreset();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-zinc-400" />
+                  {L('导出预设参数 JSON', 'Export Preset JSON')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    handleResetPreset();
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-zinc-400" />
+                  {L('重置为初始预设', 'Reset to Initial Preset')}
+                </button>
+                <div className="my-1 border-t border-white/[0.07]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    setIsShortcutsOpen(true);
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center justify-between"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Keyboard className="w-3.5 h-3.5 text-zinc-400" />
+                    {L('键盘快捷键指南', 'Keyboard Shortcuts')}
+                  </span>
+                  <kbd className="text-[10px] font-mono text-zinc-500">?</kbd>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <LanguageToggle compact />
+          <button
+            type="button"
+            onClick={() => {
+              if (isPlaying) {
+                setIsPlaying(false);
+                stopAllAudio();
+              }
+              setIsExportOpen(true);
+            }}
+            className="px-3.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Film className="w-3.5 h-3.5" />
+            {L('导出 MP4', 'Export MP4')}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Studio Split: Stage + Inspector */}
+      <div className="flex-1 flex flex-col lg:flex-row min-h-0">
+        {/* Left/Center Canvas Stage + Transport */}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
+          <div className="relative flex-1 min-h-[340px] sm:min-h-[420px] lg:min-h-0 flex items-center justify-center overflow-hidden p-0 sm:p-2">
+            {/* Aspect-Ratio Locked Stage Box */}
+            <div
+              style={stageBoxStyle}
+              className={`relative overflow-hidden ${
+                stageAspectRatio !== 'auto'
+                  ? 'rounded-lg border border-white/[0.12] shadow-2xl bg-[#08090D]'
+                  : 'w-full h-full'
+              }`}
+            >
+              <VisualizerCanvas
+                parsedMidi={project.parsedMidi}
+                config={config}
+                currentTime={currentTime}
+                isPlaying={isPlaying}
+                speed={speed}
+                uiTimeThrottleMs={80}
+                onAudioSync={handleAudioSync}
+                onTimeUpdate={handleTimeUpdate}
+                onCanvasReady={(el) => {
+                  stageCanvasRef.current = el;
+                }}
+                onEnded={handleEnded}
+              />
+
+              {/* Interactive Drag & Resize Handles for Canvas-Native Score/Chord Widgets */}
+              <TeachingWidgetHandles
+                config={config}
+                editingEnabled={editingWidgetHandles}
+                onChangeWidgets={handleUpdateWidgets}
+                onChangeKeyboardHeight={(ratio) => updateConfig('keyboardHeightRatio', ratio)}
+              />
+
+              {/* Initial paused play overlay hint */}
+              {!isPlaying && currentTime === 0 && (
+                <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    className="pointer-events-auto w-16 h-16 rounded-full bg-[#F2B705] text-[#08090D] flex items-center justify-center shadow-2xl hover:scale-105 transition-transform"
+                    aria-label={L('开始播放预览', 'Start preview playback')}
+                  >
+                    <Play className="w-7 h-7 ml-0.5 fill-current" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Top-right Quick Teaching Stage & Canvas Widget Controls */}
+            <div className="absolute top-3 right-3 z-30">
+              <StageTeachingToolbar
+                config={config}
+                editingHandles={editingWidgetHandles}
+                onToggleEditingHandles={() => setEditingWidgetHandles((v) => !v)}
+                onToggleTeachingMode={handleToggleTeachingMode}
+                onToggleWidget={handleToggleWidget}
+                onResetWidgets={handleResetWidgets}
+              />
+            </div>
+          </div>
+
+          {/* Upgraded Transport Bar with Note-Density Minimap & A-B Clip Loop */}
+          <StudioTimelineBar
+            parsedMidi={project.parsedMidi}
+            config={config}
+            currentTime={currentTime}
+            isPlaying={isPlaying}
+            speed={speed}
+            volume={volume}
+            muted={muted}
+            hasCustomAudio={hasCustomAudio}
+            audioSourceMode={audioSourceMode}
+            clipStartSec={clipStartSec}
+            clipEndSec={clipEndSec}
+            loopClip={loopClip}
+            onTogglePlay={togglePlay}
+            onRestart={handleRestart}
+            onScrub={handleScrub}
+            onChangeSpeed={setSpeed}
+            onChangeVolume={(v) => {
+              setVolume(v);
+              if (v > 0 && muted) setMuted(false);
+            }}
+            onToggleMuted={() => setMuted((v) => !v)}
+            onSwitchAudioSource={(src) => void handleSwitchAudioSource(src)}
+            onSetClipStart={handleSetClipStart}
+            onSetClipEnd={handleSetClipEnd}
+            onToggleLoopClip={() => setLoopClip((v) => !v)}
+            onClearClip={() => {
+              setClipStartSec(null);
+              setClipEndSec(null);
+              setLoopClip(false);
+            }}
+          />
+        </div>
+
+        {/* Right Parameter Inspector Sidebar (hidden in Cinema Mode) */}
+        {!cinemaMode && (
+        <aside className="w-full lg:w-[352px] border-t lg:border-t-0 lg:border-l border-white/[0.08] bg-[#0E1017] flex flex-col shrink-0">
+          {/* 4 Clean, High-Clarity Inspector Tabs */}
+          <div className="grid grid-cols-4 border-b border-white/[0.08] shrink-0">
+            {(
+              [
+                { id: 'visual', label: L('视觉', 'Visual'), icon: Sparkles },
+                { id: 'colors', label: L('配色', 'Colors'), icon: Palette },
+                { id: 'keys', label: L('琴键', 'Keys'), icon: LayoutGrid },
+                { id: 'teaching-audio', label: L('教学与音频', 'Teach & Audio'), icon: BookOpen },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`py-2.5 px-1 flex flex-col items-center justify-center gap-1 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap ${
+                    active
+                      ? 'border-[#F2B705] text-[#F2B705] bg-white/[0.02]'
+                      : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span className="truncate max-w-full">{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Quick 2-Level Preset Template Switcher */}
+          <div className="px-4 py-2.5 border-b border-white/[0.08] bg-[#0A0C12] flex items-center gap-2 shrink-0">
+            <label htmlFor="studio-preset-template" className="text-[11px] text-zinc-400 whitespace-nowrap shrink-0">
+              {L('预设模板', 'Preset')}
+            </label>
+            <select
+              id="studio-preset-template"
+              value={activePresetTemplateId}
+              onChange={(e) => handleApplyPresetTemplate(e.target.value)}
+              className="flex-1 min-w-0 bg-[#08090D] border border-white/[0.1] rounded-md px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#F2B705]"
+            >
+              {PRESET_FAMILIES.map((family) => (
+                <optgroup
+                  key={family.id}
+                  label={`${getFamilyDisplayName(family, locale)}${family.releaseOrder >= 3 ? ' · NEW' : ''} (${family.variants.length})`}
+                >
+                  {family.variants.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {getPresetDisplayName(v, locale)} · {getPresetVariantDisplayName(v, locale)}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+              {customPresets.length > 0 && (
+                <optgroup
+                  label={L(
+                    `我的自定义预设（${customPresets.length}款）`,
+                    `My Custom Presets (${customPresets.length})`
+                  )}
+                >
+                  {customPresets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+          </div>
+
+          {/* Inspector Controls */}
+          <div className="flex-1 lg:overflow-y-auto studio-scroll p-5 space-y-5">
+            {activeTab === 'visual' && (
+              <>
+                {/* 21 Visual Engine Layouts */}
+                <div>
+                  <span className="block text-xs font-medium text-zinc-300 mb-2">
+                    {L(
+                      `视觉几何引擎（${PRESET_FAMILIES.length} 类效果）`,
+                      `Visual Engine (${PRESET_FAMILIES.length} Layouts)`
+                    )}
+                  </span>
+                  <div className="grid grid-cols-2 gap-1.5 max-h-52 overflow-y-auto studio-scroll pr-0.5">
+                    {PRESET_FAMILIES.map((family) => ({
+                      id: family.layoutMode,
+                      label:
+                        family.releaseOrder >= 3
+                          ? `${getLayoutName(family.layoutMode, locale)} · NEW`
+                          : getLayoutName(family.layoutMode, locale),
+                    })).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => switchLayoutMode(m.id)}
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium text-left truncate transition-colors ${
+                          config.layoutMode === m.id
+                            ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                            : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                  <ToggleControl
+                    label={L('显示下落音符条', 'Show Falling Note Bars')}
+                    checked={config.layoutMode !== 'teaching' && (config.showNoteBars ?? true)}
+                    onChange={(v) => updateConfig('showNoteBars', v)}
+                  />
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    {config.layoutMode === 'teaching'
+                      ? L(
+                          '当前为「纯净教学」模式，已自动关闭全部粒子与下落音符条，仅保留钢琴与教学组件。',
+                          'Clean Teaching mode is active — particles and falling bars are hidden, keeping only the piano and teaching widgets.'
+                        )
+                      : L(
+                          '当前视觉模式默认开启粒子效果；若需零粒子教学舞台，可切换至「纯净教学」模式。',
+                          'Particles are enabled in this visual layout. Switch to Clean Teaching mode for a zero-particle instructional stage.'
+                        )}
+                  </p>
+                </div>
+
+                {/* Note Style & Motion */}
+                <div className="space-y-4">
+                  <div>
+                    <span className="block text-xs font-medium text-zinc-300 mb-2">
+                      {L('音符材质样式', 'Note Bar Style')}
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(Object.keys(NOTE_STYLE_NAMES) as NoteStyle[]).map((styleKey) => {
+                        const active = (config.noteStyle ?? 'solid-glow') === styleKey;
+                        return (
+                          <button
+                            key={styleKey}
+                            type="button"
+                            onClick={() => updateConfig('noteStyle', styleKey)}
+                            className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors ${
+                              active
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                            }`}
+                          >
+                            {getNoteStyleName(styleKey, locale)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <SliderControl
+                    label={L('音符下落流速', 'Note Fall Speed')}
+                    value={config.noteFallSpeed}
+                    min={180}
+                    max={640}
+                    step={10}
+                    display={`${config.noteFallSpeed} px/s`}
+                    onChange={(v) => updateConfig('noteFallSpeed', v)}
+                  />
+                  <SliderControl
+                    label={L('音符圆角半径', 'Note Corner Radius')}
+                    value={config.noteCornerRadius}
+                    min={0}
+                    max={10}
+                    step={0.5}
+                    display={`${config.noteCornerRadius} px`}
+                    onChange={(v) => updateConfig('noteCornerRadius', v)}
+                  />
+                </div>
+
+                <div
+                  className={`pt-3 border-t border-white/[0.08] space-y-5 transition-opacity ${
+                    config.layoutMode !== 'teaching'
+                      ? ''
+                      : 'opacity-45 pointer-events-none'
+                  }`}
+                >
+                  <div>
+                    <span className="block text-xs font-medium text-zinc-300 mb-2">
+                      {L('粒子形态', 'Particle Shape')}
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(Object.keys(PARTICLE_SHAPE_NAMES) as ParticleShape[]).map((shape) => {
+                        const active = (config.particleShape ?? 'glow') === shape;
+                        return (
+                          <button
+                            key={shape}
+                            type="button"
+                            onClick={() => updateConfig('particleShape', shape)}
+                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium text-center transition-colors ${
+                              active
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                            }`}
+                          >
+                            {getParticleShapeName(shape, locale)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <SliderControl
+                    label={L('粒子发射密度', 'Particle Density')}
+                    value={config.particleDensity}
+                    min={0.2}
+                    max={2.5}
+                    step={0.05}
+                    display={`${Math.round(config.particleDensity * 100)}%`}
+                    onChange={(v) => updateConfig('particleDensity', v)}
+                  />
+                  <SliderControl
+                    label={L('粒子光点大小', 'Particle Size')}
+                    value={config.particleSize}
+                    min={0.5}
+                    max={2.4}
+                    step={0.05}
+                    display={`${config.particleSize.toFixed(2)}x`}
+                    onChange={(v) => updateConfig('particleSize', v)}
+                  />
+                  <SliderControl
+                    label={L('喷射初速度', 'Launch Speed')}
+                    value={config.particleSpeed}
+                    min={0.4}
+                    max={2.2}
+                    step={0.05}
+                    display={`${config.particleSpeed.toFixed(2)}x`}
+                    onChange={(v) => updateConfig('particleSpeed', v)}
+                  />
+                  <SliderControl
+                    label={L('重力 / 浮力方向', 'Gravity / Lift')}
+                    value={config.particleGravity}
+                    min={-1.5}
+                    max={1.5}
+                    step={0.05}
+                    display={
+                      config.particleGravity < -0.1
+                        ? L(`上升余烬 (${config.particleGravity.toFixed(2)})`, `Rising Embers (${config.particleGravity.toFixed(2)})`)
+                        : config.particleGravity > 0.1
+                        ? L(`下坠火花 (${config.particleGravity.toFixed(2)})`, `Falling Sparks (${config.particleGravity.toFixed(2)})`)
+                        : L('零重力悬浮', 'Zero-G Float')
+                    }
+                    onChange={(v) => updateConfig('particleGravity', v)}
+                  />
+                  <SliderControl
+                    label={L('运动拖尾长度', 'Motion Trail')}
+                    value={config.particleTrail}
+                    min={0}
+                    max={0.95}
+                    step={0.05}
+                    display={`${Math.round(config.particleTrail * 100)}%`}
+                    onChange={(v) => updateConfig('particleTrail', v)}
+                  />
+                  <SliderControl
+                    label={L('音符辉光强度', 'Note Glow Intensity')}
+                    value={config.noteGlowIntensity}
+                    min={0}
+                    max={2.0}
+                    step={0.05}
+                    display={`${Math.round(config.noteGlowIntensity * 100)}%`}
+                    onChange={(v) => updateConfig('noteGlowIntensity', v)}
+                  />
+
+                  <div className="pt-3 border-t border-white/[0.08] space-y-3">
+                    <ToggleControl
+                      label={L('击键冲击波光环', 'Keystrike Shockwaves')}
+                      checked={config.shockwaveEnabled}
+                      onChange={(v) => updateConfig('shockwaveEnabled', v)}
+                    />
+                    <ToggleControl
+                      label={L('垂直光柱射束', 'Vertical Light Beams')}
+                      checked={config.lightBeamEnabled}
+                      onChange={(v) => updateConfig('lightBeamEnabled', v)}
+                    />
+                    <ToggleControl
+                      label={L('舞台悬浮星尘', 'Ambient Stage Dust')}
+                      checked={config.ambientDustEnabled}
+                      onChange={(v) => updateConfig('ambientDustEnabled', v)}
+                    />
+                  </div>
+                </div>
+
+                {/* Velocity Sensitivity & Decay */}
+                <div className="pt-3 border-t border-white/[0.08] space-y-4">
+                  <span className="block text-xs font-semibold text-zinc-200">
+                    {L('力度响应与余晖', 'Velocity & Decay')}
+                  </span>
+                  <SliderControl
+                    label={L('力度响应灵敏度', 'Velocity Sensitivity')}
+                    value={config.velocitySensitivity}
+                    min={0.3}
+                    max={2.0}
+                    step={0.05}
+                    display={`${config.velocitySensitivity.toFixed(2)}x`}
+                    onChange={(v) => updateConfig('velocitySensitivity', v)}
+                  />
+                  <SliderControl
+                    label={L('粒子爆发触发阈值', 'Burst Velocity Threshold')}
+                    value={config.triggerThreshold}
+                    min={0}
+                    max={0.6}
+                    step={0.02}
+                    display={`Velocity ≥ ${Math.round(config.triggerThreshold * 127)}`}
+                    onChange={(v) => updateConfig('triggerThreshold', v)}
+                  />
+                  <SliderControl
+                    label={L('余晖衰减速度', 'Afterglow Decay')}
+                    value={config.decaySpeed}
+                    min={0.4}
+                    max={2.0}
+                    step={0.05}
+                    display={`${config.decaySpeed.toFixed(2)}x`}
+                    onChange={(v) => updateConfig('decaySpeed', v)}
+                  />
+                </div>
+              </>
+            )}
+
+            {activeTab === 'colors' && (
+              <>
+                <div>
+                  <span className="block text-xs font-medium text-zinc-300 mb-2">
+                    {L('音符着色模式', 'Coloring Mode')}
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'dual-hand', label: L('左右手双色', 'Dual-Hand Split') },
+                        { id: 'pitch-spectrum', label: L('音高彩虹光谱', 'Pitch Spectrum') },
+                        { id: 'velocity-heat', label: L('力度热力渐变', 'Velocity Heat') },
+                        { id: 'monochrome-glow', label: L('单色流金层次', 'Monochrome Glow') },
+                      ] as { id: ColorMode; label: string }[]
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => updateConfig('colorMode', m.id)}
+                        className={`px-3 py-2 rounded-lg border text-xs font-medium text-left transition-colors ${
+                          config.colorMode === m.id
+                            ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                            : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 pt-2">
+                  <ColorControl
+                    label={L('主色 (右手/高力度)', 'Primary (RH / Loud)')}
+                    value={config.primaryColor}
+                    onChange={(v) => updateConfig('primaryColor', v)}
+                  />
+                  <ColorControl
+                    label={L('副色 (左手/低力度)', 'Secondary (LH / Soft)')}
+                    value={config.secondaryColor}
+                    onChange={(v) => updateConfig('secondaryColor', v)}
+                  />
+                  <ColorControl
+                    label={L('冲击辉光色', 'Glow Highlight')}
+                    value={config.glowColor}
+                    onChange={(v) => updateConfig('glowColor', v)}
+                  />
+                  <ColorControl
+                    label={L('舞台背景色', 'Stage Background')}
+                    value={config.backgroundColor}
+                    onChange={(v) => updateConfig('backgroundColor', v)}
+                  />
+                </div>
+
+                <div className="pt-2">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-medium text-zinc-300">
+                      {L('舞台背景氛围', 'Stage Backdrop')}
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      {L('防断层优化', 'Anti-Banding')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'pure-solid', label: L('纯净底色', 'Pure Solid') },
+                        { id: 'smooth-glow', label: L('柔和光晕', 'Smooth Glow') },
+                        { id: 'horizon-wash', label: L('柔雾天幕', 'Horizon Wash') },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (config.backgroundStyle ?? 'pure-solid') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateConfig('backgroundStyle', opt.id)}
+                          className={`px-2.5 py-2 rounded-lg border text-xs font-medium text-center transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                              : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-white/[0.08]">
+                  <span className="block text-xs font-medium text-zinc-300 mb-2.5">
+                    {L('快捷配色方案', 'Quick Color Palettes')}
+                  </span>
+                  <div className="space-y-2">
+                    {COLOR_SWATCHES.map((sw) => (
+                      <button
+                        key={sw.labelEn}
+                        type="button"
+                        onClick={() => applySwatch(sw)}
+                        className="w-full px-3 py-2 rounded-lg bg-[#08090D] border border-white/[0.08] hover:border-white/25 flex items-center justify-between transition-colors"
+                      >
+                        <span className="text-xs text-zinc-200">{L(sw.labelCn, sw.labelEn)}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: sw.primary }} />
+                          <span className="w-3.5 h-3.5 rounded-full" style={{ backgroundColor: sw.secondary }} />
+                          <span className="w-3.5 h-3.5 rounded-full border border-white/20" style={{ backgroundColor: sw.bg }} />
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-white/[0.08]">
+                  <span className="block text-xs font-medium text-zinc-300 mb-2">
+                    {L('画布预览与导出画幅比例', 'Stage & Export Aspect Ratio')}
+                  </span>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        { id: 'auto', label: L('自适应', 'Auto') },
+                        { id: '16:9', label: '16:9' },
+                        { id: '9:16', label: '9:16' },
+                        { id: '1:1', label: '1:1' },
+                      ] as { id: StageAspectRatio; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateConfig('aspectRatio', opt.id)}
+                        className={`py-2 rounded-lg border text-xs font-mono font-medium transition-colors ${
+                          stageAspectRatio === opt.id
+                            ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                            : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {activeTab === 'keys' && (
+              <>
+                {config.layoutMode !== 'radial' &&
+                  config.layoutMode !== 'mirror' &&
+                  config.layoutMode !== 'orbit' &&
+                  config.layoutMode !== 'tunnel' &&
+                  config.layoutMode !== 'kaleidoscope' &&
+                  config.layoutMode !== 'vortex' && (
+                    <div className="pt-3 border-t border-white/[0.08] space-y-4">
+                      <ToggleControl
+                        label={
+                          config.layoutMode === 'scroll'
+                            ? L('显示左侧钢琴键盘', 'Show Left Piano Keyboard')
+                            : L('显示底部钢琴键盘', 'Show Bottom Piano Keyboard')
+                        }
+                        checked={config.showKeyboard}
+                        onChange={(v) => updateConfig('showKeyboard', v)}
+                      />
+                      {config.showKeyboard && (
+                        <>
+                          <SliderControl
+                            label={
+                              config.layoutMode === 'scroll'
+                                ? L('钢琴键盘宽度', 'Keyboard Width')
+                                : L('底部钢琴高度', 'Keyboard Height')
+                            }
+                            value={config.keyboardHeightRatio}
+                            min={0.08}
+                            max={0.38}
+                            step={0.01}
+                            display={`${Math.round(config.keyboardHeightRatio * 100)}% (${Math.round(
+                              config.keyboardHeightRatio * 1080
+                            )}px)`}
+                            onChange={(v) => updateConfig('keyboardHeightRatio', v)}
+                          />
+
+                          <div className="pt-3 border-t border-white/[0.08] space-y-3">
+                            <ToggleControl
+                              label={L('显示琴键标签', 'Show Key Labels')}
+                              checked={config.showKeyLabels ?? true}
+                              onChange={(v) => updateConfig('showKeyLabels', v)}
+                            />
+                            <p className="text-[11px] text-zinc-500 leading-relaxed">
+                              {L(
+                                '绘制在琴键正上方，不影响琴键表面底部的 C1–C8 标记。',
+                                'Rendered right above the keys without covering C1–C8 octave markings.'
+                              )}
+                            </p>
+                            {(config.showKeyLabels ?? true) && (
+                              <div className="space-y-3">
+                                <div>
+                                  <span className="block text-xs font-medium text-zinc-300 mb-2">
+                                    {L('标签显示模式', 'Label Style')}
+                                  </span>
+                                  <div className="grid grid-cols-2 gap-2">
+                                    {(
+                                      [
+                                        {
+                                          id: 'fixed',
+                                          label: L('固定调（音名）', 'Fixed (Note Names)'),
+                                          sub: L('真实音高 C/C#/Db', 'Pitch names C/C#/Db'),
+                                        },
+                                        {
+                                          id: 'jianpu',
+                                          label: L('首调（简谱）', 'Movable (Jianpu)'),
+                                          sub: L('随指法基准调换算', 'Follows key signature'),
+                                        },
+                                      ] as { id: KeyLabelMode; label: string; sub: string }[]
+                                    ).map((opt) => {
+                                      const active = (config.keyLabelMode ?? 'fixed') === opt.id;
+                                      return (
+                                        <button
+                                          key={opt.id}
+                                          type="button"
+                                          onClick={() => updateConfig('keyLabelMode', opt.id)}
+                                          className={`px-3 py-2 rounded-lg border text-left transition-colors ${
+                                            active
+                                              ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                              : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                                          }`}
+                                        >
+                                          <div className="text-xs font-medium">{opt.label}</div>
+                                          <div className="text-[11px] text-zinc-500 mt-0.5">{opt.sub}</div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                                <SliderControl
+                                  label={L('音名标签大小', 'Key Label Size')}
+                                  value={config.keyLabelScale ?? 1}
+                                  min={0.6}
+                                  max={2.2}
+                                  step={0.05}
+                                  display={`${Math.round((config.keyLabelScale ?? 1) * 100)}%`}
+                                  onChange={(v) => updateConfig('keyLabelScale', v)}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                <div className="pt-3 border-t border-white/[0.08]">
+                  <span className="block text-xs font-medium text-zinc-300 mb-2">
+                    {L('键盘键数与音域范围', 'Keyboard Range')}
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'full88', label: L('88 键全音域', '88-Key Full'), sub: L('A0 – C8 (默认)', 'A0 – C8 (Default)') },
+                        { id: 'keys76', label: L('76 键标准', '76-Key Standard'), sub: 'E1 – G7' },
+                        { id: 'keys61', label: L('61 键标准', '61-Key Compact'), sub: 'C2 – C7' },
+                        { id: 'auto', label: L('智能贴合曲目', 'Auto-Fit Song'), sub: L('自适应音域', 'Adaptive span') },
+                      ] as { id: KeyRangeMode; label: string; sub: string }[]
+                    ).map((opt) => {
+                      const active = config.keyRangeMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateConfig('keyRangeMode', opt.id)}
+                          className={`px-3 py-2 rounded-lg border text-left transition-colors ${
+                            active
+                              ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                              : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                          }`}
+                        >
+                          <div className="text-xs font-medium">{opt.label}</div>
+                          <div className="text-[11px] font-mono text-zinc-500 mt-0.5">{opt.sub}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                {/* Visual Fingering Offset integrated cleanly inside Keys tab */}
+                {(() => {
+                  const origKey = config.midiOriginalKey ?? 0;
+                  const dispKey = config.fingeringDisplayKey ?? 0;
+                  const octShift = config.fingeringOctaveShift ?? 0;
+                  const visualShift = getVisualSemitoneShift(config);
+                  const origLabel = getKeySignatureLabel(origKey, locale);
+                  const dispLabel = getKeySignatureLabel(dispKey, locale);
+
+                  return (
+                    <div className="pt-4 border-t border-white/[0.08] space-y-4">
+                      <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-1">
+                        <div className="text-xs font-semibold text-white">
+                          {L('指法显示反向偏移（纯视觉层）', 'Visual Fingering Offset (Display Only)')}
+                        </div>
+                        <p className="text-[11px] text-zinc-400 leading-relaxed">
+                          {L(
+                            '适用于电钢开启移调录制的 MIDI。仅偏移画面音符与琴键高亮以还原指法，播放与导出声音保持原调。',
+                            'For hardware-transposed MIDI. Visually shifts highlighted keys to match your hand fingering while keeping audio pitch unchanged.'
+                          )}
+                        </p>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-zinc-300 mb-2">
+                          {L('MIDI 原始调（声音）', 'MIDI Original Key (Audio)')}
+                        </span>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {KEY_SIGNATURE_OPTIONS.map((k) => (
+                            <button
+                              key={k.value}
+                              type="button"
+                              onClick={() => updateConfig('midiOriginalKey', k.value)}
+                              className={`py-1.5 px-1.5 rounded-lg border text-xs font-mono font-medium transition-colors ${
+                                origKey === k.value
+                                  ? 'bg-white/[0.1] border-white/60 text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:border-white/20'
+                              }`}
+                            >
+                              {k.shortLabel}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-[#F2B705] mb-2">
+                          {L('指法显示调（琴键与简谱基准）', 'Fingering Display Key (Jianpu Base)')}
+                        </span>
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {KEY_SIGNATURE_OPTIONS.map((k) => (
+                            <button
+                              key={k.value}
+                              type="button"
+                              onClick={() => updateConfig('fingeringDisplayKey', k.value)}
+                              className={`py-1.5 px-1.5 rounded-lg border text-xs font-mono font-medium transition-colors ${
+                                dispKey === k.value
+                                  ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:border-white/20'
+                              }`}
+                            >
+                              {k.shortLabel}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-zinc-300 mb-2">
+                          {L('八度修正', 'Octave Adjustment')}
+                        </span>
+                        <div className="grid grid-cols-3 gap-2">
+                          {(
+                            [
+                              { val: -1, label: '-1 Oct' },
+                              { val: 0, label: L('标准 (0)', 'Std (0)') },
+                              { val: 1, label: '+1 Oct' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.val}
+                              type="button"
+                              onClick={() => updateConfig('fingeringOctaveShift', opt.val)}
+                              className={`py-1.5 px-2 rounded-lg border text-[11px] font-mono transition-colors ${
+                                octShift === opt.val
+                                  ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:border-white/20'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {visualShift !== 0 && (
+                        <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="text-zinc-400">{L('当前视觉偏移', 'Active Visual Offset')}</span>
+                            <span className="font-mono font-semibold text-[#F2B705]">
+                              {origLabel} → {dispLabel} ({visualShift > 0 ? `+${visualShift}` : visualShift})
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              commitConfigChange((prev) => ({
+                                ...prev,
+                                midiOriginalKey: 0,
+                                fingeringDisplayKey: 0,
+                                fingeringOctaveShift: 0,
+                              }));
+                            }}
+                            className="w-full py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white border border-white/[0.1] hover:bg-white/[0.05] transition-colors"
+                          >
+                            {L('恢复原位高亮（不偏移）', 'Reset Visual Offset')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </>
+            )}
+
+            {activeTab === 'teaching-audio' && (
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                  <ToggleControl
+                    label={L('一键进入「纯净教学」舞台', 'Clean Teaching Stage')}
+                    checked={config.layoutMode === 'teaching'}
+                    onChange={() => handleToggleTeachingMode()}
+                  />
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    {L(
+                      '开启后自动隐藏粒子与音符条，仅保留底部钢琴与可拖动/缩放教学组件，并原样录制进导出 MP4。',
+                      'Hides particles and falling bars, leaving only the piano and draggable teaching widgets — recorded directly into MP4 exports.'
+                    )}
+                  </p>
+                </div>
+
+                {/* One-Click Teaching Layout Templates */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-zinc-200">
+                      {L('一键排版模板', 'One-Click Layout Templates')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleResetWidgets}
+                      className="text-[11px] text-[#F2B705] hover:underline whitespace-nowrap"
+                    >
+                      {L('重置默认', 'Reset')}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {TEACHING_LAYOUT_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => handleApplyTeachingTemplate(tpl.id)}
+                        className="p-2.5 rounded-lg bg-[#08090D] border border-white/[0.08] hover:border-[#F2B705]/70 text-left transition-colors"
+                      >
+                        <div className="text-xs font-medium text-zinc-100">
+                          {L(tpl.cnName, tpl.enName)}
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
+                          {L(tpl.cnDesc, tpl.enDesc)}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 1. Chord Widget Config */}
+                <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                  <ToggleControl
+                    label={L('和弦展示组件 (如 C Maj9)', 'Chord Display (e.g. C Maj9)')}
+                    checked={teachingWidgets.chord.visible}
+                    onChange={(v) =>
+                      handleUpdateWidgets({
+                        ...teachingWidgets,
+                        chord: { ...teachingWidgets.chord, visible: v },
+                      })
+                    }
+                  />
+                  {teachingWidgets.chord.visible && (
+                    <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                      <ToggleControl
+                        label={L('显示和弦级数 (如 Imaj7)', 'Show Scale Degree (e.g. Imaj7)')}
+                        checked={teachingWidgets.chord.showDegree}
+                        onChange={(v) =>
+                          handleUpdateWidgets({
+                            ...teachingWidgets,
+                            chord: { ...teachingWidgets.chord, showDegree: v },
+                          })
+                        }
+                      />
+                      <ToggleControl
+                        label={L('显示构成音', 'Show Chord Tones')}
+                        checked={teachingWidgets.chord.showNotes}
+                        onChange={(v) =>
+                          handleUpdateWidgets({
+                            ...teachingWidgets,
+                            chord: { ...teachingWidgets.chord, showNotes: v },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* 2. Staff Widget Config */}
+                <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                  <ToggleControl
+                    label={L('五线谱组件', 'Staff Notation Widget')}
+                    checked={teachingWidgets.staff.visible}
+                    onChange={(v) =>
+                      handleUpdateWidgets({
+                        ...teachingWidgets,
+                        staff: { ...teachingWidgets.staff, visible: v },
+                      })
+                    }
+                  />
+                  {teachingWidgets.staff.visible && (
+                    <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'grand', label: L('大谱表', 'Grand') },
+                            { id: 'treble', label: L('高音谱', 'Treble') },
+                            { id: 'bass', label: L('低音谱', 'Bass') },
+                          ] as { id: TeachingStaffClefMode; label: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateWidgets({
+                                ...teachingWidgets,
+                                staff: { ...teachingWidgets.staff, clefs: opt.id },
+                              })
+                            }
+                            className={`py-1.5 rounded-md border text-[11px] font-medium transition-colors ${
+                              teachingWidgets.staff.clefs === opt.id
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      <ToggleControl
+                        label={L('左侧对齐显示音名 (C B E D)', 'Left-Aligned Note Names (C B E D)')}
+                        checked={teachingWidgets.staff.showLeftNoteNames}
+                        onChange={(v) =>
+                          handleUpdateWidgets({
+                            ...teachingWidgets,
+                            staff: { ...teachingWidgets.staff, showLeftNoteNames: v },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* 3. Jianpu + Chords Widget Config */}
+                <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                  <ToggleControl
+                    label={L('简谱（带和弦）组件', 'Jianpu + Chords Widget')}
+                    checked={teachingWidgets.jianpu.visible}
+                    onChange={(v) =>
+                      handleUpdateWidgets({
+                        ...teachingWidgets,
+                        jianpu: { ...teachingWidgets.jianpu, visible: v },
+                      })
+                    }
+                  />
+                  {teachingWidgets.jianpu.visible && (
+                    <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-zinc-400">
+                          {L('同屏显示小节数', 'Bars Per Line')}
+                        </span>
+                        <div className="grid grid-cols-3 gap-1">
+                          {([2, 4, 8] as const).map((bars) => (
+                            <button
+                              key={bars}
+                              type="button"
+                              onClick={() =>
+                                handleUpdateWidgets({
+                                  ...teachingWidgets,
+                                  jianpu: { ...teachingWidgets.jianpu, barsPerPage: bars },
+                                })
+                              }
+                              className={`px-2 py-1 rounded border text-[11px] font-mono transition-colors ${
+                                teachingWidgets.jianpu.barsPerPage === bars
+                                  ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                  : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              {L(`${bars}小节`, `${bars} bars`)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-zinc-400">
+                          {L('简谱排版模式', 'Jianpu Layout')}
+                        </span>
+                        <div className="grid grid-cols-2 gap-1">
+                          {(
+                            [
+                              { id: 'grand', label: L('双手双行', 'Two-Line') },
+                              { id: 'melody', label: L('单行旋律', 'Melody Only') },
+                            ] as { id: TeachingTaiwanVoice; label: string }[]
+                          ).map((opt) => {
+                            const isSelected =
+                              opt.id === 'grand'
+                                ? teachingWidgets.jianpu.voice === 'grand' ||
+                                  teachingWidgets.jianpu.voice === 'all'
+                                : teachingWidgets.jianpu.voice === 'melody' ||
+                                  teachingWidgets.jianpu.voice === 'right';
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateWidgets({
+                                    ...teachingWidgets,
+                                    jianpu: { ...teachingWidgets.jianpu, voice: opt.id },
+                                  })
+                                }
+                                className={`px-2.5 py-1 rounded border text-[11px] transition-colors whitespace-nowrap ${
+                                  isSelected
+                                    ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                    : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <ToggleControl
+                        label={L('简谱上方显示和弦标记', 'Show Chords Above Jianpu')}
+                        checked={teachingWidgets.jianpu.showChords}
+                        onChange={(v) =>
+                          handleUpdateWidgets({
+                            ...teachingWidgets,
+                            jianpu: { ...teachingWidgets.jianpu, showChords: v },
+                          })
+                        }
+                      />
+                      <ToggleControl
+                        label={L('简谱节奏时值线 (_ / –)', 'Show Rhythm Beams (_ / –)')}
+                        checked={teachingWidgets.jianpu.showRhythm ?? true}
+                        onChange={(v) =>
+                          handleUpdateWidgets({
+                            ...teachingWidgets,
+                            jianpu: { ...teachingWidgets.jianpu, showRhythm: v },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Real Piano / Custom Audio Track Section (unified in Teach & Audio tab) */}
+                <div className="pt-4 border-t border-white/[0.08] space-y-4">
+                  <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">
+                        {L('作品音频轨（电钢原声 / 本地导入）', 'Project Audio Track (Real Piano / Local)')}
+                      </span>
+                      <input
+                        ref={customAudioInputRef}
+                        type="file"
+                        accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac"
+                        onChange={handleUploadCustomAudioInStudio}
+                        className="hidden"
+                      />
+                    </div>
+
+                    {loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0 ? (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleSwitchAudioSource('custom')}
+                            className={`py-2 px-2 rounded-lg border text-xs font-medium transition-colors ${
+                              audioSourceMode === 'custom'
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {L('使用真实录音', 'Use Real Audio')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSwitchAudioSource('synth')}
+                            className={`py-2 px-2 rounded-lg border text-xs font-medium transition-colors ${
+                              audioSourceMode === 'synth'
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {L('使用合成钢琴', 'Use Built-in Synth')}
+                          </button>
+                        </div>
+
+                        <div className="text-[11px] space-y-1">
+                          <div className="text-emerald-400 font-medium truncate">
+                            {project.customAudioName || L('已绑定真实原声音轨.wav', 'Attached Real Audio.wav')}
+                          </div>
+                          <div className="font-mono text-zinc-500">
+                            {(loadedCustomAudioBytes.byteLength / (1024 * 1024)).toFixed(2)} MB
+                            {customAudioDuration ? ` · ${customAudioDuration.toFixed(1)}s` : ''}
+                          </div>
+                        </div>
+
+                        <SliderControl
+                          label={L('音画同步微调', 'A/V Sync Offset')}
+                          value={Math.round(customAudioOffsetSec * 1000)}
+                          min={-500}
+                          max={500}
+                          step={5}
+                          display={`${
+                            customAudioOffsetSec > 0 ? '+' : ''
+                          }${Math.round(customAudioOffsetSec * 1000)} ms`}
+                          onChange={(ms) => void handleOffsetChange(ms / 1000)}
+                        />
+
+                        <div className="grid grid-cols-3 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => customAudioInputRef.current?.click()}
+                            className="py-1.5 px-2 rounded-lg border border-white/[0.1] bg-[#0E1017] hover:border-white/25 text-[11px] text-zinc-200 flex items-center justify-center gap-1"
+                          >
+                            <Upload className="w-3 h-3" />
+                            {L('替换', 'Replace')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (loadedCustomAudioBytes) {
+                                downloadAudioBytes(
+                                  loadedCustomAudioBytes,
+                                  project.customAudioName || `${localName || 'audio'}.wav`,
+                                  project.customAudioMimeType || 'audio/wav'
+                                );
+                              }
+                            }}
+                            className="py-1.5 px-2 rounded-lg border border-white/[0.1] bg-[#0E1017] hover:border-white/25 text-[11px] text-zinc-200 flex items-center justify-center gap-1"
+                          >
+                            <Download className="w-3 h-3" />
+                            {L('导出', 'Save')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleAttachOrUpdateCustomAudio(null)}
+                            className="py-1.5 px-2 rounded-lg border border-white/[0.08] text-[11px] text-zinc-400 hover:text-rose-300 flex items-center justify-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            {L('移除', 'Remove')}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <p className="text-[11px] text-zinc-500 leading-relaxed">
+                          {L(
+                            '可导入电钢录制或宿主软件（GarageBand / Logic 等）导出的真实钢琴音频 (.wav / .mp3 / .m4a)，用于舞台同步回放及 MP4 视频导出。',
+                            'Import real piano recordings from a digital piano or DAW (.wav / .mp3 / .m4a) for synced playback and MP4 export.'
+                          )}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => customAudioInputRef.current?.click()}
+                          className="w-full py-2 px-3 rounded-lg border border-dashed border-white/20 hover:border-[#F2B705] text-xs text-zinc-200 hover:text-white flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Upload className="w-3.5 h-3.5 text-[#F2B705]" />
+                          {L('导入本地真实音频替换合成音色', 'Import Real Audio Track')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pt-1 space-y-2 text-xs text-zinc-400">
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="flex items-center gap-1.5 text-zinc-300 font-medium">
+                        <Sliders className="w-3.5 h-3.5 text-[#F2B705]" />
+                        {L('当前 MIDI 曲目信息', 'Current MIDI Track Info')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => replaceMidiInputRef.current?.click()}
+                        className="text-[11px] text-[#F2B705] hover:underline"
+                      >
+                        {L('替换 MIDI', 'Replace MIDI')}
+                      </button>
+                    </div>
+                    <div className="flex justify-between font-mono">
+                      <span>{L('源文件', 'Source File')}</span>
+                      <span className="text-zinc-200 truncate max-w-[180px]">{project.midiFileName}</span>
+                    </div>
+                    <div className="flex justify-between font-mono">
+                      <span>{L('音符总数', 'Total Notes')}</span>
+                      <span className="text-zinc-200">{project.parsedMidi.notes.length}</span>
+                    </div>
+                    <div className="flex justify-between font-mono">
+                      <span>{L('基准速度', 'Tempo')}</span>
+                      <span className="text-zinc-200">{project.parsedMidi.bpm} BPM</span>
+                    </div>
+                    <div className="flex justify-between font-mono">
+                      <span>{L('拍号 / 音轨', 'Time Sig / Tracks')}</span>
+                      <span className="text-zinc-200">
+                        {project.parsedMidi.timeSignature[0]}/{project.parsedMidi.timeSignature[1]} ·{' '}
+                        {L(`${project.parsedMidi.tracks} 轨`, `${project.parsedMidi.tracks} trk`)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </aside>
+        )}
+      </div>
+
+      {/* Lazy-Loaded MP4 Export Modal */}
+      {isExportOpen && (
+        <Suspense fallback={null}>
+          <ExportModal
+            isOpen={isExportOpen}
+            projectName={localName}
+            parsedMidi={project.parsedMidi}
+            config={config}
+            initialAspectRatio={exportInitialAspectRatio}
+            clipRange={activeClipRange}
+            customAudioBytes={loadedCustomAudioBytes}
+            customAudioName={project.customAudioName}
+            customAudioOffsetSec={customAudioOffsetSec}
+            preferredAudioSource={audioSourceMode}
+            onAttachCustomAudio={(payload) => void handleAttachOrUpdateCustomAudio(payload)}
+            onOffsetChange={(sec) => void handleOffsetChange(sec)}
+            onClose={() => setIsExportOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* Keyboard Shortcuts Reference Modal */}
+      <ShortcutsHelpModal
+        isOpen={isShortcutsOpen}
+        onClose={() => setIsShortcutsOpen(false)}
+      />
+
+      {/* Save Custom Preset Modal */}
+      {isSavePresetOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="save-preset-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsSavePresetOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl bg-[#11131B] border border-white/10 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
+              <h2 id="save-preset-modal-title" className="text-base font-semibold text-white">
+                {L('保存当前效果为预设', 'Save Current Style as Preset')}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setIsSavePresetOpen(false)}
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.06]"
+                aria-label={L('关闭', 'Close')}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmSavePreset} className="p-5 space-y-4">
+              <div>
+                <label htmlFor="custom-preset-name" className="block text-xs font-medium text-zinc-300 mb-2">
+                  {L('预设名称', 'Preset Name')}
+                </label>
+                <input
+                  id="custom-preset-name"
+                  type="text"
+                  value={presetNameInput}
+                  onChange={(e) => setPresetNameInput(e.target.value)}
+                  placeholder={L('例如：深夜流金 76键', 'e.g. Midnight Gold 76-Key')}
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#090A0F] border border-white/10 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-[#F2B705]"
+                  autoFocus
+                  required
+                />
+                <p className="text-[11px] text-zinc-500 mt-2">
+                  {L(
+                    `当前配置：${buildLocalizedPresetStyleLabel(config, locale)}，保存后将在画廊与新建作品中随时复用。`,
+                    `Config: ${buildLocalizedPresetStyleLabel(config, locale)}. Saved presets can be reused in the Gallery and new projects.`
+                  )}
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => setIsSavePresetOpen(false)}
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06]"
+                >
+                  {L('取消', 'Cancel')}
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531]"
+                >
+                  {L('保存至本地预设库', 'Save to Local Library')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const SliderControl: React.FC<{
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  display: string;
+  onChange: (val: number) => void;
+}> = ({ label, value, min, max, step, display, onChange }) => (
+  <div>
+    <div className="flex items-center justify-between text-xs mb-2">
+      <span className="text-zinc-300 font-medium">{label}</span>
+      <span className="font-mono text-[#F2B705]">{display}</span>
+    </div>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(parseFloat(e.target.value))}
+      className="studio-slider w-full"
+    />
+  </div>
+);
+
+const ToggleControl: React.FC<{
+  label: string;
+  checked: boolean;
+  onChange: (val: boolean) => void;
+}> = ({ label, checked, onChange }) => (
+  <div className="flex items-center justify-between">
+    <span className="text-xs font-medium text-zinc-300">{label}</span>
+    <button
+      type="button"
+      onClick={() => onChange(!checked)}
+      className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+        checked ? 'bg-[#F2B705]' : 'bg-zinc-700'
+      }`}
+      aria-pressed={checked}
+    >
+      <div
+        className={`w-4 h-4 rounded-full bg-white transition-transform ${
+          checked ? 'translate-x-5' : 'translate-x-0'
+        }`}
+      />
+    </button>
+  </div>
+);
+
+const ColorControl: React.FC<{
+  label: string;
+  value: string;
+  onChange: (val: string) => void;
+}> = ({ label, value, onChange }) => (
+  <label className="block p-2.5 rounded-lg bg-[#08090D] border border-white/[0.08] cursor-pointer hover:border-white/20 transition-colors">
+    <span className="block text-[11px] text-zinc-400 mb-1.5 truncate">{label}</span>
+    <div className="flex items-center gap-2">
+      <input
+        type="color"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-6 h-6 rounded bg-transparent border-0 cursor-pointer p-0"
+      />
+      <span className="text-xs font-mono text-zinc-200 uppercase">{value}</span>
+    </div>
+  </label>
+);
+
+export default StudioEditorView;

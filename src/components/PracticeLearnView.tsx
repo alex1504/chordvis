@@ -1,0 +1,3337 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Award,
+  BookmarkPlus,
+  Check,
+  FileUp,
+  Keyboard,
+  Pause,
+  Play,
+  RefreshCw,
+  Repeat,
+  RotateCcw,
+  SkipForward,
+  Sliders,
+  Sparkles,
+  Target,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { LivePianoAudioEngine, MidiAudioEngine } from '../lib/audioEngine';
+import { DEMO_MIDI_TRACKS } from '../lib/demoMidis';
+import {
+  QWERTY_KEY_OFFSETS,
+  WebMidiController,
+  midiToNoteName,
+} from '../lib/midiInput';
+import { parseMidiFile } from '../lib/midiParser';
+import {
+  KEY_SIGNATURE_OPTIONS,
+  PRESET_FAMILIES,
+  VISUALIZER_PRESETS,
+  getKeyLabelText,
+  getPresetById,
+  getVisualSemitoneShift,
+} from '../lib/presets';
+import { VisualizerEngine } from '../lib/visualizerEngine';
+import {
+  AppView,
+  IntervalDirection,
+  IntervalDrillConfig,
+  IntervalRootMode,
+  IntervalSubMode,
+  IntervalTier,
+  KeyLabelMode,
+  KeyRangeMode,
+  MidiInputDeviceInfo,
+  MidiNote,
+  ParsedMidi,
+  PracticeHandMode,
+  PracticeModeType,
+  PracticeRenderOverlay,
+  SavedProject,
+  SightAccidentalMode,
+  SightClefMode,
+  SightReadingDrillConfig,
+  SightSubMode,
+  SightTextureMode,
+  TeachingScoreConfig,
+  TeachingStaffClefMode,
+  TeachingTaiwanVoice,
+  VisualizerConfig,
+  VisualizerPreset,
+} from '../types/visualizer';
+import { useI18n } from '../lib/i18n';
+import {
+  getDemoTrackDisplay,
+  getFamilyDisplayName,
+  getKeySignatureLabel,
+  getPresetDisplayName,
+  getPresetStyleLabelLocalized,
+  getPresetVariantDisplayName,
+} from '../lib/presetI18n';
+import { DrillPracticeStage } from './DrillPracticeStage';
+import { StageOverlayToolbar, StageScoreOverlays } from './StageScoreOverlays';
+import { TeachingScoreStage } from './TeachingScoreStage';
+import { TopNavHeader } from './TopNavHeader';
+
+const TEACHING_STORAGE_KEY = 'chordvis_teaching_config_v1';
+const INTERVAL_DRILL_STORAGE_KEY = 'chordvis_interval_drill_v1';
+const SIGHT_DRILL_STORAGE_KEY = 'chordvis_sight_drill_v1';
+const PRACTICE_VISUAL_STORAGE_KEY = 'chordvis_practice_visual_v1';
+
+interface PracticeVisualPrefs {
+  presetId: string;
+  showKeyLabels: boolean;
+  keyLabelMode: KeyLabelMode;
+  keyLabelScale: number;
+  keyRangeMode: KeyRangeMode;
+  keyboardHeightRatio: number;
+  midiOriginalKey: number;
+  fingeringDisplayKey: number;
+  showChordOverlay: boolean;
+  showStaffOverlay: boolean;
+  showJianpuOverlay?: boolean;
+}
+
+function loadInitialPracticeVisualPrefs(): Partial<PracticeVisualPrefs> {
+  try {
+    const raw = localStorage.getItem(PRACTICE_VISUAL_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as Partial<PracticeVisualPrefs>;
+  } catch {
+    return {};
+  }
+}
+
+const DEFAULT_INTERVAL_CONFIG: IntervalDrillConfig = {
+  subMode: 'ear-play',
+  direction: 'up',
+  tier: 'basic',
+  rootMode: 'fixed-c4',
+  roundSize: 10,
+  focusWeak: false,
+  showRootOnKeyboard: true,
+  delayedHintSec: 3,
+};
+
+const DEFAULT_SIGHT_CONFIG: SightReadingDrillConfig = {
+  subMode: 'flash',
+  clef: 'grand',
+  keyTonicPc: 0,
+  texture: 'single',
+  accidentals: 'diatonic',
+  phraseBars: 2,
+  bpm: 72,
+  roundSize: 20,
+  focusWeak: false,
+  delayedHintSec: 0,
+};
+
+function loadInitialIntervalConfig(): IntervalDrillConfig {
+  try {
+    const raw = localStorage.getItem(INTERVAL_DRILL_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_INTERVAL_CONFIG };
+    return { ...DEFAULT_INTERVAL_CONFIG, ...(JSON.parse(raw) as Partial<IntervalDrillConfig>) };
+  } catch {
+    return { ...DEFAULT_INTERVAL_CONFIG };
+  }
+}
+
+function loadInitialSightConfig(): SightReadingDrillConfig {
+  try {
+    const raw = localStorage.getItem(SIGHT_DRILL_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SIGHT_CONFIG };
+    return { ...DEFAULT_SIGHT_CONFIG, ...(JSON.parse(raw) as Partial<SightReadingDrillConfig>) };
+  } catch {
+    return { ...DEFAULT_SIGHT_CONFIG };
+  }
+}
+
+const DEFAULT_TEACHING_CONFIG: TeachingScoreConfig = {
+  subMode: 'wait',
+  moveMode: 'dock',
+  moduleOrder: ['chord', 'staff', 'taiwan'],
+  freePositions: {
+    chord: { x: 0, y: 0 },
+    staff: { x: 0, y: 0 },
+    taiwan: { x: 0, y: 0 },
+  },
+  showChord: true,
+  showStaff: true,
+  showTaiwan: true,
+  showKeyboard: true,
+  chordGranularity: 'bar',
+  showChordDegree: true,
+  staffClefs: 'grand',
+  taiwanBarCount: 4,
+  taiwanShowRhythm: true,
+  taiwanVoice: 'grand',
+  lockPositions: false,
+};
+
+function loadInitialTeachingConfig(): TeachingScoreConfig {
+  try {
+    const raw = localStorage.getItem(TEACHING_STORAGE_KEY);
+    if (!raw) return structuredClone(DEFAULT_TEACHING_CONFIG);
+    const parsed = JSON.parse(raw) as Partial<TeachingScoreConfig>;
+    return {
+      ...structuredClone(DEFAULT_TEACHING_CONFIG),
+      ...parsed,
+      moduleOrder:
+        Array.isArray(parsed.moduleOrder) && parsed.moduleOrder.length === 3
+          ? parsed.moduleOrder
+          : ['chord', 'staff', 'taiwan'],
+      freePositions: {
+        ...DEFAULT_TEACHING_CONFIG.freePositions,
+        ...(parsed.freePositions ?? {}),
+      },
+    };
+  } catch {
+    return structuredClone(DEFAULT_TEACHING_CONFIG);
+  }
+}
+
+interface PracticeLearnViewProps {
+  projects: SavedProject[];
+  customPresets: VisualizerPreset[];
+  initialProject?: SavedProject | null;
+  onNavigate: (view: AppView, options?: { scrollToProjects?: boolean }) => void;
+  onOpenUploadModal?: () => void;
+  onUpdateProject?: (updated: SavedProject) => Promise<void>;
+  onCreateProject?: (project: SavedProject) => Promise<void>;
+  onOpenInEditor?: (project: SavedProject) => void;
+}
+
+interface PracticeStep {
+  index: number;
+  time: number;
+  notes: MidiNote[];
+  targetDisplayMidis: number[];
+}
+
+function buildPracticeSteps(
+  notes: MidiNote[],
+  handMode: PracticeHandMode,
+  visualShift: number
+): PracticeStep[] {
+  const filtered = notes.filter((n) => handMode === 'both' || n.hand === handMode);
+  const steps: PracticeStep[] = [];
+  const CHORD_WINDOW = 0.035;
+
+  for (const n of filtered) {
+    const dispMidi = Math.max(21, Math.min(108, n.midi + visualShift));
+    const last = steps[steps.length - 1];
+    if (last && Math.abs(n.time - last.time) <= CHORD_WINDOW) {
+      last.notes.push(n);
+      if (!last.targetDisplayMidis.includes(dispMidi)) {
+        last.targetDisplayMidis.push(dispMidi);
+      }
+    } else {
+      steps.push({
+        index: steps.length,
+        time: n.time,
+        notes: [n],
+        targetDisplayMidis: [dispMidi],
+      });
+    }
+  }
+  return steps;
+}
+
+function formatSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
+  projects,
+  customPresets,
+  initialProject,
+  onNavigate,
+  onOpenUploadModal: _onOpenUploadModal,
+  onUpdateProject,
+  onCreateProject,
+  onOpenInEditor,
+}) => {
+  const { locale, L } = useI18n();
+  const initialVisualPrefs = useMemo(() => loadInitialPracticeVisualPrefs(), []);
+
+  // Initial track selection: initialProject -> first demo
+  const [sourceKey, setSourceKey] = useState<string>(() =>
+    initialProject ? `proj:${initialProject.id}` : `demo:${DEMO_MIDI_TRACKS[0].id}`
+  );
+  const [uploadedTrack, setUploadedTrack] = useState<{
+    name: string;
+    bytes: Uint8Array;
+    parsed: ParsedMidi;
+  } | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [uploadError, setUploadError] = useState<{ cn: string; en: string } | null>(null);
+
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(() =>
+    initialProject
+      ? initialProject.presetId
+      : initialVisualPrefs.presetId || VISUALIZER_PRESETS[0].id
+  );
+
+  const [config, setConfig] = useState<VisualizerConfig>(() => {
+    if (initialProject) {
+      return structuredClone(initialProject.config);
+    }
+    const basePreset = getPresetById(
+      initialVisualPrefs.presetId || VISUALIZER_PRESETS[0].id,
+      customPresets
+    );
+    return {
+      ...structuredClone(basePreset.config),
+      layoutMode: basePreset.config.layoutMode === 'teaching' ? 'waterfall' : basePreset.config.layoutMode,
+      particlesEnabled: true,
+      showKeyLabels: initialVisualPrefs.showKeyLabels ?? true,
+      keyLabelMode: initialVisualPrefs.keyLabelMode ?? 'fixed',
+      keyLabelScale: initialVisualPrefs.keyLabelScale ?? 1,
+      keyRangeMode: initialVisualPrefs.keyRangeMode ?? basePreset.config.keyRangeMode,
+      keyboardHeightRatio:
+        initialVisualPrefs.keyboardHeightRatio ?? basePreset.config.keyboardHeightRatio,
+      midiOriginalKey: initialVisualPrefs.midiOriginalKey ?? 0,
+      fingeringDisplayKey: initialVisualPrefs.fingeringDisplayKey ?? 0,
+    };
+  });
+
+  // Right inspector tab
+  const [rightTab, setRightTab] = useState<'mode' | 'loop' | 'device'>('mode');
+  const [projectActionNotice, setProjectActionNotice] = useState<{ cn: string; en: string } | null>(
+    null
+  );
+
+  // Practice Core State
+  const [practiceMode, setPracticeMode] = useState<PracticeModeType>('wait');
+  const [handMode, setHandMode] = useState<PracticeHandMode>('both');
+  const [autoAccompaniment, setAutoAccompaniment] = useState(true);
+  const [speed, setSpeed] = useState(1.0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isWaitingForKey, setIsWaitingForKey] = useState(false);
+  const [songTime, setSongTime] = useState(0);
+
+  // A-B Loop state
+  const [loopA, setLoopA] = useState<number | null>(null);
+  const [loopB, setLoopB] = useState<number | null>(null);
+  const [abLoopEnabled, setAbLoopEnabled] = useState(false);
+
+  // Scoring & Feedback
+  const [completedStepsCount, setCompletedStepsCount] = useState(0);
+  const [hitNotesCount, setHitNotesCount] = useState(0);
+  const [mistakeCount, setMistakeCount] = useState(0);
+  const [streak, setStreak] = useState(0);
+  const [bestStreak, setBestStreak] = useState(0);
+  const [feedbackMsg, setFeedbackMsg] = useState<{ cn: string; en: string }>({
+    cn: '点击「开始练习」或直接按目标琴键开始',
+    en: 'Click Play or press the highlighted target keys to begin',
+  });
+  const [feedbackTone, setFeedbackTone] = useState<'neutral' | 'good' | 'warn'>('neutral');
+  const [isCompleted, setIsCompleted] = useState(false);
+
+  // Wait target UI state
+  const [waitingDisplayMidis, setWaitingDisplayMidis] = useState<number[]>([]);
+  const [matchedDisplayMidis, setMatchedDisplayMidis] = useState<number[]>([]);
+
+  // Input & Audio state
+  const [midiDevices, setMidiDevices] = useState<MidiInputDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('all');
+  const [qwertyEnabled, setQwertyEnabled] = useState(true);
+  const [qwertyOctaveOffset, setQwertyOctaveOffset] = useState(0);
+  const [volume, setVolume] = useState(0.85);
+  const [muted, setMuted] = useState(false);
+
+  // Zero-particle Teaching Score Mode state
+  const [teachingConfig, setTeachingConfig] = useState<TeachingScoreConfig>(loadInitialTeachingConfig);
+  const [intervalConfig, setIntervalConfig] = useState<IntervalDrillConfig>(loadInitialIntervalConfig);
+  const [sightConfig, setSightConfig] = useState<SightReadingDrillConfig>(loadInitialSightConfig);
+  const [liveAudioEngine, setLiveAudioEngine] = useState<LivePianoAudioEngine | null>(null);
+  const [userHeldSnapshotMap, setUserHeldSnapshotMap] = useState<Map<number, boolean>>(
+    () => new Map()
+  );
+  const [userHeldList, setUserHeldList] = useState<number[]>([]);
+
+  // Floating stage overlays for particle practice modes (inherit Studio teachingWidgets when arriving from Studio)
+  const [showChordOverlay, setShowChordOverlay] = useState<boolean>(() =>
+    initialProject?.config.teachingWidgets
+      ? Boolean(initialProject.config.teachingWidgets.chord.visible)
+      : Boolean(initialVisualPrefs.showChordOverlay)
+  );
+  const [showStaffOverlay, setShowStaffOverlay] = useState<boolean>(() =>
+    initialProject?.config.teachingWidgets
+      ? Boolean(initialProject.config.teachingWidgets.staff.visible)
+      : Boolean(initialVisualPrefs.showStaffOverlay)
+  );
+  const [showJianpuOverlay, setShowJianpuOverlay] = useState<boolean>(() =>
+    initialProject?.config.teachingWidgets
+      ? Boolean(initialProject.config.teachingWidgets.jianpu.visible)
+      : Boolean(initialVisualPrefs.showJianpuOverlay)
+  );
+  const [lastSongPracticeMode, setLastSongPracticeMode] = useState<'wait' | 'flow' | 'watch'>('wait');
+  const [lastDrillMode, setLastDrillMode] = useState<'intervals' | 'sight-reading'>('intervals');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(TEACHING_STORAGE_KEY, JSON.stringify(teachingConfig));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [teachingConfig]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(INTERVAL_DRILL_STORAGE_KEY, JSON.stringify(intervalConfig));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [intervalConfig]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIGHT_DRILL_STORAGE_KEY, JSON.stringify(sightConfig));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [sightConfig]);
+
+  useEffect(() => {
+    try {
+      const payload: PracticeVisualPrefs = {
+        presetId: selectedPresetId,
+        showKeyLabels: config.showKeyLabels ?? true,
+        keyLabelMode: config.keyLabelMode ?? 'fixed',
+        keyLabelScale: config.keyLabelScale ?? 1,
+        keyRangeMode: config.keyRangeMode,
+        keyboardHeightRatio: config.keyboardHeightRatio,
+        midiOriginalKey: config.midiOriginalKey ?? 0,
+        fingeringDisplayKey: config.fingeringDisplayKey ?? 0,
+        showChordOverlay,
+        showStaffOverlay,
+        showJianpuOverlay,
+      };
+      localStorage.setItem(PRACTICE_VISUAL_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    selectedPresetId,
+    config.showKeyLabels,
+    config.keyLabelMode,
+    config.keyLabelScale,
+    config.keyRangeMode,
+    config.keyboardHeightRatio,
+    config.midiOriginalKey,
+    config.fingeringDisplayKey,
+    showChordOverlay,
+    showStaffOverlay,
+    showJianpuOverlay,
+  ]);
+
+  // Refs for real-time engine & timing
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<VisualizerEngine | null>(null);
+  const songAudioRef = useRef<MidiAudioEngine | null>(null);
+  const liveAudioRef = useRef<LivePianoAudioEngine | null>(null);
+  const midiCtrlRef = useRef<WebMidiController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const drillInputHandlerRef = useRef<((midi: number, velocity: number) => boolean) | null>(null);
+  const drillSpaceActionRef = useRef<(() => void) | null>(null);
+
+  const parsedDemoMap = useMemo(() => {
+    const map = new Map<string, ParsedMidi>();
+    for (const track of DEMO_MIDI_TRACKS) {
+      map.set(track.id, parseMidiFile(track.getBytes(), track.title));
+    }
+    return map;
+  }, []);
+
+  const activeParsedMidi = useMemo<ParsedMidi>(() => {
+    if (sourceKey === 'uploaded' && uploadedTrack) {
+      return uploadedTrack.parsed;
+    }
+    if (sourceKey.startsWith('proj:')) {
+      const pid = sourceKey.slice(5);
+      const found = projects.find((p) => p.id === pid);
+      if (found) return found.parsedMidi;
+    }
+    const did = sourceKey.startsWith('demo:') ? sourceKey.slice(5) : DEMO_MIDI_TRACKS[0].id;
+    return parsedDemoMap.get(did) ?? parsedDemoMap.get(DEMO_MIDI_TRACKS[0].id)!;
+  }, [sourceKey, uploadedTrack, projects, parsedDemoMap]);
+
+  const activeProjectIfAny = useMemo(
+    () => (sourceKey.startsWith('proj:') ? projects.find((p) => p.id === sourceKey.slice(5)) ?? null : null),
+    [sourceKey, projects]
+  );
+
+  const visualShift = getVisualSemitoneShift(config);
+  const practiceSteps = useMemo(
+    () => buildPracticeSteps(activeParsedMidi.notes, handMode, visualShift),
+    [activeParsedMidi.notes, handMode, visualShift]
+  );
+
+  // Mutable refs accessed inside RAF and MIDI callbacks
+  const configRef = useRef(config);
+  configRef.current = config;
+  const parsedMidiRef = useRef(activeParsedMidi);
+  parsedMidiRef.current = activeParsedMidi;
+  const stepsRef = useRef(practiceSteps);
+  stepsRef.current = practiceSteps;
+  const practiceModeRef = useRef(practiceMode);
+  practiceModeRef.current = practiceMode;
+  const teachingSubModeRef = useRef<'watch' | 'wait'>(teachingConfig.subMode);
+  teachingSubModeRef.current = teachingConfig.subMode;
+  const handModeRef = useRef(handMode);
+  handModeRef.current = handMode;
+  const autoAccompRef = useRef(autoAccompaniment);
+  autoAccompRef.current = autoAccompaniment;
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const isWaitingRef = useRef(isWaitingForKey);
+  isWaitingRef.current = isWaitingForKey;
+
+  const songTimeRef = useRef(0);
+  const nextStepIndexRef = useRef(0);
+  const matchedInCurrentStepRef = useRef<Set<number>>(new Set());
+  const scoredFlowStepIdsRef = useRef<Set<number>>(new Set());
+  const userHeldCorrectMapRef = useRef<Map<number, boolean>>(new Map());
+  const pointerHeldMidiRef = useRef<number | null>(null);
+  const qwertyHeldMapRef = useRef<Map<string, number>>(new Map());
+  const seekFlagRef = useRef(false);
+
+  const loopARef = useRef<number | null>(loopA);
+  loopARef.current = loopA;
+  const loopBRef = useRef<number | null>(loopB);
+  loopBRef.current = loopB;
+  const abLoopEnabledRef = useRef(abLoopEnabled);
+  abLoopEnabledRef.current = abLoopEnabled;
+
+  // Sync Song Accompaniment Audio Engine setup
+  const syncAccompanimentPlayback = useCallback(
+    (playing: boolean, waiting: boolean, atTime: number) => {
+      const songAudio = songAudioRef.current;
+      if (!songAudio) return;
+
+      const mode = practiceModeRef.current;
+      if (mode === 'intervals' || mode === 'sight-reading') {
+        songAudio.stop();
+        return;
+      }
+      const effectiveMode = mode === 'sheet' ? teachingSubModeRef.current : mode;
+      const hand = handModeRef.current;
+      const accomp = autoAccompRef.current;
+
+      // Determine which hand(s) songAudio should play automatically
+      let shouldPlaySongAudio = false;
+      if (playing && !waiting) {
+        if (effectiveMode === 'watch') {
+          songAudio.setHandFilter('both');
+          shouldPlaySongAudio = true;
+        } else if (hand !== 'both' && accomp) {
+          songAudio.setHandFilter(hand === 'right' ? 'left' : 'right');
+          shouldPlaySongAudio = true;
+        }
+      }
+
+      if (shouldPlaySongAudio) {
+        songAudio.setSpeed(speedRef.current);
+        songAudio.start(atTime);
+      } else {
+        songAudio.stop();
+      }
+    },
+    []
+  );
+
+  // Jump/reset practice timeline to specific time
+  const resetPracticeToTime = useCallback(
+    (targetTime: number, keepPlaying = false) => {
+      const clamped = Math.max(0, Math.min(parsedMidiRef.current.duration, targetTime));
+      songTimeRef.current = clamped;
+      setSongTime(clamped);
+      seekFlagRef.current = true;
+      matchedInCurrentStepRef.current.clear();
+      scoredFlowStepIdsRef.current.clear();
+      userHeldCorrectMapRef.current.clear();
+
+      // Find first step at or after targetTime
+      const steps = stepsRef.current;
+      let idx = 0;
+      while (idx < steps.length && steps[idx].time < clamped - 0.02) {
+        idx++;
+      }
+      nextStepIndexRef.current = idx;
+      setCompletedStepsCount(idx);
+      setIsWaitingForKey(false);
+      isWaitingRef.current = false;
+      setIsCompleted(false);
+
+      const nextStep = steps[idx];
+      setWaitingDisplayMidis(nextStep ? nextStep.targetDisplayMidis : []);
+      setMatchedDisplayMidis([]);
+
+      if (keepPlaying) {
+        setIsPlaying(true);
+        isPlayingRef.current = true;
+        syncAccompanimentPlayback(true, false, clamped);
+      } else {
+        setIsPlaying(false);
+        isPlayingRef.current = false;
+        songAudioRef.current?.stop();
+      }
+    },
+    [syncAccompanimentPlayback]
+  );
+
+  const handleRestartPractice = useCallback(() => {
+    const startAt = abLoopEnabledRef.current && loopARef.current !== null ? loopARef.current : 0;
+    setHitNotesCount(0);
+    setMistakeCount(0);
+    setStreak(0);
+    setFeedbackTone('neutral');
+    setFeedbackMsg({
+      cn: '已重置进度，准备开始弹奏',
+      en: 'Progress reset — ready to play',
+    });
+    resetPracticeToTime(startAt, false);
+  }, [resetPracticeToTime]);
+
+  // Trigger song reload cleanly when activeParsedMidi changes
+  useEffect(() => {
+    songAudioRef.current?.setNotes(activeParsedMidi.notes);
+    setLoopA(null);
+    setLoopB(null);
+    setAbLoopEnabled(false);
+    setHitNotesCount(0);
+    setMistakeCount(0);
+    setStreak(0);
+    setBestStreak(0);
+    setFeedbackMsg({
+      cn: '曲目已就绪，点击「开始练习」或在键盘弹奏第一个音符',
+      en: 'Track ready — click Play or press the first note on the keyboard',
+    });
+    setFeedbackTone('neutral');
+    resetPracticeToTime(0, false);
+  }, [activeParsedMidi, resetPracticeToTime]);
+
+  // Re-sync step pointers when handMode or visualShift changes
+  useEffect(() => {
+    const steps = stepsRef.current;
+    let idx = 0;
+    while (idx < steps.length && steps[idx].time < songTimeRef.current - 0.02) {
+      idx++;
+    }
+    nextStepIndexRef.current = idx;
+    matchedInCurrentStepRef.current.clear();
+    setCompletedStepsCount(idx);
+    const nextStep = steps[idx];
+    setWaitingDisplayMidis(nextStep ? nextStep.targetDisplayMidis : []);
+    setMatchedDisplayMidis([]);
+  }, [handMode, visualShift]);
+
+  const syncHeldReactSnapshot = useCallback(() => {
+    const nextMap = new Map(userHeldCorrectMapRef.current);
+    setUserHeldSnapshotMap(nextMap);
+    setUserHeldList(Array.from(nextMap.keys()).sort((a, b) => a - b));
+  }, []);
+
+  // Handle user pressing a piano key (via WebMIDI, QWERTY, or Pointer)
+  const handleUserNoteOn = useCallback(
+    (displayMidi: number, velocity: number) => {
+      const midi = Math.max(21, Math.min(108, Math.round(displayMidi)));
+      liveAudioRef.current?.noteOn(midi, velocity);
+
+      const canvas = canvasRef.current;
+      const w = canvas?.width || 1280;
+      const h = canvas?.height || 720;
+
+      const mode = practiceModeRef.current;
+      if (mode === 'intervals' || mode === 'sight-reading') {
+        const ok = drillInputHandlerRef.current
+          ? drillInputHandlerRef.current(midi, velocity)
+          : true;
+        userHeldCorrectMapRef.current.set(midi, ok);
+        syncHeldReactSnapshot();
+        return;
+      }
+
+      const isSheetMode = mode === 'sheet';
+      const effectiveMode = isSheetMode ? teachingSubModeRef.current : mode;
+      const steps = stepsRef.current;
+      const stepIdx = nextStepIndexRef.current;
+      const currentStep = steps[stepIdx];
+
+      if (effectiveMode === 'watch') {
+        userHeldCorrectMapRef.current.set(midi, true);
+        syncHeldReactSnapshot();
+        if (!isSheetMode) {
+          engineRef.current?.triggerLiveStrike(midi, velocity, configRef.current, w, h);
+        }
+        return;
+      }
+
+      if (effectiveMode === 'wait') {
+        // Auto-start wait session if user directly presses the first waiting note while paused
+        if (!isPlayingRef.current && currentStep && currentStep.targetDisplayMidis.includes(midi)) {
+          if (songTimeRef.current < currentStep.time && stepIdx === 0) {
+            songTimeRef.current = currentStep.time;
+            setSongTime(currentStep.time);
+          }
+          setIsPlaying(true);
+          isPlayingRef.current = true;
+          setIsWaitingForKey(true);
+          isWaitingRef.current = true;
+        }
+
+        if (currentStep && (isWaitingRef.current || Math.abs(songTimeRef.current - currentStep.time) <= 0.16)) {
+          if (currentStep.targetDisplayMidis.includes(midi)) {
+            userHeldCorrectMapRef.current.set(midi, true);
+            syncHeldReactSnapshot();
+            if (!isSheetMode) {
+              engineRef.current?.triggerLiveStrike(midi, velocity, configRef.current, w, h);
+            }
+
+            if (!matchedInCurrentStepRef.current.has(midi)) {
+              matchedInCurrentStepRef.current.add(midi);
+              setMatchedDisplayMidis(Array.from(matchedInCurrentStepRef.current));
+              setHitNotesCount((c) => c + 1);
+              setStreak((s) => {
+                const nextS = s + 1;
+                setBestStreak((b) => Math.max(b, nextS));
+                return nextS;
+              });
+            }
+
+            // Check if all notes in this chord/step are matched
+            const allMatched = currentStep.targetDisplayMidis.every((t) =>
+              matchedInCurrentStepRef.current.has(t)
+            );
+            if (allMatched) {
+              matchedInCurrentStepRef.current.clear();
+              const nextIdx = stepIdx + 1;
+              nextStepIndexRef.current = nextIdx;
+              setCompletedStepsCount(nextIdx);
+              setIsWaitingForKey(false);
+              isWaitingRef.current = false;
+
+              const upcoming = steps[nextIdx];
+              setWaitingDisplayMidis(upcoming ? upcoming.targetDisplayMidis : []);
+              setMatchedDisplayMidis([]);
+              setFeedbackTone('good');
+              setFeedbackMsg(
+                upcoming
+                  ? {
+                      cn: `命中！下一音符：${upcoming.targetDisplayMidis.map(midiToNoteName).join(' · ')}`,
+                      en: `Hit! Next note: ${upcoming.targetDisplayMidis.map(midiToNoteName).join(' · ')}`,
+                    }
+                  : {
+                      cn: '太棒了！全部音符已弹奏完成',
+                      en: 'Great job! All notes completed',
+                    }
+              );
+
+              if (!upcoming) {
+                setIsPlaying(false);
+                isPlayingRef.current = false;
+                setIsCompleted(true);
+                songAudioRef.current?.stop();
+              } else {
+                syncAccompanimentPlayback(true, false, songTimeRef.current);
+              }
+            } else {
+              const remaining = currentStep.targetDisplayMidis.filter(
+                (t) => !matchedInCurrentStepRef.current.has(t)
+              );
+              setFeedbackTone('good');
+              setFeedbackMsg({
+                cn: `已命中部分音符，还差：${remaining.map(midiToNoteName).join(' · ')}`,
+                en: `Partial chord hit — remaining: ${remaining.map(midiToNoteName).join(' · ')}`,
+              });
+            }
+          } else {
+            // Wrong note while waiting
+            userHeldCorrectMapRef.current.set(midi, false);
+            syncHeldReactSnapshot();
+            setMistakeCount((m) => m + 1);
+            setStreak(0);
+            setFeedbackTone('warn');
+            setFeedbackMsg({
+              cn: `误触 ${midiToNoteName(midi)} — 请按提示键位：${currentStep.targetDisplayMidis
+                .map(midiToNoteName)
+                .join(' · ')}`,
+              en: `Missed ${midiToNoteName(midi)} — press highlighted keys: ${currentStep.targetDisplayMidis
+                .map(midiToNoteName)
+                .join(' · ')}`,
+            });
+          }
+        } else {
+          // Pressing keys before note reaches strike line
+          userHeldCorrectMapRef.current.set(midi, true);
+          syncHeldReactSnapshot();
+          if (!isSheetMode) {
+            engineRef.current?.triggerLiveStrike(midi, velocity, configRef.current, w, h);
+          }
+        }
+        return;
+      }
+
+      // Flow mode scoring (checks within ±0.28s window)
+      const t = songTimeRef.current;
+      let matchedStep: PracticeStep | null = null;
+      for (let i = Math.max(0, stepIdx - 2); i < Math.min(steps.length, stepIdx + 4); i++) {
+        const st = steps[i];
+        if (Math.abs(st.time - t) <= 0.28 && st.targetDisplayMidis.includes(midi)) {
+          matchedStep = st;
+          break;
+        }
+      }
+
+      if (matchedStep) {
+        userHeldCorrectMapRef.current.set(midi, true);
+        syncHeldReactSnapshot();
+        engineRef.current?.triggerLiveStrike(midi, velocity, configRef.current, w, h);
+        const keySig = matchedStep.index * 200 + midi;
+        if (!scoredFlowStepIdsRef.current.has(keySig)) {
+          scoredFlowStepIdsRef.current.add(keySig);
+          setHitNotesCount((c) => c + 1);
+          setStreak((s) => {
+            const nextS = s + 1;
+            setBestStreak((b) => Math.max(b, nextS));
+            return nextS;
+          });
+          setFeedbackTone('good');
+          setFeedbackMsg({
+            cn: `精准命中 ${midiToNoteName(midi)}`,
+            en: `Spot on: ${midiToNoteName(midi)}`,
+          });
+        }
+      } else {
+        userHeldCorrectMapRef.current.set(midi, false);
+        syncHeldReactSnapshot();
+        setMistakeCount((m) => m + 1);
+        setStreak(0);
+        setFeedbackTone('warn');
+        setFeedbackMsg({
+          cn: `节奏或音高偏差：${midiToNoteName(midi)}`,
+          en: `Off timing or pitch: ${midiToNoteName(midi)}`,
+        });
+      }
+    },
+    [syncAccompanimentPlayback, syncHeldReactSnapshot]
+  );
+
+  const handleUserNoteOff = useCallback(
+    (displayMidi: number) => {
+      const midi = Math.max(21, Math.min(108, Math.round(displayMidi)));
+      liveAudioRef.current?.noteOff(midi);
+      userHeldCorrectMapRef.current.delete(midi);
+      syncHeldReactSnapshot();
+    },
+    [syncHeldReactSnapshot]
+  );
+
+  // Init Audio & WebMIDI
+  useEffect(() => {
+    const songAudio = new MidiAudioEngine();
+    const liveAudio = new LivePianoAudioEngine();
+    songAudio.setNotes(activeParsedMidi.notes);
+    songAudio.setVolume(volume, muted);
+    liveAudio.setVolume(volume, muted);
+    songAudioRef.current = songAudio;
+    liveAudioRef.current = liveAudio;
+    setLiveAudioEngine(liveAudio);
+
+    const engine = new VisualizerEngine();
+    engineRef.current = engine;
+
+    const midiCtrl = new WebMidiController({
+      onNoteOn: (midi, vel) => handleUserNoteOn(midi, vel),
+      onNoteOff: (midi) => handleUserNoteOff(midi),
+      onSustainChange: (pressed) => liveAudio.setSustain(pressed),
+      onDevicesChange: (devices) => setMidiDevices(devices),
+    });
+    midiCtrlRef.current = midiCtrl;
+    if (midiCtrl.isSupported()) {
+      void midiCtrl.connect();
+    }
+
+    return () => {
+      midiCtrl.dispose();
+      songAudio.dispose();
+      liveAudio.dispose();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    songAudioRef.current?.setVolume(volume, muted);
+    liveAudioRef.current?.setVolume(volume, muted);
+  }, [volume, muted]);
+
+  useEffect(() => {
+    songAudioRef.current?.setSpeed(speed);
+  }, [speed]);
+
+  useEffect(() => {
+    if (practiceMode === 'intervals' || practiceMode === 'sight-reading') {
+      setIsPlaying(false);
+      isPlayingRef.current = false;
+      songAudioRef.current?.stop();
+      return;
+    }
+    if (isPlayingRef.current && !isWaitingRef.current) {
+      syncAccompanimentPlayback(true, false, songTimeRef.current);
+    }
+  }, [practiceMode, teachingConfig.subMode, handMode, autoAccompaniment, syncAccompanimentPlayback]);
+
+  // Keep canvas resized whenever non-sheet/non-drill waterfall canvas is mounted
+  useEffect(() => {
+    if (
+      practiceMode === 'sheet' ||
+      practiceMode === 'intervals' ||
+      practiceMode === 'sight-reading'
+    ) {
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let resizeRafId = 0;
+    const syncCanvasSize = () => {
+      resizeRafId = 0;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(320, Math.floor(rect.width * dpr));
+      const targetH = Math.max(200, Math.floor(rect.height * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    };
+    syncCanvasSize();
+    const resizeObserver = new ResizeObserver(() => {
+      if (resizeRafId) return;
+      resizeRafId = requestAnimationFrame(syncCanvasSize);
+    });
+    resizeObserver.observe(canvas);
+    return () => {
+      if (resizeRafId) cancelAnimationFrame(resizeRafId);
+      resizeObserver.disconnect();
+    };
+  }, [practiceMode]);
+
+  // QWERTY Piano + Transport Shortcuts
+  useEffect(() => {
+    if (!qwertyEnabled) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (
+          practiceModeRef.current === 'intervals' ||
+          practiceModeRef.current === 'sight-reading'
+        ) {
+          drillSpaceActionRef.current?.();
+        } else {
+          togglePlayPause();
+        }
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key in QWERTY_KEY_OFFSETS) {
+        e.preventDefault();
+        const midi = 48 + qwertyOctaveOffset * 12 + QWERTY_KEY_OFFSETS[key];
+        qwertyHeldMapRef.current.set(key, midi);
+        handleUserNoteOn(midi, 0.85);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const heldMidi = qwertyHeldMapRef.current.get(key);
+      if (heldMidi !== undefined) {
+        qwertyHeldMapRef.current.delete(key);
+        handleUserNoteOff(heldMidi);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qwertyEnabled, qwertyOctaveOffset, handleUserNoteOn, handleUserNoteOff]);
+
+  // Main Animation & Practice Simulation RAF
+  useEffect(() => {
+    let rafId = 0;
+    let lastPerf = performance.now();
+
+    const tick = (now: number) => {
+      rafId = requestAnimationFrame(tick);
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastPerf) / 1000));
+      lastPerf = now;
+
+      const playing = isPlayingRef.current;
+      const waiting = isWaitingRef.current;
+      const mode = practiceModeRef.current;
+      if (mode === 'intervals' || mode === 'sight-reading') {
+        return;
+      }
+      const effectiveMode = mode === 'sheet' ? teachingSubModeRef.current : mode;
+      const steps = stepsRef.current;
+      const parsed = parsedMidiRef.current;
+
+      if (playing && !waiting) {
+        let nextTime = songTimeRef.current + dt * speedRef.current;
+
+        // Check A-B Loop boundary
+        if (
+          abLoopEnabledRef.current &&
+          loopARef.current !== null &&
+          loopBRef.current !== null &&
+          loopBRef.current > loopARef.current + 0.3 &&
+          nextTime >= loopBRef.current
+        ) {
+          nextTime = loopARef.current;
+          songTimeRef.current = nextTime;
+          setSongTime(nextTime);
+          seekFlagRef.current = true;
+          matchedInCurrentStepRef.current.clear();
+          let loopIdx = 0;
+          while (loopIdx < steps.length && steps[loopIdx].time < nextTime - 0.02) {
+            loopIdx++;
+          }
+          nextStepIndexRef.current = loopIdx;
+          setCompletedStepsCount(loopIdx);
+          const nextStep = steps[loopIdx];
+          setWaitingDisplayMidis(nextStep ? nextStep.targetDisplayMidis : []);
+          syncAccompanimentPlayback(true, false, nextTime);
+        } else {
+          // Wait Mode Trigger Check
+          if (effectiveMode === 'wait') {
+            const curStep = steps[nextStepIndexRef.current];
+            if (curStep && nextTime >= curStep.time) {
+              nextTime = curStep.time;
+              songTimeRef.current = nextTime;
+              setSongTime(nextTime);
+              setIsWaitingForKey(true);
+              isWaitingRef.current = true;
+              setWaitingDisplayMidis(curStep.targetDisplayMidis);
+              setMatchedDisplayMidis(Array.from(matchedInCurrentStepRef.current));
+              songAudioRef.current?.stop();
+              setFeedbackTone('neutral');
+              setFeedbackMsg({
+                cn: `等待弹奏：${curStep.targetDisplayMidis.map(midiToNoteName).join(' · ')}`,
+                en: `Waiting for: ${curStep.targetDisplayMidis.map(midiToNoteName).join(' · ')}`,
+              });
+            } else {
+              songTimeRef.current = nextTime;
+              setSongTime(nextTime);
+            }
+          } else {
+            // Flow / Watch Mode advance step pointer smoothly
+            while (
+              nextStepIndexRef.current < steps.length &&
+              steps[nextStepIndexRef.current].time < nextTime - 0.3
+            ) {
+              nextStepIndexRef.current++;
+              setCompletedStepsCount(nextStepIndexRef.current);
+            }
+            const nextStep = steps[nextStepIndexRef.current];
+            setWaitingDisplayMidis(nextStep ? nextStep.targetDisplayMidis : []);
+            songTimeRef.current = nextTime;
+            setSongTime(nextTime);
+          }
+
+          // Check Song End
+          if (nextTime >= parsed.duration + 0.8) {
+            setIsPlaying(false);
+            isPlayingRef.current = false;
+            setIsCompleted(true);
+            songAudioRef.current?.stop();
+          } else {
+            songAudioRef.current?.syncSongTime(nextTime);
+          }
+        }
+      }
+
+      // Render falling-particle canvas only when NOT in zero-particle 'sheet' or drill mode
+      const canvas = canvasRef.current;
+      if (mode !== 'sheet' && canvas) {
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (ctx && engineRef.current && canvas.width > 0 && canvas.height > 0) {
+          const isSeek = seekFlagRef.current;
+          seekFlagRef.current = false;
+          const curStep = steps[nextStepIndexRef.current];
+          const overlay: PracticeRenderOverlay = {
+            waitTargetMidis:
+              effectiveMode === 'wait' && curStep
+                ? curStep.targetDisplayMidis.map((dm) => dm - getVisualSemitoneShift(configRef.current))
+                : [],
+            matchedTargetMidis: Array.from(matchedInCurrentStepRef.current).map(
+              (dm) => dm - getVisualSemitoneShift(configRef.current)
+            ),
+            userHeldMidis: new Map(
+              Array.from(userHeldCorrectMapRef.current.entries()).map(([dm, ok]) => [
+                dm - getVisualSemitoneShift(configRef.current),
+                ok,
+              ])
+            ),
+            activeHand: handModeRef.current,
+            dimAccompanimentHand: effectiveMode !== 'watch' && handModeRef.current !== 'both',
+          };
+
+          engineRef.current.renderFrame(
+            ctx,
+            canvas.width,
+            canvas.height,
+            parsed,
+            configRef.current,
+            songTimeRef.current,
+            playing && !waiting ? dt * speedRef.current : 0.016,
+            isSeek,
+            overlay
+          );
+        }
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [syncAccompanimentPlayback]);
+
+  const togglePlayPause = () => {
+    if (isCompleted) {
+      resetPracticeToTime(
+        abLoopEnabled && loopA !== null ? loopA : 0,
+        true
+      );
+      return;
+    }
+    if (isPlaying) {
+      setIsPlaying(false);
+      isPlayingRef.current = false;
+      setIsWaitingForKey(false);
+      isWaitingRef.current = false;
+      songAudioRef.current?.stop();
+    } else {
+      setIsPlaying(true);
+      isPlayingRef.current = true;
+      setIsWaitingForKey(false);
+      isWaitingRef.current = false;
+      syncAccompanimentPlayback(true, false, songTimeRef.current);
+    }
+  };
+
+  const handleSkipWaitingStep = () => {
+    const steps = stepsRef.current;
+    const nextIdx = nextStepIndexRef.current + 1;
+    matchedInCurrentStepRef.current.clear();
+    nextStepIndexRef.current = nextIdx;
+    setCompletedStepsCount(nextIdx);
+    setIsWaitingForKey(false);
+    isWaitingRef.current = false;
+    setMatchedDisplayMidis([]);
+
+    const upcoming = steps[nextIdx];
+    setWaitingDisplayMidis(upcoming ? upcoming.targetDisplayMidis : []);
+    if (upcoming) {
+      songTimeRef.current = Math.min(upcoming.time, songTimeRef.current + 0.05);
+      setSongTime(songTimeRef.current);
+      if (isPlayingRef.current) {
+        syncAccompanimentPlayback(true, false, songTimeRef.current);
+      }
+    } else {
+      setIsPlaying(false);
+      isPlayingRef.current = false;
+      setIsCompleted(true);
+      songAudioRef.current?.stop();
+    }
+  };
+
+  // Pointer play on practice piano canvas
+  const hitTestPracticePointer = (e: React.PointerEvent<HTMLCanvasElement>): number | null => {
+    const canvas = canvasRef.current;
+    const engine = engineRef.current;
+    if (!canvas || !engine) return null;
+    const rect = canvas.getBoundingClientRect();
+    const normX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const normY = (e.clientY - rect.top) / Math.max(1, rect.height);
+    return engine.hitTestKeyboard(normX, normY, configRef.current, parsedMidiRef.current);
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const midi = hitTestPracticePointer(e);
+    if (midi !== null) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      pointerHeldMidiRef.current = midi;
+      handleUserNoteOn(midi, 0.85);
+    }
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (pointerHeldMidiRef.current === null) return;
+    const midi = hitTestPracticePointer(e);
+    if (midi !== pointerHeldMidiRef.current) {
+      handleUserNoteOff(pointerHeldMidiRef.current);
+      if (midi !== null) {
+        pointerHeldMidiRef.current = midi;
+        handleUserNoteOn(midi, 0.85);
+      } else {
+        pointerHeldMidiRef.current = null;
+      }
+    }
+  };
+
+  const handleCanvasPointerUp = () => {
+    if (pointerHeldMidiRef.current !== null) {
+      handleUserNoteOff(pointerHeldMidiRef.current);
+      pointerHeldMidiRef.current = null;
+    }
+  };
+
+  // Load local MIDI file directly into Practice
+  const handleMidiFile = async (file: File) => {
+    setUploadError(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const parsed = parseMidiFile(bytes, file.name.replace(/\.(mid|midi)$/i, ''));
+      setUploadedTrack({ name: file.name, bytes, parsed });
+      setSourceKey('uploaded');
+    } catch (err) {
+      setUploadError(
+        err instanceof Error
+          ? { cn: err.message, en: err.message }
+          : { cn: '无法解析该 MIDI 文件', en: 'Unable to parse this MIDI file' }
+      );
+    }
+  };
+
+  const handleSwitchVisualPreset = (presetId: string) => {
+    const preset = getPresetById(presetId, customPresets);
+    setSelectedPresetId(preset.id);
+    setConfig((prev) => ({
+      ...structuredClone(preset.config),
+      layoutMode:
+        preset.config.layoutMode === 'teaching' ? 'waterfall' : preset.config.layoutMode,
+      keyRangeMode: prev.keyRangeMode,
+      keyboardHeightRatio: prev.keyboardHeightRatio,
+      showKeyLabels: prev.showKeyLabels,
+      keyLabelMode: prev.keyLabelMode,
+      keyLabelScale: prev.keyLabelScale,
+      midiOriginalKey: prev.midiOriginalKey,
+      fingeringDisplayKey: prev.fingeringDisplayKey,
+    }));
+  };
+
+  const handleSaveUploadedAsProject = async () => {
+    if (!uploadedTrack || !onCreateProject) return;
+    songAudioRef.current?.stop();
+    setIsPlaying(false);
+    const now = Date.now();
+    const project: SavedProject = {
+      id: `proj_practice_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      name: uploadedTrack.parsed.name || uploadedTrack.name.replace(/\.(mid|midi)$/i, ''),
+      presetId: selectedPresetId,
+      midiSourceType: 'upload',
+      midiFileName: uploadedTrack.name,
+      midiBytes: uploadedTrack.bytes,
+      parsedMidi: uploadedTrack.parsed,
+      config: structuredClone(config),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await onCreateProject(project);
+  };
+
+  const handleSyncVisualToProject = async () => {
+    if (!activeProjectIfAny || !onUpdateProject) return;
+    await onUpdateProject({
+      ...activeProjectIfAny,
+      presetId: selectedPresetId,
+      config: structuredClone(config),
+      updatedAt: Date.now(),
+    });
+    setProjectActionNotice({
+      cn: '已同步视觉参数到当前作品',
+      en: 'Visual settings synced to current project',
+    });
+    window.setTimeout(() => setProjectActionNotice(null), 2600);
+  };
+
+  const accuracyPct = useMemo(() => {
+    const total = hitNotesCount + mistakeCount;
+    if (total === 0) return 100;
+    return Math.round((hitNotesCount / total) * 100);
+  }, [hitNotesCount, mistakeCount]);
+
+  const progressPct = useMemo(() => {
+    if (practiceSteps.length === 0) return 0;
+    return Math.min(100, Math.round((completedStepsCount / practiceSteps.length) * 100));
+  }, [completedStepsCount, practiceSteps.length]);
+
+  const activeDispInfo =
+    KEY_SIGNATURE_OPTIONS[config.fingeringDisplayKey ?? 0] ?? KEY_SIGNATURE_OPTIONS[0];
+
+  const activeTrackDisplayName = useMemo(() => {
+    if (sourceKey.startsWith('demo:')) {
+      const did = sourceKey.slice(5);
+      const track = DEMO_MIDI_TRACKS.find((d) => d.id === did);
+      if (track) return getDemoTrackDisplay(track, locale).title;
+    }
+    return activeParsedMidi.name;
+  }, [sourceKey, activeParsedMidi.name, locale]);
+
+  return (
+    <div className="min-h-screen lg:h-screen bg-[#08090D] text-zinc-100 flex flex-col lg:overflow-hidden">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".mid,.midi"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) void handleMidiFile(f);
+        }}
+        className="hidden"
+      />
+      <TopNavHeader
+        currentView="practice"
+        projectCount={projects.length}
+        activeProject={activeProjectIfAny ?? initialProject}
+        onNavigate={(view, options) => {
+          songAudioRef.current?.stop();
+          onNavigate(view, options);
+        }}
+        onReturnToProject={
+          onOpenInEditor
+            ? (proj) => {
+                songAudioRef.current?.stop();
+                onOpenInEditor(proj);
+              }
+            : undefined
+        }
+        rightSlot={
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            {L('导入本地 MIDI', 'Import Local MIDI')}
+          </button>
+        }
+      />
+
+      {/* Top-level 3-Pillar Practice Workspace Bar */}
+      <div className="px-4 py-2 bg-[#0B0D14] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08]">
+          {(
+            [
+              {
+                id: 'song',
+                active: practiceMode === 'wait' || practiceMode === 'flow' || practiceMode === 'watch',
+                label: L('曲目跟弹', 'Song Follow-Along'),
+                onClick: () => setPracticeMode(lastSongPracticeMode),
+              },
+              {
+                id: 'sheet',
+                active: practiceMode === 'sheet',
+                label: L('乐谱精学', 'Score Teaching'),
+                onClick: () => setPracticeMode('sheet'),
+              },
+              {
+                id: 'drill',
+                active: practiceMode === 'intervals' || practiceMode === 'sight-reading',
+                label: L('基本功特训', 'Skill Drills'),
+                onClick: () => setPracticeMode(lastDrillMode),
+              },
+            ] as const
+          ).map((pillar) => (
+            <button
+              key={pillar.id}
+              type="button"
+              onClick={pillar.onClick}
+              className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                pillar.active
+                  ? 'bg-[#F2B705] text-[#08090D]'
+                  : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
+              }`}
+            >
+              {pillar.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Contextual sub-mode quick switchers */}
+        <div className="flex items-center gap-2 text-xs">
+          {(practiceMode === 'wait' || practiceMode === 'flow' || practiceMode === 'watch') && (
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: 'wait', label: L('等待跟弹', 'Wait') },
+                  { id: 'flow', label: L('节奏实战', 'Rhythm') },
+                  { id: 'watch', label: L('示范演示', 'Demo') },
+                ] as const
+              ).map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => {
+                    setLastSongPracticeMode(sub.id);
+                    setPracticeMode(sub.id);
+                  }}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                    practiceMode === sub.id
+                      ? 'bg-white/[0.12] text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {sub.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {(practiceMode === 'intervals' || practiceMode === 'sight-reading') && (
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: 'intervals', label: L('音程听辨与构音', 'Interval Drill') },
+                  { id: 'sight-reading', label: L('五线谱视奏', 'Sight-Reading') },
+                ] as const
+              ).map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => {
+                    setLastDrillMode(sub.id);
+                    setPracticeMode(sub.id);
+                  }}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                    practiceMode === sub.id
+                      ? 'bg-white/[0.12] text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {sub.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {practiceMode === 'sheet' && (
+            <span className="text-[11px] text-zinc-400 hidden sm:inline">
+              {L('大谱表 + 双行简谱 + 和弦同步精学视图', 'Grand Staff + Two-Line Jianpu + Chords Teaching Stage')}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Main Content Split */}
+      <div className="flex-1 flex flex-col lg:flex-row min-h-0">
+        {/* Left: Practice Status HUD + Stage + Timeline */}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
+          {practiceMode === 'intervals' || practiceMode === 'sight-reading' ? (
+            <DrillPracticeStage
+              mode={practiceMode}
+              config={config}
+              intervalConfig={intervalConfig}
+              sightConfig={sightConfig}
+              onUpdateIntervalConfig={setIntervalConfig}
+              onUpdateSightConfig={setSightConfig}
+              liveAudioEngine={liveAudioEngine}
+              userHeldMidisMap={userHeldSnapshotMap}
+              userHeldMidisList={userHeldList}
+              drillInputHandlerRef={drillInputHandlerRef}
+              drillSpaceActionRef={drillSpaceActionRef}
+              onKeyboardPointerDown={(midi) => {
+                pointerHeldMidiRef.current = midi;
+                handleUserNoteOn(midi, 0.85);
+              }}
+              onKeyboardPointerMove={(midi) => {
+                if (pointerHeldMidiRef.current === null) return;
+                if (midi !== pointerHeldMidiRef.current) {
+                  handleUserNoteOff(pointerHeldMidiRef.current);
+                  if (midi !== null) {
+                    pointerHeldMidiRef.current = midi;
+                    handleUserNoteOn(midi, 0.85);
+                  } else {
+                    pointerHeldMidiRef.current = null;
+                  }
+                }
+              }}
+              onKeyboardPointerUp={() => {
+                if (pointerHeldMidiRef.current !== null) {
+                  handleUserNoteOff(pointerHeldMidiRef.current);
+                  pointerHeldMidiRef.current = null;
+                }
+              }}
+            />
+          ) : (
+            <>
+              {/* Practice Score & Target Prompt Strip */}
+              <div className="px-4 py-2.5 bg-[#0E1017] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`text-xs font-medium truncate max-w-[360px] ${
+                      feedbackTone === 'good'
+                        ? 'text-emerald-400'
+                        : feedbackTone === 'warn'
+                        ? 'text-rose-400'
+                        : 'text-zinc-200'
+                    }`}
+                  >
+                    {L(feedbackMsg.cn, feedbackMsg.en)}
+                  </div>
+
+                  {(practiceMode === 'wait' ||
+                    (practiceMode === 'sheet' && teachingConfig.subMode === 'wait')) &&
+                    waitingDisplayMidis.length > 0 && (
+                    <div className="flex items-center gap-1.5 font-mono text-xs">
+                      {waitingDisplayMidis.map((dm) => {
+                        const rawGuess = dm - visualShift;
+                        const label = getKeyLabelText(rawGuess, dm, config);
+                        const matched = matchedDisplayMidis.includes(dm);
+                        return (
+                          <span
+                            key={dm}
+                            className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                              matched
+                                ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                                : 'bg-[#F2B705]/15 border-[#F2B705]/60 text-[#F2B705]'
+                            }`}
+                          >
+                            {midiToNoteName(dm)}
+                            {(config.keyLabelMode ?? 'fixed') === 'jianpu' ? ` (${label})` : ''}
+                          </span>
+                        );
+                      })}
+                      {isWaitingForKey && (
+                        <button
+                          type="button"
+                          onClick={handleSkipWaitingStep}
+                          className="ml-1 px-2 py-0.5 rounded text-[11px] text-zinc-300 hover:text-white border border-white/[0.12] hover:bg-white/[0.06] flex items-center gap-1"
+                          title={L('跳过当前音符继续', 'Skip current note')}
+                        >
+                          <SkipForward className="w-3 h-3" />
+                          {L('跳过', 'Skip')}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Tabular Real-Time Metrics */}
+                <div className="flex items-center gap-4 text-xs font-mono tabular-nums shrink-0">
+                  <div className="text-zinc-400">
+                    {L('进度', 'Progress')} <span className="text-white font-semibold">{progressPct}%</span>
+                  </div>
+                  <div className="text-zinc-400">
+                    {L('准确率', 'Accuracy')}{' '}
+                    <span
+                      className={`font-semibold ${
+                        accuracyPct >= 90
+                          ? 'text-emerald-400'
+                          : accuracyPct >= 70
+                          ? 'text-[#F2B705]'
+                          : 'text-rose-400'
+                      }`}
+                    >
+                      {accuracyPct}%
+                    </span>
+                  </div>
+                  <div className="text-zinc-400">
+                    {L('连击', 'Streak')} <span className="text-[#F2B705] font-semibold">{streak}</span>
+                    <span className="text-zinc-500">
+                      {' '}
+                      ({L(`最高 ${bestStreak}`, `Best ${bestStreak}`)})
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Interactive Practice Stage (Zero-particle Teaching Mode OR Falling-Notes Canvas) */}
+              <div
+                className="flex-1 relative min-h-[340px] sm:min-h-[420px] lg:min-h-0 select-none flex flex-col"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) void handleMidiFile(f);
+                }}
+              >
+                {practiceMode === 'sheet' ? (
+                  <TeachingScoreStage
+                    parsedMidi={activeParsedMidi}
+                    config={config}
+                    teachingConfig={teachingConfig}
+                    songTime={songTime}
+                    handMode={handMode}
+                    waitingDisplayMidis={teachingConfig.subMode === 'wait' ? waitingDisplayMidis : []}
+                    matchedDisplayMidis={teachingConfig.subMode === 'wait' ? matchedDisplayMidis : []}
+                    userHeldMidisMap={userHeldSnapshotMap}
+                    userHeldMidisList={userHeldList}
+                    onSeekTime={(t) => resetPracticeToTime(t, isPlaying)}
+                    onUpdateTeachingConfig={setTeachingConfig}
+                    onResetTeachingLayout={() => setTeachingConfig(structuredClone(DEFAULT_TEACHING_CONFIG))}
+                    onKeyboardPointerDown={(midi) => {
+                      pointerHeldMidiRef.current = midi;
+                      handleUserNoteOn(midi, 0.85);
+                    }}
+                    onKeyboardPointerMove={(midi) => {
+                      if (pointerHeldMidiRef.current === null) return;
+                      if (midi !== pointerHeldMidiRef.current) {
+                        handleUserNoteOff(pointerHeldMidiRef.current);
+                        if (midi !== null) {
+                          pointerHeldMidiRef.current = midi;
+                          handleUserNoteOn(midi, 0.85);
+                        } else {
+                          pointerHeldMidiRef.current = null;
+                        }
+                      }
+                    }}
+                    onKeyboardPointerUp={() => {
+                      if (pointerHeldMidiRef.current !== null) {
+                        handleUserNoteOff(pointerHeldMidiRef.current);
+                        pointerHeldMidiRef.current = null;
+                      }
+                    }}
+                    onChangeKeyboardHeight={(ratio) =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        keyboardHeightRatio: ratio,
+                      }))
+                    }
+                  />
+                ) : (
+                  <canvas
+                    ref={canvasRef}
+                    onPointerDown={handleCanvasPointerDown}
+                    onPointerMove={handleCanvasPointerMove}
+                    onPointerUp={handleCanvasPointerUp}
+                    onPointerCancel={handleCanvasPointerUp}
+                    className="block w-full h-full cursor-pointer touch-none"
+                    aria-label={L('MIDI 练习与跟弹画布', 'MIDI Practice & Follow-Along Canvas')}
+                  />
+                )}
+
+                {practiceMode !== 'sheet' && (
+                  <>
+                    <div className="absolute top-3 right-3 z-30">
+                      <StageOverlayToolbar
+                        showChord={showChordOverlay}
+                        onToggleChord={() => setShowChordOverlay((v) => !v)}
+                        showStaff={showStaffOverlay}
+                        onToggleStaff={() => setShowStaffOverlay((v) => !v)}
+                        showJianpu={showJianpuOverlay}
+                        onToggleJianpu={() => setShowJianpuOverlay((v) => !v)}
+                      />
+                    </div>
+
+                    <StageScoreOverlays
+                      parsedMidi={activeParsedMidi}
+                      config={config}
+                      songTime={songTime}
+                      heldMidis={userHeldList}
+                      showChord={showChordOverlay}
+                      showStaff={showStaffOverlay}
+                      showJianpu={showJianpuOverlay}
+                      onCloseChord={() => setShowChordOverlay(false)}
+                      onCloseStaff={() => setShowStaffOverlay(false)}
+                      onCloseJianpu={() => setShowJianpuOverlay(false)}
+                      onSeekTime={(t) => resetPracticeToTime(t, isPlaying)}
+                    />
+                  </>
+                )}
+
+                {dragOver && (
+                  <div className="absolute inset-0 bg-[#08090D]/80 border-2 border-dashed border-[#F2B705] flex items-center justify-center text-sm font-medium text-[#F2B705] pointer-events-none">
+                    {L('松开即可载入本地 .mid 文件进行练习', 'Drop a local .mid file to start practicing')}
+                  </div>
+                )}
+
+                {uploadError && (
+                  <div className="absolute top-3 left-3 px-3.5 py-2 rounded-lg bg-rose-950/90 border border-rose-500/40 text-xs text-rose-200">
+                    {L(uploadError.cn, uploadError.en)}
+                  </div>
+                )}
+
+                {/* Completion Summary Overlay */}
+                {isCompleted && (
+              <div className="absolute inset-0 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+                <div className="w-full max-w-md rounded-2xl bg-[#11131B] border border-white/10 p-6 space-y-5 shadow-2xl">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-[#F2B705]/15 border border-[#F2B705]/40 flex items-center justify-center">
+                      <Award className="w-5 h-5 text-[#F2B705]" />
+                    </div>
+                    <div>
+                      <h3 className="font-display text-lg font-semibold text-white">
+                        {L('本轮练习完成', 'Practice Session Complete')}
+                      </h3>
+                      <p className="text-xs text-zinc-400">{activeTrackDisplayName}</p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3 text-center">
+                    <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08]">
+                      <div className="text-lg font-mono font-bold text-emerald-400">
+                        {accuracyPct}%
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        {L('音符准确率', 'Accuracy')}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08]">
+                      <div className="text-lg font-mono font-bold text-[#F2B705]">
+                        {bestStreak}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        {L('最高连击', 'Best Streak')}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08]">
+                      <div className="text-lg font-mono font-bold text-white">
+                        {mistakeCount}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        {L('误触次数', 'Mistakes')}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHitNotesCount(0);
+                        setMistakeCount(0);
+                        setStreak(0);
+                        resetPracticeToTime(0, true);
+                      }}
+                      className="flex-1 py-2.5 px-4 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] transition-colors whitespace-nowrap"
+                    >
+                      {L('再练一遍', 'Practice Again')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSpeed((s) => Math.min(1.5, Number((s + 0.1).toFixed(2))));
+                        setHitNotesCount(0);
+                        setMistakeCount(0);
+                        setStreak(0);
+                        resetPracticeToTime(0, true);
+                      }}
+                      className="py-2.5 px-3.5 rounded-lg text-xs font-medium border border-white/[0.12] text-zinc-200 hover:text-white hover:bg-white/[0.05] whitespace-nowrap"
+                    >
+                      {L('提速 +10%', 'Speed +10%')}
+                    </button>
+                    {activeProjectIfAny && onOpenInEditor && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          songAudioRef.current?.stop();
+                          onOpenInEditor(activeProjectIfAny);
+                        }}
+                        className="w-full py-2 rounded-lg text-xs text-zinc-300 hover:text-white border border-white/[0.08] hover:bg-white/[0.04]"
+                      >
+                        {L('打开可视化工作室调参 / 导出视频', 'Open in Studio to Tune / Export Video')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                </div>
+              )}
+            </div>
+
+            {/* Bottom Practice Transport + A-B Loop Bar */}
+            <div className="px-4 py-3 bg-[#0E1017] border-t border-white/[0.08] space-y-2.5 shrink-0">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={togglePlayPause}
+                  className="w-9 h-9 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] flex items-center justify-center transition-colors shrink-0"
+                  aria-label={isPlaying ? L('暂停练习', 'Pause Practice') : L('开始练习', 'Start Practice')}
+                >
+                  {isPlaying ? (
+                    <Pause className="w-4 h-4 fill-current" />
+                  ) : (
+                    <Play className="w-4 h-4 ml-0.5 fill-current" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleRestartPractice}
+                  className="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
+                  title={L('从头重练', 'Restart from Beginning')}
+                  aria-label={L('从头重练', 'Restart from Beginning')}
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+
+                <span className="text-xs font-mono text-zinc-300 w-24 shrink-0">
+                  {formatSec(songTime)} / {formatSec(activeParsedMidi.duration)}
+                </span>
+
+                {/* Scrubbing Bar with A-B Loop Highlight */}
+                <div className="flex-1 relative flex items-center">
+                  {loopA !== null && loopB !== null && loopB > loopA && (
+                    <div
+                      className="absolute h-2 rounded bg-[#F2B705]/30 pointer-events-none"
+                      style={{
+                        left: `${(loopA / Math.max(1, activeParsedMidi.duration)) * 100}%`,
+                        width: `${((loopB - loopA) / Math.max(1, activeParsedMidi.duration)) * 100}%`,
+                      }}
+                    />
+                  )}
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(1, activeParsedMidi.duration)}
+                    step={0.05}
+                    value={Math.min(songTime, activeParsedMidi.duration)}
+                    onChange={(e) => {
+                      const t = parseFloat(e.target.value);
+                      resetPracticeToTime(t, isPlaying);
+                    }}
+                    className="studio-slider w-full relative z-10"
+                    aria-label={L('练习曲目进度条', 'Practice Track Progress')}
+                  />
+                </div>
+
+                {/* Quick Speed Selector */}
+                <div className="hidden sm:flex items-center gap-1 shrink-0">
+                  {[0.5, 0.75, 1.0, 1.25].map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setSpeed(s)}
+                      className={`px-2 py-1 rounded text-[11px] font-mono transition-colors ${
+                        Math.abs(speed - s) < 0.02
+                          ? 'bg-[#F2B705]/20 text-[#F2B705]'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {s}x
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setMuted(!muted)}
+                  className="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.06] shrink-0"
+                  aria-label={muted ? L('取消静音', 'Unmute') : L('静音', 'Mute')}
+                >
+                  {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+          </>
+          )}
+        </div>
+
+        {/* Right Panel: 3-Tab Practice Control Dock */}
+        <aside className="w-full lg:w-[360px] bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col shrink-0">
+          {/* 3 Clean Practice Tabs */}
+          <div className="grid grid-cols-3 border-b border-white/[0.08] shrink-0">
+            {(
+              [
+                { id: 'mode', cn: '练琴与模式', en: 'Modes', icon: Target },
+                { id: 'loop', cn: '节拍与循环', en: 'Tempo & Loop', icon: Repeat },
+                { id: 'device', cn: '设备与视觉', en: 'Device & Visual', icon: Sliders },
+              ] as const
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active = rightTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setRightTab(tab.id)}
+                  className={`py-3 flex items-center justify-center gap-1.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                    active
+                      ? 'text-[#F2B705] border-[#F2B705] bg-white/[0.03]'
+                      : 'text-zinc-400 border-transparent hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{L(tab.cn, tab.en)}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex-1 lg:overflow-y-auto studio-scroll p-5 space-y-5">
+            {/* TAB 1: Track + Practice Mode + Mode Settings */}
+            {rightTab === 'mode' && (
+              <>
+                {practiceMode !== 'intervals' && practiceMode !== 'sight-reading' && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="practice-song-select" className="text-xs font-semibold text-zinc-200">
+                        {L('选择练习曲目', 'Select Practice Track')}
+                      </label>
+                      <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
+                        {activeParsedMidi.bpm} BPM ·{' '}
+                        {L(`${practiceSteps.length} 步`, `${practiceSteps.length} steps`)}
+                      </span>
+                    </div>
+                    <select
+                      id="practice-song-select"
+                      value={sourceKey}
+                      onChange={(e) => setSourceKey(e.target.value)}
+                      className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-[#F2B705]"
+                    >
+                      {uploadedTrack && (
+                        <option value="uploaded">
+                          {L(`本地导入：${uploadedTrack.name}`, `Local Import: ${uploadedTrack.name}`)}
+                        </option>
+                      )}
+                      {projects.length > 0 && (
+                        <optgroup label={L('我的本地作品', 'My Saved Projects')}>
+                          {projects.map((p) => (
+                            <option key={p.id} value={`proj:${p.id}`}>
+                              {p.name} ({p.parsedMidi.bpm} BPM)
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label={L('内置经典练习曲库', 'Built-in Classic Library')}>
+                        {DEMO_MIDI_TRACKS.map((d) => {
+                          const disp = getDemoTrackDisplay(d, locale);
+                          return (
+                            <option key={d.id} value={`demo:${d.id}`}>
+                              {disp.title} ({d.bpm} BPM)
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    </select>
+
+                    {sourceKey === 'uploaded' && uploadedTrack && onCreateProject && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveUploadedAsProject()}
+                        className="w-full py-2 px-3 rounded-lg bg-[#F2B705]/15 hover:bg-[#F2B705]/25 border border-[#F2B705]/50 text-xs font-semibold text-[#F2B705] flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5" />
+                        {L(
+                          '存为我的作品（持久化 & 前往导出视频）',
+                          'Save as Project (Persist & Export Video)'
+                        )}
+                      </button>
+                    )}
+
+                    {activeProjectIfAny && onOpenInEditor && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          songAudioRef.current?.stop();
+                          onOpenInEditor(activeProjectIfAny);
+                        }}
+                        className="w-full py-2 px-3 rounded-lg bg-[#08090D] border border-white/[0.1] hover:border-white/25 text-xs font-medium text-zinc-200 hover:text-white flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[#F2B705]" />
+                        {L('在可视化工作室打开调参 / 导出 MP4', 'Open in Studio to Tune / Export MP4')}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Practice Mode Picker */}
+                <div className="space-y-3">
+                  <div>
+                    <span className="block text-xs font-semibold text-zinc-200 mb-2">
+                      {L('曲目实战练习', 'Song Practice')}
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'wait', cn: '等待跟弹', en: 'Wait Mode', subCn: '按对才走', subEn: 'Waits for right key' },
+                          { id: 'flow', cn: '节奏实战', en: 'Rhythm Flow', subCn: '实时计分', subEn: 'Live timing score' },
+                          { id: 'watch', cn: '示范演示', en: 'Demo Watch', subCn: '自动播放', subEn: 'Auto playback' },
+                          { id: 'sheet', cn: '乐谱教学', en: 'Score Teaching', subCn: '五线谱 / 简谱', subEn: 'Staff & Jianpu' },
+                        ] as { id: PracticeModeType; cn: string; en: string; subCn: string; subEn: string }[]
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setPracticeMode(m.id)}
+                          className={`p-2.5 rounded-lg border text-left transition-colors ${
+                            practiceMode === m.id
+                              ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                              : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:border-white/20'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold">{L(m.cn, m.en)}</div>
+                          <div className="text-[10px] text-zinc-500 mt-0.5">{L(m.subCn, m.subEn)}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-semibold text-zinc-200 mb-2">
+                      {L('专项基本功训练', 'Fundamentals Drills')}
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'intervals', cn: '音程训练', en: 'Interval Drill', subCn: '听音/构音/选名', subEn: 'Ear / Build / Quiz' },
+                          { id: 'sight-reading', cn: '五线谱视奏', en: 'Sight-Reading', subCn: '闪卡/乐句/节拍', subEn: 'Flash / Phrase / Tempo' },
+                        ] as { id: PracticeModeType; cn: string; en: string; subCn: string; subEn: string }[]
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setPracticeMode(m.id)}
+                          className={`p-2.5 rounded-lg border text-left transition-colors ${
+                            practiceMode === m.id
+                              ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                              : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:border-white/20'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold">{L(m.cn, m.en)}</div>
+                          <div className="text-[10px] text-zinc-500 mt-0.5">{L(m.subCn, m.subEn)}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Sheet Teaching Settings */}
+                {practiceMode === 'sheet' && (
+                  <div className="space-y-3.5 pt-3 border-t border-white/[0.08]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[#F2B705]">
+                        {L('乐谱教学模式设置', 'Score Teaching Settings')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTeachingConfig(structuredClone(DEFAULT_TEACHING_CONFIG))
+                        }
+                        className="text-[11px] text-zinc-400 hover:text-white"
+                      >
+                        {L('重置版块', 'Reset Layout')}
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('五线谱显示声部', 'Staff Clef Mode')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'grand', cn: '大谱表', en: 'Grand' },
+                            { id: 'treble', cn: '高音谱', en: 'Treble' },
+                            { id: 'bass', cn: '低音谱', en: 'Bass' },
+                          ] as { id: TeachingStaffClefMode; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setTeachingConfig((prev) => ({ ...prev, staffClefs: opt.id }))
+                            }
+                            className={`py-1.5 rounded-lg border text-xs font-medium ${
+                              teachingConfig.staffClefs === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="block text-[11px] text-zinc-400 mb-1">
+                          {L('简谱每次显示', 'Jianpu Bars/Page')}
+                        </span>
+                        <div className="grid grid-cols-3 gap-1">
+                          {([2, 4, 8] as const).map((cnt) => (
+                            <button
+                              key={cnt}
+                              type="button"
+                              onClick={() =>
+                                setTeachingConfig((prev) => ({ ...prev, taiwanBarCount: cnt }))
+                              }
+                              className={`py-1.5 rounded-lg border text-xs font-mono ${
+                                teachingConfig.taiwanBarCount === cnt
+                                  ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                              }`}
+                            >
+                              {L(`${cnt}小节`, `${cnt}B`)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <span className="block text-[11px] text-zinc-400 mb-1">
+                          {L('和弦识别密度', 'Chord Granularity')}
+                        </span>
+                        <div className="grid grid-cols-2 gap-1">
+                          {(
+                            [
+                              { id: 'bar', cn: '每小节', en: 'Per Bar' },
+                              { id: 'half-bar', cn: '半小节', en: 'Half Bar' },
+                            ] as const
+                          ).map((g) => (
+                            <button
+                              key={g.id}
+                              type="button"
+                              onClick={() =>
+                                setTeachingConfig((prev) => ({ ...prev, chordGranularity: g.id }))
+                              }
+                              className={`py-1.5 rounded-lg border text-[11px] font-medium ${
+                                teachingConfig.chordGranularity === g.id
+                                  ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                              }`}
+                            >
+                              {L(g.cn, g.en)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="block text-[11px] text-zinc-400 mb-1">
+                        {L('简谱排版模式', 'Jianpu Layout')}
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'grand', cn: '双手双行（旋律+低音）', en: 'Two-Line (Melody + Bass)' },
+                            { id: 'melody', cn: '单行主旋律', en: 'Single Melody' },
+                          ] as { id: TeachingTaiwanVoice; cn: string; en: string }[]
+                        ).map((v) => {
+                          const isSelected =
+                            v.id === 'grand'
+                              ? teachingConfig.taiwanVoice === 'grand' ||
+                                teachingConfig.taiwanVoice === 'all'
+                              : teachingConfig.taiwanVoice === 'melody' ||
+                                teachingConfig.taiwanVoice === 'right';
+                          return (
+                            <button
+                              key={v.id}
+                              type="button"
+                              onClick={() =>
+                                setTeachingConfig((prev) => ({ ...prev, taiwanVoice: v.id }))
+                              }
+                              className={`py-1.5 px-2 rounded-lg border text-xs font-medium ${
+                                isSelected
+                                  ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                              }`}
+                            >
+                              {L(v.cn, v.en)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-300">
+                          {L('显示和弦级数 (I / VIm)', 'Show Chord Degrees (I / VIm)')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTeachingConfig((prev) => ({
+                              ...prev,
+                              showChordDegree: !prev.showChordDegree,
+                            }))
+                          }
+                          className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
+                            teachingConfig.showChordDegree ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              teachingConfig.showChordDegree ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-300">
+                          {L('简谱节奏线 (_ / –)', 'Jianpu Rhythm Marks (_ / –)')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTeachingConfig((prev) => ({
+                              ...prev,
+                              taiwanShowRhythm: !prev.taiwanShowRhythm,
+                            }))
+                          }
+                          className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
+                            teachingConfig.taiwanShowRhythm ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              teachingConfig.taiwanShowRhythm ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Interval Training Settings */}
+                {practiceMode === 'intervals' && (
+                  <div className="space-y-3.5 pt-3 border-t border-white/[0.08]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[#F2B705]">
+                        {L('音程训练设置', 'Interval Drill Settings')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIntervalConfig({ ...DEFAULT_INTERVAL_CONFIG })}
+                        className="text-[11px] text-zinc-400 hover:text-white"
+                      >
+                        {L('恢复默认', 'Reset')}
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('训练形式', 'Drill Mode')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'ear-play', cn: '听音弹奏', en: 'Ear Play' },
+                            { id: 'read-play', cn: '构音弹奏', en: 'Build Play' },
+                            { id: 'ear-choice', cn: '听音选名', en: 'Ear Quiz' },
+                          ] as { id: IntervalSubMode; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setIntervalConfig((prev) => ({ ...prev, subMode: opt.id }))
+                            }
+                            className={`py-1.5 rounded-lg border text-xs font-medium ${
+                              intervalConfig.subMode === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('音程方向', 'Direction')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'up', cn: '上行', en: 'Ascending' },
+                            { id: 'down', cn: '下行', en: 'Descending' },
+                            { id: 'harmonic', cn: '和声同时', en: 'Harmonic' },
+                          ] as { id: IntervalDirection; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setIntervalConfig((prev) => ({ ...prev, direction: opt.id }))
+                            }
+                            className={`py-1.5 rounded-lg border text-xs font-medium ${
+                              intervalConfig.direction === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('音程难度范围', 'Interval Difficulty')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'basic', cn: '基础常用', en: 'Basic' },
+                            { id: 'diatonic', cn: '自然音程', en: 'Diatonic' },
+                            { id: 'all', cn: '全十二度', en: 'Chromatic' },
+                          ] as { id: IntervalTier; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setIntervalConfig((prev) => ({ ...prev, tier: opt.id }))
+                            }
+                            className={`py-1.5 rounded-lg border text-xs font-medium ${
+                              intervalConfig.tier === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="block text-[11px] text-zinc-400 mb-1">
+                          {L('根音位置', 'Root Note')}
+                        </span>
+                        <select
+                          value={intervalConfig.rootMode}
+                          onChange={(e) =>
+                            setIntervalConfig((prev) => ({
+                              ...prev,
+                              rootMode: e.target.value as IntervalRootMode,
+                            }))
+                          }
+                          aria-label={L('选择根音位置', 'Select root note mode')}
+                          className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-2 py-1.5 text-xs text-white"
+                        >
+                          <option value="fixed-c4">{L('固定 C4', 'Fixed C4')}</option>
+                          <option value="random-white">{L('随机白键', 'Random White Keys')}</option>
+                          <option value="random-chromatic">{L('全十二音随机', 'Random Chromatic')}</option>
+                        </select>
+                      </div>
+                      <div>
+                        <span className="block text-[11px] text-zinc-400 mb-1">
+                          {L('每轮题数', 'Questions / Round')}
+                        </span>
+                        <div className="grid grid-cols-3 gap-1">
+                          {([10, 20, 0] as const).map((cnt) => (
+                            <button
+                              key={cnt}
+                              type="button"
+                              onClick={() =>
+                                setIntervalConfig((prev) => ({ ...prev, roundSize: cnt }))
+                              }
+                              className={`py-1.5 rounded-lg border text-[11px] font-mono ${
+                                intervalConfig.roundSize === cnt
+                                  ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                              }`}
+                            >
+                              {cnt === 0 ? L('无限', '∞') : L(`${cnt}题`, `${cnt}`)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 text-xs pt-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-300">
+                          {L('薄弱音程强化加练', 'Focus Weak Intervals')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setIntervalConfig((prev) => ({ ...prev, focusWeak: !prev.focusWeak }))
+                          }
+                          className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
+                            intervalConfig.focusWeak ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              intervalConfig.focusWeak ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-300">
+                          {L('键盘标出根音参考点', 'Highlight Root on Keyboard')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setIntervalConfig((prev) => ({
+                              ...prev,
+                              showRootOnKeyboard: !prev.showRootOnKeyboard,
+                            }))
+                          }
+                          className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
+                            intervalConfig.showRootOnKeyboard ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              intervalConfig.showRootOnKeyboard ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-300">
+                          {L('卡壳 3 秒温和提示目标键', 'Gentle Key Hint After 3s')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setIntervalConfig((prev) => ({
+                              ...prev,
+                              delayedHintSec: prev.delayedHintSec === 3 ? 0 : 3,
+                            }))
+                          }
+                          className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
+                            intervalConfig.delayedHintSec === 3 ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              intervalConfig.delayedHintSec === 3 ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Sight-Reading Controls */}
+                {practiceMode === 'sight-reading' && (
+                  <div className="space-y-3.5 pt-3 border-t border-white/[0.08]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-[#F2B705]">
+                        {L('五线谱视奏设置', 'Sight-Reading Settings')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSightConfig({ ...DEFAULT_SIGHT_CONFIG })}
+                        className="text-[11px] text-zinc-400 hover:text-white"
+                      >
+                        {L('恢复默认', 'Reset')}
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('视奏模式', 'Reading Mode')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'flash', cn: '闪卡识谱', en: 'Flashcard' },
+                            { id: 'phrase-wait', cn: '乐句跟弹', en: 'Phrase Wait' },
+                            { id: 'phrase-metro', cn: '节拍器推演', en: 'Metronome' },
+                          ] as { id: SightSubMode; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setSightConfig((prev) => ({ ...prev, subMode: opt.id }))
+                            }
+                            className={`py-1.5 rounded-lg border text-xs font-medium ${
+                              sightConfig.subMode === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('谱表选择', 'Clef Selection')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'grand', cn: '大谱表', en: 'Grand' },
+                            { id: 'treble', cn: '高音谱', en: 'Treble' },
+                            { id: 'bass', cn: '低音谱', en: 'Bass' },
+                          ] as { id: SightClefMode; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setSightConfig((prev) => ({ ...prev, clef: opt.id }))
+                            }
+                            className={`py-1.5 rounded-lg border text-xs font-medium ${
+                              sightConfig.clef === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="block text-[11px] text-zinc-400 mb-1">
+                          {L('五线谱调号', 'Key Signature')}
+                        </span>
+                        <select
+                          value={sightConfig.keyTonicPc}
+                          onChange={(e) =>
+                            setSightConfig((prev) => ({
+                              ...prev,
+                              keyTonicPc: Number(e.target.value),
+                            }))
+                          }
+                          aria-label={L('选择视奏调号', 'Select sight-reading key signature')}
+                          className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-2 py-1.5 text-xs font-mono text-white"
+                        >
+                          {KEY_SIGNATURE_OPTIONS.map((k) => (
+                            <option key={k.value} value={k.value}>
+                              {getKeySignatureLabel(k.value, locale)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <span className="block text-[11px] text-zinc-400 mb-1">
+                          {L('临时升降号', 'Accidentals')}
+                        </span>
+                        <div className="grid grid-cols-2 gap-1">
+                          {(
+                            [
+                              { id: 'diatonic', cn: '调内音', en: 'Diatonic' },
+                              { id: 'chromatic', cn: '含变化音', en: 'Chromatic' },
+                            ] as { id: SightAccidentalMode; cn: string; en: string }[]
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                setSightConfig((prev) => ({ ...prev, accidentals: opt.id }))
+                              }
+                              className={`py-1.5 rounded-lg border text-[11px] font-medium ${
+                                sightConfig.accidentals === opt.id
+                                  ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                              }`}
+                            >
+                              {L(opt.cn, opt.en)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('音型与和声密度', 'Texture & Harmony')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'single', cn: '单音视奏', en: 'Single Note' },
+                            { id: 'dyad', cn: '双音音程', en: 'Dyads' },
+                            { id: 'triad', cn: '柱式三和弦', en: 'Triads' },
+                          ] as { id: SightTextureMode; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setSightConfig((prev) => ({ ...prev, texture: opt.id }))
+                            }
+                            className={`py-1.5 rounded-lg border text-xs font-medium ${
+                              sightConfig.texture === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {sightConfig.subMode === 'flash' ? (
+                      <div>
+                        <span className="block text-[11px] text-zinc-400 mb-1">
+                          {L('每轮闪卡题数', 'Cards / Round')}
+                        </span>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {([10, 20, 0] as const).map((cnt) => (
+                            <button
+                              key={cnt}
+                              type="button"
+                              onClick={() =>
+                                setSightConfig((prev) => ({ ...prev, roundSize: cnt }))
+                              }
+                              className={`py-1.5 rounded-lg border text-xs font-mono ${
+                                sightConfig.roundSize === cnt
+                                  ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                  : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                              }`}
+                            >
+                              {cnt === 0 ? L('无限循环', 'Endless') : L(`${cnt} 张`, `${cnt}`)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-zinc-400">
+                            {L('乐句小节数', 'Phrase Bars')}
+                          </span>
+                          <div className="grid grid-cols-2 gap-1.5 w-36">
+                            {([2, 4] as const).map((bars) => (
+                              <button
+                                key={bars}
+                                type="button"
+                                onClick={() =>
+                                  setSightConfig((prev) => ({ ...prev, phraseBars: bars }))
+                                }
+                                className={`py-1 rounded-lg border text-xs font-mono ${
+                                  sightConfig.phraseBars === bars
+                                    ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                    : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                                }`}
+                              >
+                                {L(`${bars} 小节`, `${bars} Bars`)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {sightConfig.subMode === 'phrase-metro' && (
+                          <div>
+                            <div className="flex items-center justify-between text-xs mb-1">
+                              <span className="text-zinc-300 font-medium">
+                                {L('节拍器速度', 'Metronome Tempo')}
+                              </span>
+                              <span className="font-mono text-[#F2B705] tabular-nums">
+                                {sightConfig.bpm} BPM
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={40}
+                              max={140}
+                              step={4}
+                              value={sightConfig.bpm}
+                              onChange={(e) =>
+                                setSightConfig((prev) => ({
+                                  ...prev,
+                                  bpm: Number(e.target.value),
+                                }))
+                              }
+                              className="studio-slider w-full"
+                              aria-label={L('节拍器 BPM 速度', 'Metronome BPM')}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="space-y-2 text-xs pt-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-zinc-300">
+                          {L('薄弱音符强化加练', 'Focus Weak Notes')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSightConfig((prev) => ({ ...prev, focusWeak: !prev.focusWeak }))
+                          }
+                          className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
+                            sightConfig.focusWeak ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              sightConfig.focusWeak ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      {sightConfig.subMode !== 'phrase-metro' && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-zinc-300">
+                            {L('卡壳 3 秒温和提示琴键', 'Gentle Key Hint After 3s')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSightConfig((prev) => ({
+                                ...prev,
+                                delayedHintSec: prev.delayedHintSec === 3 ? 0 : 3,
+                              }))
+                            }
+                            className={`w-9 h-5 rounded-full transition-colors p-0.5 ${
+                              sightConfig.delayedHintSec === 3 ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                            }`}
+                          >
+                            <div
+                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                sightConfig.delayedHintSec === 3 ? 'translate-x-4' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* TAB 2: Tempo, Hand Split & A-B Loop */}
+            {rightTab === 'loop' && (
+              <>
+                {practiceMode === 'intervals' || practiceMode === 'sight-reading' ? (
+                  <div className="p-4 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
+                    <div className="text-xs font-semibold text-white">
+                      {practiceMode === 'intervals'
+                        ? L('当前正在进行「音程训练」', 'Currently in Interval Drill')
+                        : L('当前正在进行「五线谱视奏」', 'Currently in Sight-Reading')}
+                    </div>
+                    <p className="text-[11px] text-zinc-400 leading-relaxed">
+                      {L(
+                        '分手练习、慢练倍速与 A–B 段落循环适用于曲目练习模式（等待跟弹、节奏实战、示范演示、乐谱教学）。',
+                        'Hand split, tempo control, and A–B section looping apply to song practice modes (Wait, Rhythm Flow, Demo Watch, Score Teaching).'
+                      )}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPracticeMode('wait');
+                        setRightTab('mode');
+                      }}
+                      className="w-full py-2 px-3 rounded-lg bg-[#F2B705] text-[#08090D] text-xs font-semibold hover:bg-[#F5C531] transition-colors"
+                    >
+                      {L('切换回曲目等待跟弹', 'Switch Back to Wait Mode')}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    {/* Hand Separation + Auto-Accompaniment */}
+                    <div className="space-y-2.5">
+                      <span className="block text-xs font-semibold text-zinc-200">
+                        {L('分手练习与伴奏', 'Hand Practice & Accompaniment')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-2">
+                        {(
+                          [
+                            { id: 'both', cn: '双手合练', en: 'Both Hands' },
+                            { id: 'right', cn: '只练右手', en: 'Right Only' },
+                            { id: 'left', cn: '只练左手', en: 'Left Only' },
+                          ] as { id: PracticeHandMode; cn: string; en: string }[]
+                        ).map((h) => (
+                          <button
+                            key={h.id}
+                            type="button"
+                            onClick={() => setHandMode(h.id)}
+                            className={`py-2 px-2 rounded-lg border text-xs font-medium transition-colors ${
+                              handMode === h.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:border-white/20'
+                            }`}
+                          >
+                            {L(h.cn, h.en)}
+                          </button>
+                        ))}
+                      </div>
+
+                      {handMode !== 'both' && (
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="text-xs text-zinc-300">
+                            {handMode === 'right'
+                              ? L('自动播放左手伴奏', 'Auto-play Left-Hand Accompaniment')
+                              : L('自动播放右手伴奏', 'Auto-play Right-Hand Accompaniment')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAutoAccompaniment(!autoAccompaniment)}
+                            className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                              autoAccompaniment ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                            }`}
+                            aria-pressed={autoAccompaniment}
+                          >
+                            <div
+                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                autoAccompaniment ? 'translate-x-5' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Tempo */}
+                    <div className="space-y-2.5 pt-3 border-t border-white/[0.08]">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-zinc-200 font-semibold">
+                          {L('慢练速度倍率', 'Practice Tempo Scale')}
+                        </span>
+                        <span className="font-mono text-[#F2B705] tabular-nums">{speed.toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.25}
+                        max={1.5}
+                        step={0.05}
+                        value={speed}
+                        onChange={(e) => setSpeed(parseFloat(e.target.value))}
+                        className="studio-slider w-full"
+                      />
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {[0.5, 0.75, 1.0, 1.25].map((s) => (
+                          <button
+                            key={s}
+                            type="button"
+                            onClick={() => setSpeed(s)}
+                            className={`py-1.5 rounded-lg border text-xs font-mono transition-colors ${
+                              Math.abs(speed - s) < 0.02
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {s}x
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* A-B Section Loop */}
+                    <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                          <Repeat className="w-3.5 h-3.5 text-[#F2B705]" />
+                          {L('A–B 段落循环练习', 'A–B Section Loop')}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={loopA === null || loopB === null || loopB <= loopA}
+                          onClick={() => setAbLoopEnabled(!abLoopEnabled)}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
+                            abLoopEnabled
+                              ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                              : 'border-white/[0.1] text-zinc-400'
+                          } disabled:opacity-40`}
+                        >
+                          {abLoopEnabled ? L('循环中', 'Looping') : L('未开启', 'Off')}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoopA(songTime);
+                            if (loopB !== null && loopB > songTime + 0.3) setAbLoopEnabled(true);
+                          }}
+                          className="py-1.5 px-2 rounded-lg text-[11px] font-mono bg-[#0E1017] border border-white/[0.1] text-zinc-200 hover:border-white/25"
+                        >
+                          {L('设 A', 'Set A')} ({loopA !== null ? formatSec(loopA) : '--'})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoopB(songTime);
+                            if (loopA !== null && songTime > loopA + 0.3) setAbLoopEnabled(true);
+                          }}
+                          className="py-1.5 px-2 rounded-lg text-[11px] font-mono bg-[#0E1017] border border-white/[0.1] text-zinc-200 hover:border-white/25"
+                        >
+                          {L('设 B', 'Set B')} ({loopB !== null ? formatSec(loopB) : '--'})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoopA(null);
+                            setLoopB(null);
+                            setAbLoopEnabled(false);
+                          }}
+                          className="py-1.5 px-2 rounded-lg text-[11px] border border-white/[0.08] text-zinc-400 hover:text-white"
+                        >
+                          {L('清除', 'Clear')}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleRestartPractice}
+                      className="w-full py-2.5 px-3 rounded-lg border border-white/[0.1] text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.05] flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      {L('清零统计并从头重练', 'Reset Stats & Restart')}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* TAB 3: MIDI Device + Visual Presets + Keyboard & Labels */}
+            {rightTab === 'device' && (
+              <>
+                {/* 1. MIDI Input & QWERTY */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-zinc-200">
+                      {L('MIDI 输入设备', 'MIDI Input Device')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => midiCtrlRef.current?.refresh()}
+                      className="text-[11px] text-[#F2B705] hover:underline flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      {L('刷新设备', 'Refresh')}
+                    </button>
+                  </div>
+                  {midiDevices.length > 0 ? (
+                    <select
+                      value={selectedDeviceId}
+                      onChange={(e) => {
+                        setSelectedDeviceId(e.target.value);
+                        midiCtrlRef.current?.setSelectedDevice(e.target.value);
+                      }}
+                      aria-label={L('选择练习 MIDI 设备', 'Select practice MIDI device')}
+                      className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-2.5 py-1.5 text-xs text-white"
+                    >
+                      <option value="all">
+                        {L(
+                          `全部 MIDI 输入 (${midiDevices.length})`,
+                          `All MIDI Inputs (${midiDevices.length})`
+                        )}
+                      </option>
+                      {midiDevices.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                      <Keyboard className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                      {L(
+                        '未连接硬件电钢，可用电脑键盘或直接点击下方琴键跟弹',
+                        'No hardware MIDI connected — play with QWERTY or click keys below'
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-xs text-zinc-300">
+                      {L('电脑键盘 (QWERTY) 跟弹', 'Computer Keyboard (QWERTY)')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setQwertyEnabled(!qwertyEnabled)}
+                      className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                        qwertyEnabled ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                      }`}
+                      aria-pressed={qwertyEnabled}
+                    >
+                      <div
+                        className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                          qwertyEnabled ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {qwertyEnabled && (
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="text-xs text-zinc-400">
+                        {L('键盘八度移位', 'Octave Shift')}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {([-1, 0, 1] as const).map((oct) => (
+                          <button
+                            key={oct}
+                            type="button"
+                            onClick={() => setQwertyOctaveOffset(oct)}
+                            className={`px-2 py-0.5 rounded border text-[11px] font-mono ${
+                              qwertyOctaveOffset === oct
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {oct > 0 ? `+${oct}` : oct}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="pt-1">
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="text-zinc-400">{L('监听主音量', 'Master Volume')}</span>
+                      <span className="font-mono text-zinc-300">
+                        {muted ? L('静音', 'Muted') : `${Math.round(volume * 100)}%`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={muted ? 0 : volume}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setVolume(v);
+                        if (muted && v > 0) setMuted(false);
+                      }}
+                      className="studio-slider w-full"
+                      aria-label={L('调整监听主音量', 'Adjust master volume')}
+                    />
+                  </div>
+                </div>
+
+                {/* 2. Visual Preset Picker + Floating Overlays */}
+                <div className="space-y-3 pt-3 border-t border-white/[0.08]">
+                  <div>
+                    <label
+                      htmlFor="practice-visual-preset"
+                      className="block text-xs font-semibold text-zinc-200 mb-2"
+                    >
+                      {L('练琴舞台视觉预设', 'Practice Stage Visual Preset')}
+                    </label>
+                    <select
+                      id="practice-visual-preset"
+                      value={selectedPresetId}
+                      onChange={(e) => handleSwitchVisualPreset(e.target.value)}
+                      className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#F2B705]"
+                    >
+                      {PRESET_FAMILIES.map((family) => (
+                        <optgroup
+                          key={family.id}
+                          label={`${getFamilyDisplayName(family, locale)}${family.releaseOrder >= 3 ? ' · NEW' : ''}`}
+                        >
+                          {family.variants.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {getPresetDisplayName(p, locale)} — {getPresetVariantDisplayName(p, locale)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                      {customPresets.length > 0 && (
+                        <optgroup
+                          label={L(
+                            `我的自定义预设（${customPresets.length}款）`,
+                            `My Custom Presets (${customPresets.length})`
+                          )}
+                        >
+                          {customPresets.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} — {getPresetStyleLabelLocalized(p, locale)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+
+                  {practiceMode !== 'sheet' &&
+                    practiceMode !== 'intervals' &&
+                    practiceMode !== 'sight-reading' && (
+                      <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs text-zinc-300">
+                            {L('和弦展示组件（可拖动/缩放）', 'Chord Widget (Drag / Resize)')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowChordOverlay((v) => !v)}
+                            className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                              showChordOverlay ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                            }`}
+                            aria-pressed={showChordOverlay}
+                          >
+                            <div
+                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                showChordOverlay ? 'translate-x-5' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs text-zinc-300">
+                            {L('五线谱组件（可拖动/缩放）', 'Staff Widget (Drag / Resize)')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowStaffOverlay((v) => !v)}
+                            className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                              showStaffOverlay ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                            }`}
+                            aria-pressed={showStaffOverlay}
+                          >
+                            <div
+                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                showStaffOverlay ? 'translate-x-5' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                </div>
+
+                {/* 3. Key Labels + Range + Fingering Key */}
+                <div className="space-y-3 pt-3 border-t border-white/[0.08]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-300">
+                      {L('显示琴键标签', 'Show Key Labels')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          showKeyLabels: !(prev.showKeyLabels ?? true),
+                        }))
+                      }
+                      className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                        (config.showKeyLabels ?? true) ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                      }`}
+                      aria-pressed={config.showKeyLabels ?? true}
+                    >
+                      <div
+                        className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                          (config.showKeyLabels ?? true) ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {(config.showKeyLabels ?? true) && (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-2 gap-2">
+                        {(
+                          [
+                            { id: 'fixed', cn: '固定调（音名）', en: 'Fixed (Note Names)' },
+                            { id: 'jianpu', cn: '首调（简谱）', en: 'Movable (Jianpu)' },
+                          ] as { id: KeyLabelMode; cn: string; en: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setConfig((prev) => ({ ...prev, keyLabelMode: opt.id }))}
+                            className={`py-2 px-2 rounded-lg border text-xs font-medium transition-colors ${
+                              (config.keyLabelMode ?? 'fixed') === opt.id
+                                ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                            }`}
+                          >
+                            {L(opt.cn, opt.en)}
+                          </button>
+                        ))}
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between text-[11px] mb-1">
+                          <span className="text-zinc-400">{L('音名标签大小', 'Key Label Size')}</span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-zinc-300">
+                              {Math.round((config.keyLabelScale ?? 1) * 100)}%
+                            </span>
+                            {Math.abs((config.keyLabelScale ?? 1) - 1) > 0.02 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfig((prev) => ({ ...prev, keyLabelScale: 1 }))
+                                }
+                                className="text-[11px] text-zinc-400 hover:text-white underline"
+                              >
+                                {L('默认', 'Reset')}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.6}
+                          max={2.2}
+                          step={0.05}
+                          value={config.keyLabelScale ?? 1}
+                          onChange={(e) =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              keyLabelScale: parseFloat(e.target.value),
+                            }))
+                          }
+                          className="studio-slider w-full"
+                          aria-label={L('调整音名标签大小', 'Adjust key label size')}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label htmlFor="practice-orig-key" className="block text-[11px] text-zinc-400 mb-1">
+                        {L('MIDI 原始调', 'Original MIDI Key')}
+                      </label>
+                      <select
+                        id="practice-orig-key"
+                        value={config.midiOriginalKey ?? 0}
+                        onChange={(e) =>
+                          setConfig((prev) => ({ ...prev, midiOriginalKey: Number(e.target.value) }))
+                        }
+                        className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-2 py-1.5 text-xs font-mono text-white"
+                      >
+                        {KEY_SIGNATURE_OPTIONS.map((k) => (
+                          <option key={k.value} value={k.value}>
+                            {getKeySignatureLabel(k.value, locale)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="practice-disp-key" className="block text-[11px] text-zinc-400 mb-1">
+                        {L('指法基准调', 'Fingering Key')} ({activeDispInfo.shortLabel})
+                      </label>
+                      <select
+                        id="practice-disp-key"
+                        value={config.fingeringDisplayKey ?? 0}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            fingeringDisplayKey: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full bg-[#08090D] border border-white/[0.1] rounded-lg px-2 py-1.5 text-xs font-mono text-white"
+                      >
+                        {KEY_SIGNATURE_OPTIONS.map((k) => (
+                          <option key={k.value} value={k.value}>
+                            {getKeySignatureLabel(k.value, locale)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5 pt-1">
+                    {(
+                      [
+                        { id: 'full88', cn: '88 键', en: '88 Keys' },
+                        { id: 'keys76', cn: '76 键', en: '76 Keys' },
+                        { id: 'keys61', cn: '61 键', en: '61 Keys' },
+                      ] as { id: KeyRangeMode; cn: string; en: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setConfig((prev) => ({ ...prev, keyRangeMode: opt.id }))}
+                        className={`py-1.5 rounded-lg border text-xs font-medium ${
+                          config.keyRangeMode === opt.id
+                            ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
+                            : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
+                        }`}
+                      >
+                        {L(opt.cn, opt.en)}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="pt-1">
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="text-zinc-400">{L('琴键区域高度', 'Keyboard Height')}</span>
+                      <span className="font-mono text-zinc-300">
+                        {Math.round(config.keyboardHeightRatio * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.08}
+                      max={0.36}
+                      step={0.01}
+                      value={config.keyboardHeightRatio}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          keyboardHeightRatio: parseFloat(e.target.value),
+                        }))
+                      }
+                      className="studio-slider w-full"
+                      aria-label={L('调整琴键区域高度', 'Adjust keyboard height')}
+                    />
+                  </div>
+
+                  {activeProjectIfAny && onUpdateProject && (
+                    <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSyncVisualToProject()}
+                        className="w-full py-2 px-3 rounded-lg bg-[#08090D] border border-white/[0.12] hover:border-[#F2B705] text-xs font-medium text-zinc-200 hover:text-white transition-colors"
+                      >
+                        {L(
+                          `同步视觉配置到作品「${activeProjectIfAny.name}」`,
+                          `Sync Visual Settings to "${activeProjectIfAny.name}"`
+                        )}
+                      </button>
+                      {projectActionNotice && (
+                        <div className="flex items-center justify-center gap-1 text-[11px] text-emerald-400">
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{L(projectActionNotice.cn, projectActionNotice.en)}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+};
+
+export default PracticeLearnView;

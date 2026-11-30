@@ -1,0 +1,6 @@
+{
+  "name": "Chordvis MIDI Studio",
+  "description": "纯前端粒子 MIDI 可视化画廊、实时调参工作室与 4K MP4 视频导出工具",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

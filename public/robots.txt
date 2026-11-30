@@ -1,0 +1,20 @@
+User-agent: *
+Allow: /
+
+# Allow major global and Chinese search engines full static crawl access
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: Baiduspider
+Allow: /
+
+User-agent: Sogou web spider
+Allow: /
+
+User-agent: Bytespider
+Allow: /
+
+Sitemap: __SITE_URL__/sitemap.xml

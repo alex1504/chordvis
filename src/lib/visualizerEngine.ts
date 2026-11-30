@@ -1,0 +1,4747 @@
+import {
+  LiveNoteBar,
+  MidiNote,
+  NoteStyle,
+  ParsedMidi,
+  ParticleShape,
+  PracticeRenderOverlay,
+  VisualizerConfig,
+} from '../types/visualizer';
+import { getKeyLabelText, getVisualSemitoneShift } from './presets';
+import { LiveTeachingCanvasState, drawTeachingWidgetsOnCanvas } from './stageWidgetsCanvas';
+
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  alpha: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  trailX: number;
+  trailY: number;
+  shape: ParticleShape;
+  rotation: number;
+  vRot: number;
+  flutterPhase: number;
+  bounced?: boolean;
+  bounceY?: number;
+}
+
+interface Shockwave {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  alpha: number;
+  color: string;
+}
+
+interface DustMote {
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+  vx: number;
+  vy: number;
+  size: number;
+  alpha: number;
+  phase: number;
+}
+
+interface KeyGeometry {
+  midi: number;
+  isBlack: boolean;
+  x: number; // normalized 0..1 relative to canvas width
+  w: number; // normalized width
+  centerX: number;
+}
+
+interface KeyState {
+  intensity: number; // 0..1
+  color: string;
+  beamAlpha: number;
+  originalMidi: number;
+}
+
+function isBlackKey(midi: number): boolean {
+  const n = midi % 12;
+  return n === 1 || n === 3 || n === 6 || n === 8 || n === 10;
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    return [r, g, b];
+  }
+  const num = parseInt(clean.padEnd(6, '0').slice(0, 6), 16);
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const sNorm = s / 100;
+  const lNorm = l / 100;
+  const a = sNorm * Math.min(lNorm, 1 - lNorm);
+  const f = (n: number) => {
+    const k = (n + h / 30) % 12;
+    const color = lNorm - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+    return Math.round(255 * color)
+      .toString(16)
+      .padStart(2, '0');
+  };
+  return `#${f(0)}${f(8)}${f(4)}`;
+}
+
+function lerpColor(hexA: string, hexB: string, t: number): string {
+  const [r1, g1, b1] = hexToRgb(hexA);
+  const [r2, g2, b2] = hexToRgb(hexB);
+  const clamped = Math.max(0, Math.min(1, t));
+  const r = Math.round(r1 + (r2 - r1) * clamped);
+  const g = Math.round(g1 + (g2 - g1) * clamped);
+  const b = Math.round(b1 + (b2 - b1) * clamped);
+  return `rgb(${r},${g},${b})`;
+}
+
+function rgbaFromHex(hex: string, alpha: number): string {
+  const a = Math.max(0, Math.min(1, alpha)).toFixed(3);
+  if (hex.startsWith('rgb')) {
+    const match = hex.match(/\d+/g);
+    if (match && match.length >= 3) {
+      return `rgba(${match[0]},${match[1]},${match[2]},${a})`;
+    }
+  }
+  const [r, g, b] = hexToRgb(hex);
+  return `rgba(${r},${g},${b},${a})`;
+}
+
+function roundRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+const BG_EXP_LUT_SIZE = 1024;
+const BG_EXP_LUT_MAX = 8.0;
+const BG_EXP_LUT_SCALE = (BG_EXP_LUT_SIZE - 1) / BG_EXP_LUT_MAX;
+const BG_EXP_LUT = new Float32Array(BG_EXP_LUT_SIZE);
+for (let i = 0; i < BG_EXP_LUT_SIZE; i++) {
+  BG_EXP_LUT[i] = Math.exp(-(i / BG_EXP_LUT_SCALE));
+}
+
+export class VisualizerEngine {
+  private particles: Particle[] = [];
+  private shockwaves: Shockwave[] = [];
+  private dust: DustMote[] = [];
+  private keyStates: Map<number, KeyState> = new Map();
+  private triggeredNotes: Set<number> = new Set();
+  private glowSpriteCache: Map<string, HTMLCanvasElement> = new Map();
+  private starSpriteCache: Map<string, HTMLCanvasElement> = new Map();
+  private maxDurationCache: WeakMap<ParsedMidi, number> = new WeakMap();
+  private bgCacheCanvas: HTMLCanvasElement | null = null;
+  private bgCacheKey = '';
+  private bgGrainCanvas: HTMLCanvasElement | null = null;
+  private bgGrainPattern: CanvasPattern | null = null;
+  private bgGrainPatternCtx: CanvasRenderingContext2D | null = null;
+  private lastTime = -999;
+  private lastVisualShift: number | null = null;
+
+  constructor() {
+    // Deterministic ambient dust motes
+    for (let i = 0; i < 65; i++) {
+      const seed = (i * 9301 + 49297) % 233280;
+      const r1 = seed / 233280;
+      const r2 = ((seed * 7 + 13) % 233280) / 233280;
+      this.dust.push({
+        x: (i * 0.6180339887) % 1,
+        y: r1,
+        vx: (r2 - 0.5) * 0.014,
+        vy: -0.008 - r1 * 0.015,
+        size: 1.0 + (i % 3) * 0.75,
+        alpha: 0.14 + (i % 5) * 0.06,
+        phase: i * 0.9,
+      });
+    }
+  }
+
+  public reset(songTime = 0): void {
+    this.particles = [];
+    this.shockwaves = [];
+    this.keyStates.clear();
+    this.triggeredNotes.clear();
+    this.lastTime = songTime;
+  }
+
+  private getGlowSprite(color: string): HTMLCanvasElement {
+    let sprite = this.glowSpriteCache.get(color);
+    if (sprite) return sprite;
+
+    const size = 64;
+    sprite = document.createElement('canvas');
+    sprite.width = size;
+    sprite.height = size;
+    const sctx = sprite.getContext('2d');
+    if (sctx) {
+      const half = size / 2;
+      const grad = sctx.createRadialGradient(half, half, 0, half, half, half);
+      // Parse rgb(...) or hex
+      let r = 255, g = 220, b = 130;
+      if (color.startsWith('#')) {
+        [r, g, b] = hexToRgb(color);
+      } else if (color.startsWith('rgb')) {
+        const match = color.match(/\d+/g);
+        if (match && match.length >= 3) {
+          r = Number(match[0]);
+          g = Number(match[1]);
+          b = Number(match[2]);
+        }
+      }
+      grad.addColorStop(0, `rgba(255,255,255,0.95)`);
+      grad.addColorStop(0.18, `rgba(${r},${g},${b},0.85)`);
+      grad.addColorStop(0.5, `rgba(${r},${g},${b},0.25)`);
+      grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
+      sctx.fillStyle = grad;
+      sctx.fillRect(0, 0, size, size);
+    }
+
+    if (this.glowSpriteCache.size > 160) {
+      this.glowSpriteCache.clear();
+    }
+    this.glowSpriteCache.set(color, sprite);
+    return sprite;
+  }
+
+  private getStarSprite(color: string): HTMLCanvasElement {
+    let sprite = this.starSpriteCache.get(color);
+    if (sprite) return sprite;
+
+    const size = 64;
+    sprite = document.createElement('canvas');
+    sprite.width = size;
+    sprite.height = size;
+    const sctx = sprite.getContext('2d');
+    if (sctx) {
+      const half = size / 2;
+      let r = 255, g = 220, b = 130;
+      if (color.startsWith('#')) {
+        [r, g, b] = hexToRgb(color);
+      } else if (color.startsWith('rgb')) {
+        const match = color.match(/\d+/g);
+        if (match && match.length >= 3) {
+          r = Number(match[0]);
+          g = Number(match[1]);
+          b = Number(match[2]);
+        }
+      }
+
+      const halo = sctx.createRadialGradient(half, half, 0, half, half, half * 0.72);
+      halo.addColorStop(0, 'rgba(255,255,255,0.95)');
+      halo.addColorStop(0.25, `rgba(${r},${g},${b},0.65)`);
+      halo.addColorStop(1, `rgba(${r},${g},${b},0)`);
+      sctx.fillStyle = halo;
+      sctx.fillRect(0, 0, size, size);
+
+      // Crisp 4-point star flare
+      sctx.fillStyle = 'rgba(255,255,255,0.96)';
+      sctx.beginPath();
+      sctx.moveTo(half, 3);
+      sctx.lineTo(half + 4.5, half - 4.5);
+      sctx.lineTo(size - 3, half);
+      sctx.lineTo(half + 4.5, half + 4.5);
+      sctx.lineTo(half, size - 3);
+      sctx.lineTo(half - 4.5, half + 4.5);
+      sctx.lineTo(3, half);
+      sctx.lineTo(half - 4.5, half - 4.5);
+      sctx.closePath();
+      sctx.fill();
+    }
+
+    if (this.starSpriteCache.size > 160) {
+      this.starSpriteCache.clear();
+    }
+    this.starSpriteCache.set(color, sprite);
+    return sprite;
+  }
+
+  /**
+   * Builds a 256x256 tileable achromatic micro-grain texture (values 0..3 LSB, mean ~1.0 LSB).
+   * Overlaid with 'lighter' on pre-biased (-1.0 LSB) gradient backdrops so H.264 8-bit 4:2:0
+   * deblocking & DCT quantization cannot flatten subtle gradients back into concentric rings.
+   */
+  private getBgGrainPattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
+    if (this.bgGrainPattern && this.bgGrainPatternCtx === ctx) {
+      return this.bgGrainPattern;
+    }
+    if (!this.bgGrainCanvas) {
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const gctx = canvas.getContext('2d');
+      if (!gctx) return null;
+      const img = gctx.createImageData(size, size);
+      const data = img.data;
+      for (let y = 0; y < size; y++) {
+        const rowSeed = Math.imul(y + 1597334677, 3812015801);
+        const rowBase = y * size * 4;
+        for (let x = 0; x < size; x++) {
+          let hash = Math.imul(x + 2246822519, 3266489917) ^ rowSeed;
+          hash = Math.imul(hash ^ (hash >>> 15), 2246822519);
+          hash ^= hash >>> 13;
+          const u1 = (hash & 0xffff) * (1 / 65536);
+          const u2 = ((hash >>> 16) & 0xffff) * (1 / 65536);
+          // Triangular distribution in [0, 3], mean ≈ 1.0 (zero-cast achromatic film grain)
+          const t = u1 + u2; // [0, 2)
+          const level = t < 0.72 ? 0 : t < 1.38 ? 1 : t < 1.84 ? 2 : 3;
+          const idx = rowBase + (x << 2);
+          data[idx] = level;
+          data[idx + 1] = level;
+          data[idx + 2] = level;
+          data[idx + 3] = 255;
+        }
+      }
+      gctx.putImageData(img, 0, 0);
+      this.bgGrainCanvas = canvas;
+    }
+    this.bgGrainPattern = ctx.createPattern(this.bgGrainCanvas, 'repeat');
+    this.bgGrainPatternCtx = ctx;
+    return this.bgGrainPattern;
+  }
+
+  /**
+   * Renders the stage backdrop:
+   * - 'pure-solid' (default): 100% pure uniform backgroundColor, mathematically zero banding in 8-bit H.264 MP4s.
+   * - 'smooth-glow' / 'horizon-wash': cached floating-point Gaussian/horizon backdrop with TPDF dithering +
+   *   subtle frame-varying achromatic cinema micro-grain to resist H.264 4:2:0 deblocking banding.
+   */
+  private drawStageBackground(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    config: VisualizerConfig,
+    particlesEnabled: boolean,
+    timeSec: number
+  ): void {
+    ctx.globalCompositeOperation = 'source-over';
+    const style = config.backgroundStyle ?? 'pure-solid';
+
+    if (!particlesEnabled || style === 'pure-solid') {
+      ctx.fillStyle = config.backgroundColor;
+      ctx.fillRect(0, 0, width, height);
+      return;
+    }
+
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    const layoutGroup =
+      config.layoutMode === 'radial' ||
+      config.layoutMode === 'orbit' ||
+      config.layoutMode === 'tunnel' ||
+      config.layoutMode === 'kaleidoscope' ||
+      config.layoutMode === 'vortex'
+        ? 'center'
+        : config.layoutMode === 'scroll'
+        ? 'left'
+        : 'stage';
+
+    const cacheKey = `${w}|${h}|${config.backgroundColor}|${config.primaryColor}|${config.secondaryColor}|${layoutGroup}|${style}`;
+    if (!this.bgCacheCanvas || this.bgCacheKey !== cacheKey) {
+      if (!this.bgCacheCanvas) {
+        this.bgCacheCanvas = document.createElement('canvas');
+      }
+      if (this.bgCacheCanvas.width !== w || this.bgCacheCanvas.height !== h) {
+        this.bgCacheCanvas.width = w;
+        this.bgCacheCanvas.height = h;
+      }
+
+      const bctx = this.bgCacheCanvas.getContext('2d', { alpha: false });
+      if (!bctx) {
+        ctx.fillStyle = config.backgroundColor;
+        ctx.fillRect(0, 0, width, height);
+        return;
+      }
+
+      const img = bctx.createImageData(w, h);
+      const data = img.data;
+
+      const [baseR, baseG, baseB] = hexToRgb(config.backgroundColor);
+      const [primR, primG, primB] = hexToRgb(config.primaryColor);
+      const [secR, secG, secB] = hexToRgb(config.secondaryColor);
+
+      // Compensate for the +1.0 LSB mean of the overlaid 'lighter' film micro-grain
+      const grainBiasR = baseR >= 2 ? -1.0 : 0;
+      const grainBiasG = baseG >= 2 ? -1.0 : 0;
+      const grainBiasB = baseB >= 2 ? -1.0 : 0;
+
+      // Precompute delta from base so blending stays smooth across both dark and custom light backgrounds
+      const dPrimR = primR - baseR;
+      const dPrimG = primG - baseG;
+      const dPrimB = primB - baseB;
+      const dSecR = secR - baseR;
+      const dSecG = secG - baseG;
+      const dSecB = secB - baseB;
+
+      if (style === 'horizon-wash') {
+        const isHorizontal = layoutGroup === 'left';
+        for (let y = 0; y < h; y++) {
+          const yNorm = h > 1 ? y / (h - 1) : 0;
+          const rowSeed = Math.imul(y + 1274126177, 2246822519);
+          let w1Row = 0;
+          let w2Row = 0;
+          if (!isHorizontal) {
+            const t1 = Math.max(0, Math.min(1, (yNorm - 0.12) / 0.88));
+            const s1 = t1 * t1 * (3 - 2 * t1);
+            w1Row = s1 * 0.075;
+            const midDist = (yNorm - 0.55) / 0.48;
+            const u2 = midDist * midDist * 1.4;
+            w2Row = u2 < BG_EXP_LUT_MAX ? BG_EXP_LUT[(u2 * BG_EXP_LUT_SCALE) | 0] * 0.028 : 0;
+          }
+
+          const rowBase = y * w * 4;
+          for (let x = 0; x < w; x++) {
+            let w1 = w1Row;
+            let w2 = w2Row;
+            if (isHorizontal) {
+              const xNorm = w > 1 ? x / (w - 1) : 0;
+              const t1 = Math.max(0, Math.min(1, 1 - xNorm / 0.85));
+              const s1 = t1 * t1 * (3 - 2 * t1);
+              w1 = s1 * 0.075;
+              const midDist = (xNorm - 0.35) / 0.5;
+              const u2 = midDist * midDist * 1.4;
+              w2 = u2 < BG_EXP_LUT_MAX ? BG_EXP_LUT[(u2 * BG_EXP_LUT_SCALE) | 0] * 0.028 : 0;
+            }
+
+            let hash = Math.imul(x + 374761393, 668265263) ^ rowSeed;
+            hash = Math.imul(hash ^ (hash >>> 13), 1274126177);
+            hash ^= hash >>> 16;
+            const u1 = (hash & 0xffff) * (1 / 65536);
+            const u2 = ((hash >>> 16) & 0xffff) * (1 / 65536);
+            const amp = 0.75 + 0.75 * Math.min(1, (w1 + w2) * 14);
+            const tpdf = (u1 + u2 - 1.0) * amp;
+
+            const idx = rowBase + (x << 2);
+            data[idx] = baseR + grainBiasR + dPrimR * w1 + dSecR * w2 + tpdf;
+            data[idx + 1] = baseG + grainBiasG + dPrimG * w1 + dSecG * w2 + tpdf;
+            data[idx + 2] = baseB + grainBiasB + dPrimB * w1 + dSecB * w2 + tpdf;
+            data[idx + 3] = 255;
+          }
+        }
+      } else {
+        // 'smooth-glow': Smooth C-infinity Gaussian stage lift (no harsh outer black vignette ring)
+        let cx1: number;
+        let cy1: number;
+        let invRx1: number;
+        let invRy1: number;
+        let cx2: number;
+        let cy2: number;
+        let invRx2: number;
+        let invRy2: number;
+
+        if (layoutGroup === 'center') {
+          const minDim = Math.min(w, h);
+          const maxDim = Math.max(w, h);
+          cx1 = w * 0.5;
+          cy1 = h * 0.5;
+          invRx1 = 1 / Math.max(1, minDim * 0.54);
+          invRy1 = invRx1;
+          cx2 = w * 0.5;
+          cy2 = h * 0.5;
+          invRx2 = 1 / Math.max(1, maxDim * 0.66);
+          invRy2 = invRx2;
+        } else if (layoutGroup === 'left') {
+          cx1 = w * 0.12;
+          cy1 = h * 0.5;
+          invRx1 = 1 / Math.max(1, w * 0.52);
+          invRy1 = 1 / Math.max(1, h * 0.78);
+          cx2 = w * 0.46;
+          cy2 = h * 0.5;
+          invRx2 = 1 / Math.max(1, w * 0.74);
+          invRy2 = 1 / Math.max(1, h * 0.86);
+        } else {
+          cx1 = w * 0.5;
+          cy1 = h * 0.88;
+          invRx1 = 1 / Math.max(1, w * 0.72);
+          invRy1 = 1 / Math.max(1, h * 0.58);
+          cx2 = w * 0.5;
+          cy2 = h * 0.44;
+          invRx2 = 1 / Math.max(1, w * 0.88);
+          invRy2 = 1 / Math.max(1, h * 0.78);
+        }
+
+        const dx1Sq = new Float32Array(w);
+        const dx2Sq = new Float32Array(w);
+        for (let x = 0; x < w; x++) {
+          const d1 = (x - cx1) * invRx1;
+          const d2 = (x - cx2) * invRx2;
+          dx1Sq[x] = d1 * d1;
+          dx2Sq[x] = d2 * d2;
+        }
+
+        const k1 = 1.45;
+        const k2 = 1.35;
+        const strength1 = 0.082;
+        const strength2 = 0.026;
+
+        for (let y = 0; y < h; y++) {
+          const dy1 = (y - cy1) * invRy1;
+          const dy2 = (y - cy2) * invRy2;
+          const dy1Sq = dy1 * dy1;
+          const dy2Sq = dy2 * dy2;
+          const rowSeed = Math.imul(y + 1274126177, 2246822519);
+          const rowBase = y * w * 4;
+
+          for (let x = 0; x < w; x++) {
+            const u1 = (dx1Sq[x] + dy1Sq) * k1;
+            const u2 = (dx2Sq[x] + dy2Sq) * k2;
+            const w1 = u1 < BG_EXP_LUT_MAX ? BG_EXP_LUT[(u1 * BG_EXP_LUT_SCALE) | 0] * strength1 : 0;
+            const w2 = u2 < BG_EXP_LUT_MAX ? BG_EXP_LUT[(u2 * BG_EXP_LUT_SCALE) | 0] * strength2 : 0;
+
+            let hash = Math.imul(x + 374761393, 668265263) ^ rowSeed;
+            hash = Math.imul(hash ^ (hash >>> 13), 1274126177);
+            hash ^= hash >>> 16;
+            const n1 = (hash & 0xffff) * (1 / 65536);
+            const n2 = ((hash >>> 16) & 0xffff) * (1 / 65536);
+            const amp = 0.75 + 0.75 * Math.min(1, (w1 + w2) * 14);
+            const tpdf = (n1 + n2 - 1.0) * amp;
+
+            const idx = rowBase + (x << 2);
+            data[idx] = baseR + grainBiasR + dPrimR * w1 + dSecR * w2 + tpdf;
+            data[idx + 1] = baseG + grainBiasG + dPrimG * w1 + dSecG * w2 + tpdf;
+            data[idx + 2] = baseB + grainBiasB + dPrimB * w1 + dSecB * w2 + tpdf;
+            data[idx + 3] = 255;
+          }
+        }
+      }
+
+      bctx.putImageData(img, 0, 0);
+      this.bgCacheKey = cacheKey;
+    }
+
+    ctx.drawImage(this.bgCacheCanvas, 0, 0, width, height);
+
+    // Subtle deterministic frame-varying cinema grain (30Hz cadence) prevents H.264 deblocking from flattening dark gradients
+    const grainPattern = this.getBgGrainPattern(ctx);
+    if (grainPattern) {
+      const grainStep = Math.floor(timeSec * 30);
+      const ox = ((grainStep * 79) % 256 + 256) % 256;
+      const oy = ((grainStep * 151) % 256 + 256) % 256;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.translate(-ox, -oy);
+      ctx.fillStyle = grainPattern;
+      ctx.fillRect(ox, oy, width, height);
+      ctx.restore();
+    }
+  }
+
+  private resolveNoteColor(note: MidiNote, displayMidi: number, config: VisualizerConfig): string {
+    switch (config.colorMode) {
+      case 'dual-hand':
+        return note.hand === 'right' ? config.primaryColor : config.secondaryColor;
+      case 'pitch-spectrum': {
+        const norm = (displayMidi - 21) / 87;
+        const hue = (200 + norm * 185) % 360;
+        return hslToHex(hue, 88, 62);
+      }
+      case 'monochrome-glow':
+        return note.velocity > 0.65 ? config.primaryColor : config.secondaryColor;
+      case 'velocity-heat':
+        return lerpColor(config.secondaryColor, config.primaryColor, note.velocity);
+      default:
+        return config.primaryColor;
+    }
+  }
+
+  private buildKeyGeometries(minMidi: number, maxMidi: number): KeyGeometry[] {
+    let whiteCount = 0;
+    for (let m = minMidi; m <= maxMidi; m++) {
+      if (!isBlackKey(m)) whiteCount++;
+    }
+    whiteCount = Math.max(1, whiteCount);
+    const whiteW = 1 / whiteCount;
+    const blackW = whiteW * 0.62;
+
+    const keys: KeyGeometry[] = [];
+    let whiteIndex = 0;
+    for (let m = minMidi; m <= maxMidi; m++) {
+      const black = isBlackKey(m);
+      if (!black) {
+        const x = whiteIndex * whiteW;
+        keys.push({
+          midi: m,
+          isBlack: false,
+          x,
+          w: whiteW,
+          centerX: x + whiteW * 0.5,
+        });
+        whiteIndex++;
+      } else {
+        const x = whiteIndex * whiteW - blackW * 0.5;
+        keys.push({
+          midi: m,
+          isBlack: true,
+          x,
+          w: blackW,
+          centerX: x + blackW * 0.5,
+        });
+      }
+    }
+    return keys;
+  }
+
+  private resolvePitchWindow(
+    config: VisualizerConfig,
+    visualShift: number,
+    parsedMidi?: ParsedMidi | null
+  ): { minMidi: number; maxMidi: number } {
+    let minMidi = 21;
+    let maxMidi = 108;
+    if (config.keyRangeMode === 'keys76') {
+      minMidi = 28;
+      maxMidi = 103;
+    } else if (config.keyRangeMode === 'keys61') {
+      minMidi = 36;
+      maxMidi = 96;
+    } else if (config.keyRangeMode === 'auto' && parsedMidi) {
+      minMidi = Math.max(21, parsedMidi.minNote + visualShift - 5);
+      maxMidi = Math.min(108, parsedMidi.maxNote + visualShift + 5);
+      if (maxMidi - minMidi < 28) {
+        const center = Math.round((minMidi + maxMidi) / 2);
+        minMidi = Math.max(21, center - 16);
+        maxMidi = Math.min(108, center + 16);
+      }
+      while (minMidi > 21 && isBlackKey(minMidi)) minMidi--;
+      while (maxMidi < 108 && isBlackKey(maxMidi)) maxMidi++;
+    }
+    return { minMidi, maxMidi };
+  }
+
+  private getLayoutGeometry(
+    width: number,
+    height: number,
+    config: VisualizerConfig
+  ): {
+    usesBottomKeyboard: boolean;
+    usesLeftKeyboard: boolean;
+    keyboardHeight: number;
+    leftKeyboardWidth: number;
+    strikeX: number;
+    strikeY: number;
+  } {
+    const layout = config.layoutMode;
+    const usesBottomKeyboard =
+      config.showKeyboard &&
+      layout !== 'radial' &&
+      layout !== 'mirror' &&
+      layout !== 'orbit' &&
+      layout !== 'scroll' &&
+      layout !== 'tunnel' &&
+      layout !== 'kaleidoscope' &&
+      layout !== 'vortex';
+    const usesLeftKeyboard = config.showKeyboard && layout === 'scroll';
+    const keyboardHeight = usesBottomKeyboard ? Math.round(height * config.keyboardHeightRatio) : 0;
+    const leftKeyboardWidth = usesLeftKeyboard
+      ? Math.round(width * Math.min(0.14, config.keyboardHeightRatio * 0.72))
+      : 0;
+    const strikeX =
+      layout === 'scroll'
+        ? usesLeftKeyboard
+          ? leftKeyboardWidth
+          : Math.round(width * 0.08)
+        : width * 0.5;
+    const strikeY =
+      layout === 'mirror' ||
+      layout === 'radial' ||
+      layout === 'orbit' ||
+      layout === 'scroll' ||
+      layout === 'tunnel' ||
+      layout === 'kaleidoscope' ||
+      layout === 'vortex'
+        ? height * 0.5
+        : layout === 'ripple' && !config.showKeyboard
+        ? height * 0.74
+        : height - keyboardHeight;
+
+    return {
+      usesBottomKeyboard,
+      usesLeftKeyboard,
+      keyboardHeight,
+      leftKeyboardWidth,
+      strikeX,
+      strikeY,
+    };
+  }
+
+  private resolveStrikeOrigin(
+    displayMidi: number,
+    geom: KeyGeometry,
+    minMidi: number,
+    maxMidi: number,
+    width: number,
+    height: number,
+    strikeX: number,
+    strikeY: number,
+    config: VisualizerConfig
+  ): { originX: number; originY: number; baseAngle: number; spread: number } {
+    if (config.layoutMode === 'radial') {
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const baseRadius = Math.min(width, height) * 0.19;
+      const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const angle = -Math.PI * 0.85 + normPos * Math.PI * 1.7;
+      return {
+        originX: cx + Math.cos(angle) * baseRadius,
+        originY: cy + Math.sin(angle) * baseRadius,
+        baseAngle: angle,
+        spread: 1.5,
+      };
+    }
+
+    if (config.layoutMode === 'tunnel') {
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const outerR = Math.min(width, height) * 0.45;
+      const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const angle = -Math.PI * 0.5 + (normPos - 0.5) * Math.PI * 1.92;
+      return {
+        originX: cx + Math.cos(angle) * outerR,
+        originY: cy + Math.sin(angle) * outerR,
+        baseAngle: angle,
+        spread: 1.45,
+      };
+    }
+
+    if (config.layoutMode === 'orbit') {
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const minR = Math.min(width, height) * 0.11;
+      const maxR = Math.min(width, height) * 0.45;
+      const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const r = minR + normPos * (maxR - minR);
+      return {
+        originX: cx,
+        originY: cy - r,
+        baseAngle: Math.PI,
+        spread: 1.35,
+      };
+    }
+
+    if (config.layoutMode === 'scroll') {
+      return {
+        originX: strikeX,
+        originY: (1 - geom.centerX) * height,
+        baseAngle: 0,
+        spread: Math.PI * 0.95,
+      };
+    }
+
+    if (config.layoutMode === 'mirror') {
+      return {
+        originX: geom.centerX * width,
+        originY: strikeY,
+        baseAngle: -Math.PI / 2,
+        spread: Math.PI * 2,
+      };
+    }
+
+    if (config.layoutMode === 'fountain') {
+      return {
+        originX: geom.centerX * width,
+        originY: strikeY,
+        baseAngle: -Math.PI / 2,
+        spread: Math.PI * 0.72,
+      };
+    }
+
+    if (config.layoutMode === 'cascade') {
+      return {
+        originX: geom.centerX * width,
+        originY: strikeY,
+        baseAngle: -Math.PI * 0.34,
+        spread: Math.PI * 0.85,
+      };
+    }
+
+    if (config.layoutMode === 'kaleidoscope') {
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const baseRadius = Math.min(width, height) * 0.14;
+      const pc = ((displayMidi % 12) + 12) % 12;
+      const armIdx = pc % 8;
+      const angle = (armIdx / 8) * Math.PI * 2 - Math.PI * 0.5;
+      return {
+        originX: cx + Math.cos(angle) * baseRadius,
+        originY: cy + Math.sin(angle) * baseRadius,
+        baseAngle: angle,
+        spread: Math.PI * 0.55,
+      };
+    }
+
+    if (config.layoutMode === 'vortex') {
+      const cx = width * 0.5;
+      const cy = height * 0.5;
+      const innerR = Math.min(width, height) * 0.11;
+      const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const angle = -Math.PI * 0.5 + normPos * Math.PI * 2;
+      return {
+        originX: cx + Math.cos(angle) * innerR,
+        originY: cy + Math.sin(angle) * innerR,
+        baseAngle: angle + Math.PI * 0.42,
+        spread: 1.25,
+      };
+    }
+
+    if (config.layoutMode === 'fireworks') {
+      return {
+        originX: geom.centerX * width,
+        originY: strikeY,
+        baseAngle: -Math.PI / 2,
+        spread: Math.PI * 0.85,
+      };
+    }
+
+    return {
+      originX: geom.centerX * width,
+      originY: strikeY,
+      baseAngle: -Math.PI / 2,
+      spread: Math.PI * 1.15,
+    };
+  }
+
+  public hitTestKeyboard(
+    normX: number,
+    normY: number,
+    config: VisualizerConfig,
+    parsedMidi?: ParsedMidi | null
+  ): number | null {
+    if (
+      !config.showKeyboard ||
+      config.layoutMode === 'radial' ||
+      config.layoutMode === 'mirror' ||
+      config.layoutMode === 'orbit' ||
+      config.layoutMode === 'tunnel' ||
+      config.layoutMode === 'kaleidoscope' ||
+      config.layoutMode === 'vortex'
+    ) {
+      return null;
+    }
+
+    const visualShift = getVisualSemitoneShift(config);
+    const { minMidi, maxMidi } = this.resolvePitchWindow(config, visualShift, parsedMidi);
+    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+
+    if (config.layoutMode === 'scroll') {
+      const kbWidthRatio = Math.min(0.14, config.keyboardHeightRatio * 0.72);
+      if (normX < 0 || normX > kbWidthRatio || normY < 0 || normY > 1) return null;
+      const relKbX = normX / Math.max(0.01, kbWidthRatio);
+      if (relKbX <= 0.64) {
+        for (const k of keys) {
+          if (!k.isBlack) continue;
+          const yTop = 1 - k.x - k.w;
+          const yBot = 1 - k.x;
+          if (normY >= yTop && normY <= yBot) return k.midi;
+        }
+      }
+      for (const k of keys) {
+        if (k.isBlack) continue;
+        const yTop = 1 - k.x - k.w;
+        const yBot = 1 - k.x;
+        if (normY >= yTop && normY <= yBot) return k.midi;
+      }
+      return null;
+    }
+
+    const kbRatio = config.keyboardHeightRatio;
+    if (normY < 1 - kbRatio || normY > 1 || normX < 0 || normX > 1) return null;
+
+    const relKbY = (normY - (1 - kbRatio)) / Math.max(0.01, kbRatio);
+    // Check black keys first (occupying top 62% of keyboard height)
+    if (relKbY <= 0.64) {
+      for (const k of keys) {
+        if (!k.isBlack) continue;
+        if (normX >= k.x && normX <= k.x + k.w) {
+          return k.midi;
+        }
+      }
+    }
+    for (const k of keys) {
+      if (k.isBlack) continue;
+      if (normX >= k.x && normX <= k.x + k.w) {
+        return k.midi;
+      }
+    }
+    return null;
+  }
+
+  public hitTestCleanKeyboard(
+    normX: number,
+    normY: number,
+    config: VisualizerConfig,
+    parsedMidi?: ParsedMidi | null
+  ): number | null {
+    if (normX < 0 || normX > 1 || normY < 0 || normY > 1) return null;
+    const visualShift = getVisualSemitoneShift(config);
+    const { minMidi, maxMidi } = this.resolvePitchWindow(config, visualShift, parsedMidi);
+    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+
+    const labelScale = Math.max(0.6, Math.min(2.2, config.keyLabelScale ?? 1));
+    const topStripRatio = (config.showKeyLabels ?? true)
+      ? Math.min(0.42, 0.22 * (0.55 + 0.45 * labelScale))
+      : 0;
+    const relKbY =
+      normY <= topStripRatio
+        ? 0
+        : (normY - topStripRatio) / Math.max(0.05, 1 - topStripRatio);
+
+    if (relKbY <= 0.64) {
+      for (const k of keys) {
+        if (!k.isBlack) continue;
+        if (normX >= k.x && normX <= k.x + k.w) {
+          return k.midi;
+        }
+      }
+    }
+    for (const k of keys) {
+      if (k.isBlack) continue;
+      if (normX >= k.x && normX <= k.x + k.w) {
+        return k.midi;
+      }
+    }
+    return null;
+  }
+
+  public renderCleanKeyboardFrame(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    parsedMidi: ParsedMidi,
+    config: VisualizerConfig,
+    songTime: number,
+    practiceOverlay?: PracticeRenderOverlay
+  ): void {
+    const scale = Math.max(0.45, width / 1920);
+    const visualShift = getVisualSemitoneShift(config);
+    const { minMidi, maxMidi } = this.resolvePitchWindow(config, visualShift, parsedMidi);
+    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+    const keyMap = new Map<number, KeyGeometry>();
+    for (const k of keys) keyMap.set(k.midi, k);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#08090D';
+    ctx.fillRect(0, 0, width, height);
+
+    this.keyStates.clear();
+
+    // Highlight active notes from the score at songTime
+    for (const note of parsedMidi.notes) {
+      if (songTime >= note.time && songTime <= note.time + note.duration) {
+        const displayMidi = note.midi + visualShift;
+        if (displayMidi < minMidi || displayMidi > maxMidi) continue;
+        const isAccompaniment =
+          Boolean(practiceOverlay?.dimAccompanimentHand) &&
+          practiceOverlay?.activeHand !== 'both' &&
+          note.hand !== practiceOverlay?.activeHand;
+        const color = isAccompaniment
+          ? '#64748B'
+          : this.resolveNoteColor(note, displayMidi, config);
+        this.keyStates.set(displayMidi, {
+          intensity: isAccompaniment ? 0.35 : 0.85,
+          color,
+          beamAlpha: 0,
+          originalMidi: note.midi,
+        });
+      }
+    }
+
+    // Apply interactive practice highlights (wait targets, matched notes, user pressed keys)
+    if (practiceOverlay) {
+      for (const rawTarget of practiceOverlay.waitTargetMidis) {
+        const displayMidi = rawTarget + visualShift;
+        const isMatched = practiceOverlay.matchedTargetMidis.includes(rawTarget);
+        const existing = this.keyStates.get(displayMidi);
+        this.keyStates.set(displayMidi, {
+          intensity: Math.max(existing?.intensity ?? 0, isMatched ? 0.95 : 0.75),
+          color: isMatched ? '#34D399' : '#F2B705',
+          beamAlpha: 0,
+          originalMidi: rawTarget,
+        });
+      }
+      practiceOverlay.userHeldMidis.forEach((isCorrect, rawMidi) => {
+        const displayMidi = rawMidi + visualShift;
+        this.keyStates.set(displayMidi, {
+          intensity: 0.95,
+          color: isCorrect ? '#34D399' : '#F43F5E',
+          beamAlpha: 0,
+          originalMidi: rawMidi,
+        });
+      });
+    }
+
+    const labelScale = Math.max(0.6, Math.min(2.2, config.keyLabelScale ?? 1));
+    const topStripRatio = (config.showKeyLabels ?? true)
+      ? Math.min(0.42, 0.22 * (0.55 + 0.45 * labelScale))
+      : 0;
+    const strikeY = Math.round(height * topStripRatio);
+    const keyboardHeight = Math.max(40, height - strikeY);
+
+    this.drawPianoKeyboard(ctx, keys, width, height, keyboardHeight, strikeY, scale, config);
+    if (config.showKeyLabels ?? true) {
+      this.drawActiveKeyLabels(ctx, keys, keyMap, width, strikeY, scale, config);
+    }
+    ctx.restore();
+  }
+
+  public triggerLiveStrike(
+    midi: number,
+    velocity: number,
+    config: VisualizerConfig,
+    width: number,
+    height: number,
+    originalMidiOverride?: number
+  ): string {
+    const { minMidi, maxMidi } = this.resolvePitchWindow(config, 0, null);
+    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+    const keyMap = new Map<number, KeyGeometry>();
+    for (const k of keys) keyMap.set(k.midi, k);
+
+    const displayMidi = midi;
+    const originalMidi = originalMidiOverride ?? midi;
+    const syntheticNote: MidiNote = {
+      id: Date.now(),
+      midi: originalMidi,
+      time: 0,
+      duration: 0.25,
+      velocity,
+      track: 0,
+      channel: 0,
+      hand: displayMidi >= 60 ? 'right' : 'left',
+    };
+    const color = this.resolveNoteColor(syntheticNote, displayMidi, config);
+    const scale = Math.max(0.4, width / 1920);
+    const { strikeX, strikeY } = this.getLayoutGeometry(width, height, config);
+
+    const effVel = Math.min(1.4, velocity * config.velocitySensitivity);
+    this.keyStates.set(displayMidi, {
+      intensity: Math.min(1, 0.65 + effVel * 0.35),
+      color,
+      beamAlpha: Math.min(1, 0.45 + effVel * 0.5),
+      originalMidi,
+    });
+
+    const geom = keyMap.get(displayMidi);
+    if (config.layoutMode !== 'teaching' && geom && velocity >= config.triggerThreshold) {
+      this.spawnNoteBurst(
+        syntheticNote,
+        displayMidi,
+        geom,
+        minMidi,
+        maxMidi,
+        color,
+        width,
+        height,
+        strikeX,
+        strikeY,
+        scale,
+        config
+      );
+    }
+    return color;
+  }
+
+  public renderLiveFrame(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    config: VisualizerConfig,
+    liveTime: number,
+    dt: number,
+    heldNotes: Map<number, { velocity: number; color: string; originalMidi?: number }>,
+    ascendingBars: LiveNoteBar[],
+    loopParsedMidi?: ParsedMidi | null,
+    loopTime = 0,
+    isLoopPlaying = false,
+    liveTeachingState?: LiveTeachingCanvasState | null
+  ): void {
+    const scale = width / 1920;
+    const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+    const isTeaching = config.layoutMode === 'teaching';
+    const showNoteBars = isTeaching ? false : (config.showNoteBars ?? true);
+    const particlesEnabled = !isTeaching;
+    if (!particlesEnabled) {
+      this.particles = [];
+      this.shockwaves = [];
+    }
+    const renderConfig: VisualizerConfig = particlesEnabled
+      ? config
+      : {
+          ...config,
+          ambientDustEnabled: false,
+          shockwaveEnabled: false,
+          lightBeamEnabled: false,
+          noteGlowIntensity: 0,
+        };
+
+    const { minMidi, maxMidi } = this.resolvePitchWindow(config, 0, loopParsedMidi);
+    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+    const keyMap = new Map<number, KeyGeometry>();
+    for (const k of keys) keyMap.set(k.midi, k);
+
+    // 1. Background stage (pure solid by default, or cached TPDF-dithered + micro-grain backdrop)
+    this.drawStageBackground(ctx, width, height, config, particlesEnabled, liveTime);
+
+    if (particlesEnabled && config.ambientDustEnabled) {
+      this.updateAndDrawDust(ctx, width, height, scale, clampedDt, config, liveTime);
+    }
+
+    const {
+      usesBottomKeyboard,
+      usesLeftKeyboard,
+      keyboardHeight,
+      leftKeyboardWidth,
+      strikeX,
+      strikeY,
+    } = this.getLayoutGeometry(width, height, config);
+
+    // Decay existing key states and refresh currently held live notes
+    const decayRate = 4.2 * config.decaySpeed;
+    this.keyStates.forEach((state, midi) => {
+      state.intensity = Math.max(0, state.intensity - clampedDt * decayRate);
+      state.beamAlpha = Math.max(0, state.beamAlpha - clampedDt * decayRate * 0.75);
+      if (state.intensity <= 0.005 && state.beamAlpha <= 0.005) {
+        this.keyStates.delete(midi);
+      }
+    });
+
+    heldNotes.forEach((info, rawMidi) => {
+      const displayMidi = rawMidi;
+      const geom = keyMap.get(displayMidi);
+      this.keyStates.set(displayMidi, {
+        intensity: Math.min(1, 0.65 + info.velocity * 0.35),
+        color: info.color,
+        beamAlpha: Math.min(1, 0.4 + info.velocity * 0.5),
+        originalMidi: info.originalMidi ?? rawMidi,
+      });
+      if (
+        particlesEnabled &&
+        geom &&
+        Math.random() < Math.min(0.55, 0.16 * config.particleDensity * clampedDt * 60)
+      ) {
+        this.spawnSustainSpark(
+          displayMidi,
+          geom,
+          minMidi,
+          maxMidi,
+          info.color,
+          width,
+          height,
+          strikeX,
+          strikeY,
+          scale,
+          config
+        );
+      }
+    });
+
+    // Lane guides (hidden in teaching mode or when note bars are turned off)
+    if (showNoteBars) {
+      if (config.layoutMode === 'aurora') {
+        this.drawAuroraStrings(ctx, keys, width, strikeY, scale, config);
+      } else if (config.layoutMode === 'strings') {
+        this.drawVibratingStrings(ctx, keys, width, strikeY, scale, liveTime, renderConfig);
+      } else if (config.layoutMode === 'spectrum') {
+        this.drawSpectrumRidges(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+      } else if (config.layoutMode === 'scroll') {
+        this.drawHorizontalLaneGuides(ctx, keys, width, height, strikeX, scale);
+      } else if (config.layoutMode === 'cascade') {
+        this.drawCascadeGuides(ctx, keys, width, strikeY, scale);
+      } else if (
+        config.layoutMode !== 'radial' &&
+        config.layoutMode !== 'orbit' &&
+        config.layoutMode !== 'tunnel' &&
+        config.layoutMode !== 'kaleidoscope' &&
+        config.layoutMode !== 'vortex'
+      ) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.035)';
+        ctx.lineWidth = Math.max(1, 1 * scale);
+        for (const k of keys) {
+          if (!k.isBlack && k.midi % 12 === 0) {
+            const lx = k.x * width;
+            ctx.beginPath();
+            ctx.moveTo(lx, 0);
+            ctx.lineTo(lx, strikeY);
+            ctx.stroke();
+          }
+        }
+      }
+    }
+
+    const fallSpeedPx = config.noteFallSpeed * scale;
+    const liveConstellationNodes: {
+      x: number;
+      y: number;
+      time: number;
+      color: string;
+      isActive: boolean;
+    }[] = [];
+
+    // Optional loop-station falling playback layer
+    if (loopParsedMidi && isLoopPlaying) {
+      const leadTime =
+        config.layoutMode === 'scroll'
+          ? (width - strikeX) / fallSpeedPx + 0.4
+          : strikeY / fallSpeedPx + 0.4;
+      for (const note of loopParsedMidi.notes) {
+        const noteEnd = note.time + note.duration;
+        if (note.time > loopTime + leadTime) break;
+        if (noteEnd < loopTime - 0.15) continue;
+        const displayMidi = note.midi;
+        const geom = keyMap.get(displayMidi);
+        if (!geom) continue;
+        const isCurrentlyActive = loopTime >= note.time && loopTime <= noteEnd;
+        const color = this.resolveNoteColor(note, displayMidi, config);
+        if (isCurrentlyActive) {
+          this.keyStates.set(displayMidi, {
+            intensity: Math.max(this.keyStates.get(displayMidi)?.intensity ?? 0, 0.85),
+            color,
+            beamAlpha: Math.max(this.keyStates.get(displayMidi)?.beamAlpha ?? 0, 0.65),
+            originalMidi: note.midi,
+          });
+        }
+        if (showNoteBars) {
+          if (config.layoutMode === 'scroll') {
+            const xLeft = strikeX + (note.time - loopTime) * fallSpeedPx;
+            const barW = Math.max(6 * scale, note.duration * fallSpeedPx);
+            const clampedLeft = Math.max(strikeX, xLeft);
+            const clampedW = xLeft + barW - clampedLeft;
+            if (clampedW > 0) {
+              const pad = geom.w * height * 0.08;
+              const ny = (1 - geom.x - geom.w) * height + pad;
+              const nh = Math.max(3 * scale, geom.w * height - pad * 2);
+              this.drawGlowingNoteBar(ctx, clampedLeft, ny, clampedW, nh, color, isCurrentlyActive, scale, config);
+            }
+          } else {
+            const yBottom = strikeY - (note.time - loopTime) * fallSpeedPx;
+            const barH = Math.max(6 * scale, note.duration * fallSpeedPx);
+            const yTop = yBottom - barH;
+            const clampedBottom = Math.min(strikeY, yBottom);
+            const clampedH = clampedBottom - yTop;
+            if (clampedH > 0) {
+              const pad = geom.w * width * 0.08;
+              const nx = geom.x * width + pad;
+              const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+              if (config.layoutMode === 'ribbon') {
+                this.drawSilkRibbonNote(
+                  ctx,
+                  geom.centerX * width,
+                  nw,
+                  yTop,
+                  clampedBottom,
+                  color,
+                  isCurrentlyActive,
+                  loopTime,
+                  displayMidi,
+                  scale,
+                  config
+                );
+              } else if (config.layoutMode === 'laser') {
+                this.drawLaserNeedleNote(
+                  ctx,
+                  geom.centerX * width,
+                  nw,
+                  yTop,
+                  clampedBottom,
+                  color,
+                  isCurrentlyActive,
+                  scale,
+                  config
+                );
+              } else {
+                this.drawGlowingNoteBar(ctx, nx, yTop, nw, clampedH, color, isCurrentlyActive, scale, config);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const liveKaleidoNotes: {
+      midi: number;
+      normDist: number;
+      tailNorm: number;
+      color: string;
+      isActive: boolean;
+    }[] = [];
+
+    // Live ascending / outgoing bars from strike origin
+    if (showNoteBars) for (const bar of ascendingBars) {
+      const displayMidi = bar.midi;
+      const geom = keyMap.get(displayMidi);
+      if (!geom) continue;
+
+      if (config.layoutMode === 'scroll') {
+        const xLeft =
+          bar.endTime === null
+            ? strikeX
+            : strikeX + (liveTime - bar.endTime) * fallSpeedPx;
+        const xRight = strikeX + (liveTime - bar.startTime) * fallSpeedPx;
+        if (xLeft > width + 20) continue;
+        const clampedLeft = Math.max(strikeX, xLeft);
+        const clampedW = Math.max(5 * scale, xRight - clampedLeft);
+        const pad = geom.w * height * 0.08;
+        const ny = (1 - geom.x - geom.w) * height + pad;
+        const nh = Math.max(3 * scale, geom.w * height - pad * 2);
+        this.drawGlowingNoteBar(ctx, clampedLeft, ny, clampedW, nh, bar.color, bar.endTime === null, scale, renderConfig);
+      } else if (config.layoutMode === 'kaleidoscope') {
+        const travelSec = Math.max(0.65, (Math.min(width, height) * 0.36) / Math.max(120, fallSpeedPx));
+        const headElapsed = bar.endTime === null ? 0 : liveTime - bar.endTime;
+        const tailElapsed = Math.max(0.06, liveTime - bar.startTime);
+        const normDist = Math.max(0, Math.min(1, headElapsed / travelSec));
+        const tailNorm = Math.max(normDist + 0.04, Math.min(1.05, tailElapsed / travelSec));
+        if (normDist <= 1) {
+          liveKaleidoNotes.push({
+            midi: displayMidi,
+            normDist,
+            tailNorm,
+            color: bar.color,
+            isActive: bar.endTime === null,
+          });
+        }
+      } else if (config.layoutMode === 'orbit') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const minR = Math.min(width, height) * 0.11;
+        const maxR = Math.min(width, height) * 0.45;
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const r = minR + normPos * (maxR - minR);
+        const angSpeed = (config.noteFallSpeed / 360) * 1.15;
+        const aHead =
+          bar.endTime === null
+            ? -Math.PI * 0.5
+            : -Math.PI * 0.5 + (liveTime - bar.endTime) * angSpeed;
+        const aTail = -Math.PI * 0.5 + Math.max(0.06, (liveTime - bar.startTime) * angSpeed);
+        if (aHead > -Math.PI * 0.5 + Math.PI * 1.75) continue;
+        this.drawOrbitArc(
+          ctx,
+          cx,
+          cy,
+          r,
+          aHead,
+          Math.min(-Math.PI * 0.5 + Math.PI * 1.75, aTail),
+          bar.color,
+          bar.endTime === null,
+          scale,
+          renderConfig
+        );
+      } else if (config.layoutMode === 'radial') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const baseRadius = Math.min(width, height) * 0.19;
+        const outerLimit = Math.min(width, height) * 0.48;
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const angle = -Math.PI * 0.85 + normPos * Math.PI * 1.7;
+        const rHead =
+          bar.endTime === null
+            ? baseRadius
+            : baseRadius + (liveTime - bar.endTime) * fallSpeedPx * 0.72;
+        const rTail = baseRadius + Math.max(0.05, liveTime - bar.startTime) * fallSpeedPx * 0.72;
+        if (rHead > outerLimit) continue;
+        const x1 = cx + Math.cos(angle) * rHead;
+        const y1 = cy + Math.sin(angle) * rHead;
+        const x2 = cx + Math.cos(angle) * Math.min(outerLimit, rTail);
+        const y2 = cy + Math.sin(angle) * Math.min(outerLimit, rTail);
+        ctx.save();
+        ctx.strokeStyle = bar.endTime === null ? '#FFFFFF' : bar.color;
+        ctx.lineWidth = Math.max(4 * scale, 8 * scale);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.restore();
+      } else if (config.layoutMode === 'mirror') {
+        const isTop = displayMidi >= 60;
+        const pad = geom.w * width * 0.08;
+        const nx = geom.x * width + pad;
+        const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+        if (isTop) {
+          const yBottom =
+            bar.endTime === null ? strikeY : strikeY - (liveTime - bar.endTime) * fallSpeedPx;
+          const yTop = strikeY - (liveTime - bar.startTime) * fallSpeedPx;
+          if (yBottom < -20) continue;
+          const clampedH = Math.max(5 * scale, Math.min(strikeY, yBottom) - yTop);
+          this.drawGlowingNoteBar(ctx, nx, yTop, nw, clampedH, bar.color, bar.endTime === null, scale, renderConfig);
+        } else {
+          const yTop =
+            bar.endTime === null ? strikeY : strikeY + (liveTime - bar.endTime) * fallSpeedPx;
+          const yBottom = strikeY + (liveTime - bar.startTime) * fallSpeedPx;
+          if (yTop > height + 20) continue;
+          const clampedTop = Math.max(strikeY, yTop);
+          const clampedH = Math.max(5 * scale, yBottom - clampedTop);
+          this.drawGlowingNoteBar(ctx, nx, clampedTop, nw, clampedH, bar.color, bar.endTime === null, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'tunnel') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const innerR = Math.min(width, height) * 0.1;
+        const outerR = Math.min(width, height) * 0.45;
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const angle = -Math.PI * 0.5 + (normPos - 0.5) * Math.PI * 1.92;
+        const rOuter =
+          bar.endTime === null
+            ? outerR
+            : outerR - (liveTime - bar.endTime) * fallSpeedPx * 0.65;
+        const rInner = Math.max(innerR, outerR - (liveTime - bar.startTime) * fallSpeedPx * 0.65);
+        if (rOuter < innerR) continue;
+        this.drawTunnelBeam(
+          ctx,
+          cx,
+          cy,
+          angle,
+          rInner,
+          Math.min(outerR, rOuter),
+          innerR,
+          outerR,
+          bar.color,
+          bar.endTime === null,
+          scale,
+          renderConfig
+        );
+      } else if (config.layoutMode === 'vortex') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const innerR = Math.min(width, height) * 0.11;
+        const outerR = Math.min(width, height) * 0.46;
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const travelSec = Math.max(0.75, (outerR - innerR) / Math.max(120, fallSpeedPx * 0.68));
+        const pHead = bar.endTime === null ? 0 : (liveTime - bar.endTime) / travelSec;
+        const pTail = Math.max(pHead + 0.05, (liveTime - bar.startTime) / travelSec);
+        if (pHead > 1.05) continue;
+        this.drawVortexSpiralNote(
+          ctx,
+          cx,
+          cy,
+          innerR,
+          outerR,
+          normPos,
+          Math.max(0, pHead),
+          Math.min(1.05, pTail),
+          bar.color,
+          bar.endTime === null,
+          liveTime,
+          scale,
+          renderConfig
+        );
+      } else {
+        const yBottom =
+          bar.endTime === null
+            ? strikeY
+            : strikeY - (liveTime - bar.endTime) * fallSpeedPx;
+        const yTop = strikeY - (liveTime - bar.startTime) * fallSpeedPx;
+        if (yBottom < -20) continue;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        const clampedH = Math.max(5 * scale, clampedBottom - yTop);
+        const pad = geom.w * width * 0.08;
+        const nx = geom.x * width + pad;
+        const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+
+        if (config.layoutMode === 'constellation') {
+          const cx = geom.centerX * width;
+          const cy = Math.max(0, bar.endTime === null ? strikeY - 8 * scale : yTop);
+          liveConstellationNodes.push({
+            x: cx,
+            y: cy,
+            time: bar.startTime,
+            color: bar.color,
+            isActive: bar.endTime === null,
+          });
+        } else if (config.layoutMode === 'cascade') {
+          this.drawCascadeRibbon(
+            ctx,
+            nx,
+            nw,
+            yTop,
+            clampedBottom,
+            strikeY,
+            0.55,
+            bar.color,
+            bar.endTime === null,
+            scale,
+            renderConfig
+          );
+        } else if (config.layoutMode === 'prism') {
+          this.drawPrismMatrixBar(ctx, nx, yTop, nw, clampedH, bar.color, bar.endTime === null, scale, renderConfig);
+        } else if (config.layoutMode === 'ripple') {
+          this.drawRippleDrop(ctx, geom.centerX * width, yTop, clampedBottom, bar.color, bar.endTime === null, scale);
+        } else if (config.layoutMode === 'strings') {
+          this.drawStringPluckNote(ctx, geom.centerX * width, nw, yTop, clampedBottom, bar.color, bar.endTime === null, scale, renderConfig);
+        } else if (config.layoutMode === 'lightning') {
+          this.drawLightningNoteSpear(ctx, geom.centerX * width, yTop, clampedBottom, bar.color, bar.endTime === null, liveTime, displayMidi, scale, renderConfig);
+        } else if (config.layoutMode === 'spectrum') {
+          this.drawSpectrumNoteBar(ctx, nx, yTop, nw, clampedH, bar.color, bar.endTime === null, scale, renderConfig);
+        } else if (config.layoutMode === 'fireworks') {
+          const age = liveTime - bar.startTime;
+          const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+          this.drawFireworkComet(ctx, geom.centerX * width, nw, yTop, clampedBottom, bar.color, bar.endTime === null, scale, renderConfig);
+          if (age >= 0 && age <= 1.15) {
+            this.drawFireworkBurst(ctx, geom.centerX * width, strikeY, normPos, bar.color, age, displayMidi, scale, renderConfig);
+          }
+        } else if (config.layoutMode === 'ribbon') {
+          this.drawSilkRibbonNote(
+            ctx,
+            geom.centerX * width,
+            nw,
+            yTop,
+            clampedBottom,
+            bar.color,
+            bar.endTime === null,
+            liveTime,
+            displayMidi,
+            scale,
+            renderConfig
+          );
+        } else if (config.layoutMode === 'laser') {
+          this.drawLaserNeedleNote(
+            ctx,
+            geom.centerX * width,
+            nw,
+            yTop,
+            clampedBottom,
+            bar.color,
+            bar.endTime === null,
+            scale,
+            renderConfig
+          );
+        } else {
+          this.drawGlowingNoteBar(ctx, nx, yTop, nw, clampedH, bar.color, bar.endTime === null, scale, renderConfig);
+        }
+      }
+    }
+
+    if (showNoteBars && config.layoutMode === 'constellation' && liveConstellationNodes.length > 0) {
+      this.drawConstellationLayer(ctx, liveConstellationNodes, scale, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'lightning') {
+      this.drawLightningArcLayer(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'ribbon') {
+      this.drawSilkRibbonPlumes(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'laser') {
+      this.drawConcertLaserStage(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+    }
+
+    if (
+      particlesEnabled &&
+      config.lightBeamEnabled &&
+      config.layoutMode !== 'radial' &&
+      config.layoutMode !== 'orbit' &&
+      config.layoutMode !== 'tunnel' &&
+      config.layoutMode !== 'kaleidoscope' &&
+      config.layoutMode !== 'vortex'
+    ) {
+      if (config.layoutMode === 'scroll') {
+        this.drawHorizontalLightBeams(ctx, keyMap, width, height, strikeX, scale, config);
+      } else {
+        this.drawLightBeams(ctx, keyMap, width, strikeY, scale, config);
+      }
+    }
+
+    if (!isTeaching) {
+      if (config.layoutMode === 'radial') {
+        this.drawRadialRing(ctx, keys, minMidi, maxMidi, width, height, scale, renderConfig);
+      } else if (config.layoutMode === 'orbit') {
+        this.drawOrbitGuidesAndMeridian(ctx, keys, minMidi, maxMidi, width, height, scale, renderConfig);
+      } else if (config.layoutMode === 'tunnel') {
+        this.drawTunnelGuidesAndRing(ctx, keys, minMidi, maxMidi, width, height, scale, renderConfig);
+      } else if (config.layoutMode === 'kaleidoscope') {
+        this.drawKaleidoscopeStage(ctx, liveKaleidoNotes, width, height, scale, liveTime, renderConfig);
+      } else if (config.layoutMode === 'vortex') {
+        this.drawVortexGuidesAndCore(ctx, width, height, scale, liveTime, renderConfig);
+      } else if (config.layoutMode === 'scroll') {
+        this.drawVerticalStrikeHorizon(ctx, height, strikeX, scale, renderConfig);
+      } else if (config.layoutMode === 'ripple') {
+        this.drawRippleSurface(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+      } else {
+        this.drawStrikeHorizon(ctx, width, strikeY, scale, renderConfig);
+      }
+    }
+
+    if (particlesEnabled) {
+      this.updateAndDrawShockwaves(ctx, scale, clampedDt);
+      this.updateAndDrawParticles(ctx, scale, clampedDt, config);
+    }
+
+    // Canvas-native Teaching Score & Chord Widgets (included in exports)
+    drawTeachingWidgetsOnCanvas(
+      ctx,
+      width,
+      height,
+      config,
+      loopParsedMidi ?? null,
+      loopTime,
+      liveTeachingState
+    );
+
+    // Keyboard & active key labels are completely independent of particlesEnabled
+    if (usesBottomKeyboard && keyboardHeight > 0) {
+      this.drawPianoKeyboard(ctx, keys, width, height, keyboardHeight, strikeY, scale, config);
+      if (config.showKeyLabels ?? true) {
+        this.drawActiveKeyLabels(ctx, keys, keyMap, width, strikeY, scale, config);
+      }
+    } else if (usesLeftKeyboard && leftKeyboardWidth > 0) {
+      this.drawVerticalPianoKeyboard(ctx, keys, leftKeyboardWidth, height, scale, config);
+      if (config.showKeyLabels ?? true) {
+        this.drawVerticalActiveKeyLabels(ctx, keys, keyMap, width, height, strikeX, scale, config);
+      }
+    }
+  }
+
+  public renderFrame(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    parsedMidi: ParsedMidi,
+    config: VisualizerConfig,
+    songTime: number,
+    dt: number,
+    isSeeking = false,
+    practiceOverlay?: PracticeRenderOverlay
+  ): void {
+    const scale = width / 1920; // Normalized so 720p, 1080p, 2K, 4K have identical composition
+    const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+    const isTeaching = config.layoutMode === 'teaching';
+    const showNoteBars = isTeaching ? false : (config.showNoteBars ?? true);
+    const particlesEnabled = !isTeaching;
+    if (!particlesEnabled) {
+      this.particles = [];
+      this.shockwaves = [];
+    }
+    const renderConfig: VisualizerConfig = particlesEnabled
+      ? config
+      : {
+          ...config,
+          ambientDustEnabled: false,
+          shockwaveEnabled: false,
+          lightBeamEnabled: false,
+          noteGlowIntensity: 0,
+        };
+
+    // Detect jump/seek to clear stale triggered note cache
+    if (isSeeking || Math.abs(songTime - this.lastTime) > 0.35 || songTime < this.lastTime - 0.05) {
+      this.triggeredNotes.clear();
+      if (Math.abs(songTime - this.lastTime) > 0.5) {
+        this.particles = [];
+        this.shockwaves = [];
+        this.keyStates.clear();
+      }
+    }
+    this.lastTime = songTime;
+
+    // Visual-only fingering transposition offset (audio & MIDI data stay untouched)
+    const visualShift = getVisualSemitoneShift(config);
+    if (this.lastVisualShift !== null && this.lastVisualShift !== visualShift) {
+      this.keyStates.clear();
+    }
+    this.lastVisualShift = visualShift;
+
+    const { minMidi, maxMidi } = this.resolvePitchWindow(config, visualShift, parsedMidi);
+
+    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+    const keyMap = new Map<number, KeyGeometry>();
+    for (const k of keys) keyMap.set(k.midi, k);
+
+    // 1. Background stage (pure solid by default, or cached TPDF-dithered + micro-grain backdrop)
+    this.drawStageBackground(ctx, width, height, config, particlesEnabled, songTime);
+
+    // 2. Ambient dust
+    if (particlesEnabled && config.ambientDustEnabled) {
+      this.updateAndDrawDust(ctx, width, height, scale, clampedDt, config, songTime);
+    }
+
+    // Geometry landmarks
+    const {
+      usesBottomKeyboard,
+      usesLeftKeyboard,
+      keyboardHeight,
+      leftKeyboardWidth,
+      strikeX,
+      strikeY,
+    } = this.getLayoutGeometry(width, height, config);
+
+    // Decay existing key states
+    const decayRate = 4.2 * config.decaySpeed;
+    this.keyStates.forEach((state, midi) => {
+      state.intensity = Math.max(0, state.intensity - clampedDt * decayRate);
+      state.beamAlpha = Math.max(0, state.beamAlpha - clampedDt * decayRate * 0.75);
+      if (state.intensity <= 0.005 && state.beamAlpha <= 0.005) {
+        this.keyStates.delete(midi);
+      }
+    });
+
+    // 3. Draw background lane guides or aurora/vibrating strings
+    if (showNoteBars) {
+      if (config.layoutMode === 'aurora') {
+        this.drawAuroraStrings(ctx, keys, width, strikeY, scale, config);
+      } else if (config.layoutMode === 'strings') {
+        this.drawVibratingStrings(ctx, keys, width, strikeY, scale, songTime, renderConfig);
+      } else if (config.layoutMode === 'spectrum') {
+        this.drawSpectrumRidges(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+      } else if (config.layoutMode === 'scroll') {
+        this.drawHorizontalLaneGuides(ctx, keys, width, height, strikeX, scale);
+      } else if (config.layoutMode === 'cascade') {
+        this.drawCascadeGuides(ctx, keys, width, strikeY, scale);
+      } else if (
+        config.layoutMode === 'waterfall' ||
+        config.layoutMode === 'fountain' ||
+        config.layoutMode === 'constellation' ||
+        config.layoutMode === 'prism' ||
+        config.layoutMode === 'ripple' ||
+        config.layoutMode === 'lightning' ||
+        config.layoutMode === 'fireworks' ||
+        config.layoutMode === 'ribbon' ||
+        config.layoutMode === 'laser'
+      ) {
+        // Subtle octave vertical hairlines
+        ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+        ctx.lineWidth = Math.max(1, 1 * scale);
+        for (const k of keys) {
+          if (!k.isBlack && k.midi % 12 === 0) {
+            const lx = k.x * width;
+            ctx.beginPath();
+            ctx.moveTo(lx, 0);
+            ctx.lineTo(lx, strikeY);
+            ctx.stroke();
+          }
+        }
+      }
+    }
+
+    // 4. Process notes & render note bodies
+    const fallSpeedPx = config.noteFallSpeed * scale;
+    const angSpeed = (config.noteFallSpeed / 360) * 1.15;
+    const visibleLeadTime =
+      config.layoutMode === 'mirror'
+        ? (height * 0.5) / fallSpeedPx + 0.4
+        : config.layoutMode === 'radial'
+        ? (Math.min(width, height) * 0.36) / fallSpeedPx + 0.4
+        : config.layoutMode === 'tunnel' ||
+          config.layoutMode === 'kaleidoscope' ||
+          config.layoutMode === 'vortex'
+        ? (Math.min(width, height) * 0.35) / fallSpeedPx + 0.45
+        : config.layoutMode === 'orbit'
+        ? (Math.PI * 1.65) / angSpeed + 0.3
+        : config.layoutMode === 'scroll'
+        ? (width - strikeX) / fallSpeedPx + 0.4
+        : config.layoutMode === 'fountain'
+        ? 0.45
+        : strikeY / fallSpeedPx + 0.4;
+
+    const afterTrailTime =
+      config.layoutMode === 'fountain'
+        ? strikeY / fallSpeedPx + 0.5
+        : config.layoutMode === 'fireworks'
+        ? 1.2
+        : 0.15;
+
+    const activeNotes: MidiNote[] = [];
+    const constellationNodes: {
+      x: number;
+      y: number;
+      time: number;
+      color: string;
+      isActive: boolean;
+      tailLen: number;
+      dimmed: boolean;
+    }[] = [];
+    const kaleidoNotes: {
+      midi: number;
+      normDist: number;
+      tailNorm: number;
+      color: string;
+      isActive: boolean;
+      dimmed?: boolean;
+    }[] = [];
+
+    const notesArr = parsedMidi.notes;
+    let maxNoteDur = this.maxDurationCache.get(parsedMidi);
+    if (maxNoteDur === undefined) {
+      maxNoteDur = 0;
+      for (let j = 0; j < notesArr.length; j++) {
+        if (notesArr[j].duration > maxNoteDur) maxNoteDur = notesArr[j].duration;
+      }
+      this.maxDurationCache.set(parsedMidi, maxNoteDur);
+    }
+
+    // Binary search first note that could still be visible in [songTime - afterTrailTime, songTime + visibleLeadTime]
+    const minStartTime = songTime - afterTrailTime - maxNoteDur - 0.05;
+    let startIdx = 0;
+    if (notesArr.length > 64) {
+      let lo = 0;
+      let hi = notesArr.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (notesArr[mid].time < minStartTime) lo = mid + 1;
+        else hi = mid;
+      }
+      startIdx = lo;
+    }
+
+    for (let i = startIdx; i < notesArr.length; i++) {
+      const note = notesArr[i];
+      const noteEnd = note.time + note.duration;
+
+      if (note.time > songTime + visibleLeadTime) break;
+      if (noteEnd < songTime - afterTrailTime) continue;
+
+      const isCurrentlyActive = songTime >= note.time && songTime <= noteEnd;
+      const displayMidi = note.midi + visualShift;
+      const color = this.resolveNoteColor(note, displayMidi, config);
+      const geom = keyMap.get(displayMidi);
+      if (!geom) continue;
+
+      const isAccompaniment =
+        Boolean(practiceOverlay?.dimAccompanimentHand) &&
+        practiceOverlay?.activeHand !== 'both' &&
+        note.hand !== practiceOverlay?.activeHand;
+
+      // Update active key state & trigger particle burst on strike
+      if (isCurrentlyActive && !isAccompaniment) {
+        activeNotes.push(note);
+        const effVel = Math.min(1.4, note.velocity * config.velocitySensitivity);
+        const existing = this.keyStates.get(displayMidi);
+        this.keyStates.set(displayMidi, {
+          intensity: Math.max(existing?.intensity ?? 0, Math.min(1, 0.55 + effVel * 0.45)),
+          color,
+          beamAlpha: Math.max(existing?.beamAlpha ?? 0, Math.min(1, 0.35 + effVel * 0.55)),
+          originalMidi: note.midi,
+        });
+
+        if (!this.triggeredNotes.has(note.id) && note.velocity >= config.triggerThreshold) {
+          this.triggeredNotes.add(note.id);
+          if (particlesEnabled) {
+            this.spawnNoteBurst(
+              note,
+              displayMidi,
+              geom,
+              minMidi,
+              maxMidi,
+              color,
+              width,
+              height,
+              strikeX,
+              strikeY,
+              scale,
+              config
+            );
+          }
+        }
+
+        // Gentle continuous emission while holding long notes (ember sustain)
+        if (particlesEnabled) {
+          const emitProb = Math.min(0.65, 0.18 * config.particleDensity * clampedDt * 60);
+          if (Math.random() < emitProb && this.particles.length < 2400) {
+            this.spawnSustainSpark(
+              displayMidi,
+              geom,
+              minMidi,
+              maxMidi,
+              color,
+              width,
+              height,
+              strikeX,
+              strikeY,
+              scale,
+              config
+            );
+          }
+        }
+      }
+
+      // Draw note bar depending on layout (skipped when showNoteBars is false / teaching mode)
+      if (!showNoteBars) continue;
+      if (isAccompaniment) {
+        ctx.save();
+        ctx.globalAlpha = 0.25;
+      }
+
+      if (config.layoutMode === 'waterfall' || config.layoutMode === 'aurora') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(6 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        const clampedH = clampedBottom - yTop;
+        if (clampedH > 0) {
+          const pad = geom.w * width * 0.08;
+          const nx = geom.x * width + pad;
+          const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+          this.drawGlowingNoteBar(ctx, nx, yTop, nw, clampedH, color, isCurrentlyActive, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'fountain') {
+        const pad = geom.w * width * 0.08;
+        const nx = geom.x * width + pad;
+        const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+
+        if (note.time > songTime) {
+          // Subtle anticipation pulse at the strike line right before eruption
+          const prep = 1 - Math.min(1, (note.time - songTime) / 0.45);
+          if (prep > 0.05) {
+            ctx.save();
+            ctx.globalCompositeOperation = 'lighter';
+            ctx.fillStyle = rgbaFromHex(color, prep * 0.5);
+            const r = (4 + prep * 5) * scale;
+            ctx.beginPath();
+            ctx.arc(geom.centerX * width, strikeY - 2 * scale, r, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        } else {
+          const yTop = strikeY - (songTime - note.time) * fallSpeedPx;
+          const yBottom =
+            songTime <= noteEnd ? strikeY : strikeY - (songTime - noteEnd) * fallSpeedPx;
+          const clampedTop = Math.max(-20, yTop);
+          const clampedBottom = Math.min(strikeY, yBottom);
+          const clampedH = clampedBottom - clampedTop;
+          if (clampedH > 0 && clampedBottom > 0) {
+            const fadeAlpha = Math.max(0.15, Math.min(1, clampedBottom / Math.max(1, strikeY * 0.55)));
+            ctx.save();
+            ctx.globalAlpha = (isAccompaniment ? 0.25 : 1) * fadeAlpha;
+            this.drawGlowingNoteBar(
+              ctx,
+              nx,
+              clampedTop,
+              nw,
+              Math.max(5 * scale, clampedH),
+              color,
+              isCurrentlyActive,
+              scale,
+              renderConfig
+            );
+            ctx.restore();
+          }
+        }
+      } else if (config.layoutMode === 'constellation') {
+        const yPos = strikeY - Math.max(0, note.time - songTime) * fallSpeedPx;
+        if (yPos <= strikeY + 4 && yPos >= -40) {
+          constellationNodes.push({
+            x: geom.centerX * width,
+            y: yPos,
+            time: note.time,
+            color,
+            isActive: isCurrentlyActive,
+            tailLen: Math.min(strikeY * 0.35, Math.max(8 * scale, note.duration * fallSpeedPx * 0.65)),
+            dimmed: isAccompaniment,
+          });
+        }
+      } else if (config.layoutMode === 'mirror') {
+        const isTop = note.hand === 'right';
+        const distFromStart = (note.time - songTime) * fallSpeedPx;
+        const barLen = Math.max(6 * scale, note.duration * fallSpeedPx);
+        const pad = geom.w * width * 0.08;
+        const nx = geom.x * width + pad;
+        const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+
+        if (isTop) {
+          const yBottom = strikeY - distFromStart;
+          const yTop = yBottom - barLen;
+          const clampedBottom = Math.min(strikeY, yBottom);
+          const clampedH = clampedBottom - yTop;
+          if (clampedH > 0) {
+            this.drawGlowingNoteBar(ctx, nx, yTop, nw, clampedH, color, isCurrentlyActive, scale, renderConfig);
+          }
+        } else {
+          const yTop = strikeY + distFromStart;
+          const yBottom = yTop + barLen;
+          const clampedTop = Math.max(strikeY, yTop);
+          const clampedH = yBottom - clampedTop;
+          if (clampedH > 0) {
+            this.drawGlowingNoteBar(ctx, nx, clampedTop, nw, clampedH, color, isCurrentlyActive, scale, renderConfig);
+          }
+        }
+      } else if (config.layoutMode === 'radial') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const baseRadius = Math.min(width, height) * 0.19;
+        const outerLimit = Math.min(width, height) * 0.48;
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const angle = -Math.PI * 0.85 + normPos * Math.PI * 1.7;
+        const rHead = baseRadius + (note.time - songTime) * fallSpeedPx * 0.72;
+        const rTail = rHead + note.duration * fallSpeedPx * 0.72;
+        const rClampedHead = Math.max(baseRadius, rHead);
+        if (rClampedHead < outerLimit && rTail > baseRadius) {
+          const x1 = cx + Math.cos(angle) * rClampedHead;
+          const y1 = cy + Math.sin(angle) * rClampedHead;
+          const x2 = cx + Math.cos(angle) * Math.min(outerLimit, rTail);
+          const y2 = cy + Math.sin(angle) * Math.min(outerLimit, rTail);
+          ctx.save();
+          ctx.strokeStyle = isCurrentlyActive ? '#FFFFFF' : color;
+          ctx.lineWidth = Math.max(4 * scale, 8 * scale);
+          ctx.lineCap = 'round';
+          if (renderConfig.noteGlowIntensity > 0.2) {
+            ctx.shadowColor = color;
+            ctx.shadowBlur = (isCurrentlyActive ? 22 : 10) * scale * renderConfig.noteGlowIntensity;
+          }
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      } else if (config.layoutMode === 'orbit') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const minR = Math.min(width, height) * 0.11;
+        const maxR = Math.min(width, height) * 0.45;
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const r = minR + normPos * (maxR - minR);
+        const headAngle = -Math.PI * 0.5 + (note.time - songTime) * angSpeed;
+        const tailAngle = headAngle + Math.max(0.06, note.duration * angSpeed);
+        const drawStart = Math.max(-Math.PI * 0.5, headAngle);
+        const drawEnd = Math.min(-Math.PI * 0.5 + Math.PI * 1.65, tailAngle);
+        if (drawEnd > drawStart) {
+          this.drawOrbitArc(ctx, cx, cy, r, drawStart, drawEnd, color, isCurrentlyActive, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'scroll') {
+        const xLeft = strikeX + (note.time - songTime) * fallSpeedPx;
+        const barW = Math.max(6 * scale, note.duration * fallSpeedPx);
+        const clampedLeft = Math.max(strikeX, xLeft);
+        const clampedW = xLeft + barW - clampedLeft;
+        if (clampedW > 0 && clampedLeft < width + 20) {
+          const pad = geom.w * height * 0.08;
+          const ny = (1 - geom.x - geom.w) * height + pad;
+          const nh = Math.max(3 * scale, geom.w * height - pad * 2);
+          this.drawGlowingNoteBar(ctx, clampedLeft, ny, clampedW, nh, color, isCurrentlyActive, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'tunnel') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const innerR = Math.min(width, height) * 0.1;
+        const outerR = Math.min(width, height) * 0.45;
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const angle = -Math.PI * 0.5 + (normPos - 0.5) * Math.PI * 1.92;
+        const pHead = 1 - Math.max(0, note.time - songTime) / Math.max(0.2, visibleLeadTime);
+        const pTail = 1 - Math.max(0, noteEnd - songTime) / Math.max(0.2, visibleLeadTime);
+        const perspHead = Math.pow(Math.max(0, Math.min(1, pHead)), 1.55);
+        const perspTail = Math.pow(Math.max(0, Math.min(1, pTail)), 1.55);
+        const rOuter = innerR + perspHead * (outerR - innerR);
+        const rInner = innerR + perspTail * (outerR - innerR);
+        if (rOuter > innerR + 2 * scale && rInner < outerR) {
+          this.drawTunnelBeam(
+            ctx,
+            cx,
+            cy,
+            angle,
+            rInner,
+            rOuter,
+            innerR,
+            outerR,
+            color,
+            isCurrentlyActive,
+            scale,
+            renderConfig
+          );
+        }
+      } else if (config.layoutMode === 'cascade') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(6 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop) {
+          const pad = geom.w * width * 0.08;
+          const nx = geom.x * width + pad;
+          const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+          this.drawCascadeRibbon(
+            ctx,
+            nx,
+            nw,
+            yTop,
+            clampedBottom,
+            strikeY,
+            0.55,
+            color,
+            isCurrentlyActive,
+            scale,
+            renderConfig
+          );
+        }
+      } else if (config.layoutMode === 'ripple') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(12 * scale, note.duration * fallSpeedPx * 0.85);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop) {
+          this.drawRippleDrop(ctx, geom.centerX * width, yTop, clampedBottom, color, isCurrentlyActive, scale);
+        }
+      } else if (config.layoutMode === 'prism') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(8 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        const clampedH = clampedBottom - yTop;
+        if (clampedH > 0) {
+          const pad = geom.w * width * 0.08;
+          const nx = geom.x * width + pad;
+          const nw = Math.max(4 * scale, geom.w * width - pad * 2);
+          this.drawPrismMatrixBar(ctx, nx, yTop, nw, clampedH, color, isCurrentlyActive, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'strings') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(10 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop) {
+          const nw = Math.max(4 * scale, geom.w * width * 0.78);
+          this.drawStringPluckNote(ctx, geom.centerX * width, nw, yTop, clampedBottom, color, isCurrentlyActive, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'lightning') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(10 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop) {
+          this.drawLightningNoteSpear(ctx, geom.centerX * width, yTop, clampedBottom, color, isCurrentlyActive, songTime, displayMidi, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'spectrum') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(8 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        const clampedH = clampedBottom - yTop;
+        if (clampedH > 0) {
+          const pad = geom.w * width * 0.1;
+          const nx = geom.x * width + pad;
+          const nw = Math.max(3 * scale, geom.w * width - pad * 2);
+          this.drawSpectrumNoteBar(ctx, nx, yTop, nw, clampedH, color, isCurrentlyActive, scale, renderConfig);
+        }
+      } else if (config.layoutMode === 'kaleidoscope') {
+        const leadWindow = Math.max(0.4, visibleLeadTime);
+        const normDist = Math.max(0, Math.min(1, (note.time - songTime) / leadWindow));
+        const tailNorm = Math.max(normDist + 0.03, Math.min(1.05, (noteEnd - songTime) / leadWindow));
+        if (tailNorm > 0 && normDist <= 1) {
+          kaleidoNotes.push({
+            midi: displayMidi,
+            normDist,
+            tailNorm,
+            color,
+            isActive: isCurrentlyActive,
+            dimmed: isAccompaniment,
+          });
+        }
+      } else if (config.layoutMode === 'fireworks') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(8 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop && note.time >= songTime - 0.04) {
+          const nw = Math.max(4 * scale, geom.w * width * 0.72);
+          this.drawFireworkComet(
+            ctx,
+            geom.centerX * width,
+            nw,
+            yTop,
+            clampedBottom,
+            color,
+            isCurrentlyActive,
+            scale,
+            renderConfig
+          );
+        }
+        const burstAge = songTime - note.time;
+        if (burstAge >= 0 && burstAge <= 1.15) {
+          const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+          this.drawFireworkBurst(
+            ctx,
+            geom.centerX * width,
+            strikeY,
+            normPos,
+            color,
+            burstAge,
+            note.midi,
+            scale,
+            renderConfig
+          );
+        }
+      } else if (config.layoutMode === 'vortex') {
+        const cx = width * 0.5;
+        const cy = height * 0.5;
+        const innerR = Math.min(width, height) * 0.11;
+        const outerR = Math.min(width, height) * 0.46;
+        const leadWindow = Math.max(0.45, visibleLeadTime);
+        const pHead = Math.max(0, (note.time - songTime) / leadWindow);
+        const pTail = Math.min(1.05, Math.max(pHead + 0.035, (noteEnd - songTime) / leadWindow));
+        if (pTail > 0 && pHead <= 1) {
+          const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+          this.drawVortexSpiralNote(
+            ctx,
+            cx,
+            cy,
+            innerR,
+            outerR,
+            normPos,
+            pHead,
+            pTail,
+            color,
+            isCurrentlyActive,
+            songTime,
+            scale,
+            renderConfig
+          );
+        }
+      } else if (config.layoutMode === 'ribbon') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(12 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop) {
+          const nw = Math.max(4 * scale, geom.w * width * 0.9);
+          this.drawSilkRibbonNote(
+            ctx,
+            geom.centerX * width,
+            nw,
+            yTop,
+            clampedBottom,
+            color,
+            isCurrentlyActive,
+            songTime,
+            displayMidi,
+            scale,
+            renderConfig
+          );
+        }
+      } else if (config.layoutMode === 'laser') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(10 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop) {
+          const nw = Math.max(3 * scale, geom.w * width * 0.85);
+          this.drawLaserNeedleNote(
+            ctx,
+            geom.centerX * width,
+            nw,
+            yTop,
+            clampedBottom,
+            color,
+            isCurrentlyActive,
+            scale,
+            renderConfig
+          );
+        }
+      }
+
+      if (isAccompaniment) {
+        ctx.restore();
+      }
+    }
+
+    if (showNoteBars && config.layoutMode === 'constellation' && constellationNodes.length > 0) {
+      this.drawConstellationLayer(ctx, constellationNodes, scale, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'lightning') {
+      this.drawLightningArcLayer(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'ribbon') {
+      this.drawSilkRibbonPlumes(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'laser') {
+      this.drawConcertLaserStage(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+    }
+
+    // Practice overlay: force-highlight waited targets & user held keys
+    if (practiceOverlay) {
+      for (const rawTarget of practiceOverlay.waitTargetMidis) {
+        const displayMidi = rawTarget + visualShift;
+        const isMatched = practiceOverlay.matchedTargetMidis.includes(rawTarget);
+        const existing = this.keyStates.get(displayMidi);
+        this.keyStates.set(displayMidi, {
+          intensity: Math.max(existing?.intensity ?? 0, isMatched ? 0.95 : 0.72),
+          color: isMatched ? '#34D399' : '#F2B705',
+          beamAlpha: isMatched ? 0.75 : 0.45,
+          originalMidi: rawTarget,
+        });
+      }
+      practiceOverlay.userHeldMidis.forEach((isCorrect, rawMidi) => {
+        const displayMidi = rawMidi + visualShift;
+        this.keyStates.set(displayMidi, {
+          intensity: 0.95,
+          color: isCorrect ? '#34D399' : '#F43F5E',
+          beamAlpha: 0.7,
+          originalMidi: rawMidi,
+        });
+      });
+    }
+
+    // 5. Light beams & strike horizon glow
+    if (
+      particlesEnabled &&
+      config.lightBeamEnabled &&
+      config.layoutMode !== 'radial' &&
+      config.layoutMode !== 'orbit' &&
+      config.layoutMode !== 'tunnel' &&
+      config.layoutMode !== 'kaleidoscope' &&
+      config.layoutMode !== 'vortex'
+    ) {
+      if (config.layoutMode === 'scroll') {
+        this.drawHorizontalLightBeams(ctx, keyMap, width, height, strikeX, scale, config);
+      } else {
+        this.drawLightBeams(ctx, keyMap, width, strikeY, scale, config);
+      }
+    }
+
+    if (!isTeaching) {
+      if (config.layoutMode === 'radial') {
+        this.drawRadialRing(ctx, keys, minMidi, maxMidi, width, height, scale, renderConfig);
+      } else if (config.layoutMode === 'orbit') {
+        this.drawOrbitGuidesAndMeridian(ctx, keys, minMidi, maxMidi, width, height, scale, renderConfig);
+      } else if (config.layoutMode === 'tunnel') {
+        this.drawTunnelGuidesAndRing(ctx, keys, minMidi, maxMidi, width, height, scale, renderConfig);
+      } else if (config.layoutMode === 'kaleidoscope') {
+        this.drawKaleidoscopeStage(ctx, kaleidoNotes, width, height, scale, songTime, renderConfig);
+      } else if (config.layoutMode === 'vortex') {
+        this.drawVortexGuidesAndCore(ctx, width, height, scale, songTime, renderConfig);
+      } else if (config.layoutMode === 'scroll') {
+        this.drawVerticalStrikeHorizon(ctx, height, strikeX, scale, renderConfig);
+      } else if (config.layoutMode === 'ripple') {
+        this.drawRippleSurface(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+      } else {
+        this.drawStrikeHorizon(ctx, width, strikeY, scale, renderConfig);
+      }
+    }
+
+    // 6. Shockwaves & Particles (Additive Glow Layer)
+    if (particlesEnabled) {
+      this.updateAndDrawShockwaves(ctx, scale, clampedDt);
+      this.updateAndDrawParticles(ctx, scale, clampedDt, config);
+    }
+
+    // 6.5 Canvas-native Teaching Score & Chord Widgets (captured in Studio & MP4 exports)
+    drawTeachingWidgetsOnCanvas(ctx, width, height, config, parsedMidi, songTime);
+
+    // 7. Piano Keyboard & Key Labels (completely independent of particlesEnabled)
+    if (usesBottomKeyboard && keyboardHeight > 0) {
+      this.drawPianoKeyboard(ctx, keys, width, height, keyboardHeight, strikeY, scale, config);
+      if (config.showKeyLabels ?? true) {
+        this.drawActiveKeyLabels(ctx, keys, keyMap, width, strikeY, scale, config);
+      }
+    } else if (usesLeftKeyboard && leftKeyboardWidth > 0) {
+      this.drawVerticalPianoKeyboard(ctx, keys, leftKeyboardWidth, height, scale, config);
+      if (config.showKeyLabels ?? true) {
+        this.drawVerticalActiveKeyLabels(ctx, keys, keyMap, width, height, strikeX, scale, config);
+      }
+    }
+  }
+
+  private drawAuroraStrings(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    width: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    for (const k of keys) {
+      if (k.isBlack) continue;
+      const x = k.centerX * width;
+      const state = this.keyStates.get(k.midi);
+      const activeAlpha = state ? state.intensity * 0.55 : 0;
+      ctx.strokeStyle = state
+        ? rgbaFromHex(config.primaryColor, 0.14 + activeAlpha)
+        : 'rgba(255,255,255,0.045)';
+      ctx.lineWidth = state ? (1.5 + state.intensity * 2) * scale : 1 * scale;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, strikeY);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawCascadeGuides(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    width: number,
+    strikeY: number,
+    scale: number
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.032)';
+    ctx.lineWidth = Math.max(1, 1 * scale);
+    for (const k of keys) {
+      if (!k.isBlack && k.midi % 12 === 0) {
+        const lx = k.x * width;
+        ctx.beginPath();
+        ctx.moveTo(lx + strikeY * 0.55, 0);
+        ctx.lineTo(lx, strikeY);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawCascadeRibbon(
+    ctx: CanvasRenderingContext2D,
+    nx: number,
+    nw: number,
+    yTop: number,
+    yBottom: number,
+    strikeY: number,
+    slope: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const dxTop = (strikeY - yTop) * slope;
+    const dxBot = (strikeY - yBottom) * slope;
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
+    }
+
+    const grad = ctx.createLinearGradient(nx + dxTop, yTop, nx + dxBot, yBottom);
+    if (isActive) {
+      grad.addColorStop(0, color);
+      grad.addColorStop(0.55, '#FFFFFF');
+      grad.addColorStop(1, color);
+    } else {
+      grad.addColorStop(0, rgbaFromHex(color, 0.68));
+      grad.addColorStop(1, color);
+    }
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(nx + dxTop, yTop);
+    ctx.lineTo(nx + nw + dxTop, yTop);
+    ctx.lineTo(nx + nw + dxBot, yBottom);
+    ctx.lineTo(nx + dxBot, yBottom);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = isActive ? 'rgba(255,255,255,0.82)' : 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawTunnelGuidesAndRing(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    minMidi: number,
+    maxMidi: number,
+    width: number,
+    height: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const innerR = Math.min(width, height) * 0.1;
+    const outerR = Math.min(width, height) * 0.45;
+
+    ctx.save();
+    // Perspective rings
+    for (const frac of [0.22, 0.55, 1.0]) {
+      const r = innerR + frac * (outerR - innerR);
+      ctx.strokeStyle =
+        frac === 1.0 ? rgbaFromHex(config.glowColor, 0.34) : 'rgba(255,255,255,0.05)';
+      ctx.lineWidth = (frac === 1.0 ? 2 : 1) * scale;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Radial perspective rays on C octaves + bright outer strike ticks
+    for (const k of keys) {
+      const normPos = (k.midi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const angle = -Math.PI * 0.5 + (normPos - 0.5) * Math.PI * 1.92;
+      const state = this.keyStates.get(k.midi);
+      if (!k.isBlack && k.midi % 12 === 0) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+        ctx.lineWidth = 1 * scale;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(angle) * innerR, cy + Math.sin(angle) * innerR);
+        ctx.lineTo(cx + Math.cos(angle) * outerR, cy + Math.sin(angle) * outerR);
+        ctx.stroke();
+      }
+      if (state && state.intensity > 0.08) {
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 3.5 * scale;
+        ctx.beginPath();
+        ctx.moveTo(
+          cx + Math.cos(angle) * (outerR - 14 * scale * state.intensity),
+          cy + Math.sin(angle) * (outerR - 14 * scale * state.intensity)
+        );
+        ctx.lineTo(
+          cx + Math.cos(angle) * (outerR + 8 * scale * state.intensity),
+          cy + Math.sin(angle) * (outerR + 8 * scale * state.intensity)
+        );
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawTunnelBeam(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    angle: number,
+    rInner: number,
+    rOuter: number,
+    portalInnerR: number,
+    portalOuterR: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const tIn = Math.max(0, Math.min(1, (rInner - portalInnerR) / Math.max(1, portalOuterR - portalInnerR)));
+    const tOut = Math.max(0, Math.min(1, (rOuter - portalInnerR) / Math.max(1, portalOuterR - portalInnerR)));
+    const wIn = (2.2 + tIn * 8.5) * scale;
+    const wOut = (2.2 + tOut * 11.5) * scale;
+    const nx = -Math.sin(angle);
+    const ny = Math.cos(angle);
+    const x1 = cx + Math.cos(angle) * rInner;
+    const y1 = cy + Math.sin(angle) * rInner;
+    const x2 = cx + Math.cos(angle) * rOuter;
+    const y2 = cy + Math.sin(angle) * rOuter;
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.2) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
+    }
+    ctx.fillStyle = isActive ? '#FFFFFF' : color;
+    ctx.beginPath();
+    ctx.moveTo(x1 + nx * wIn * 0.5, y1 + ny * wIn * 0.5);
+    ctx.lineTo(x2 + nx * wOut * 0.5, y2 + ny * wOut * 0.5);
+    ctx.lineTo(x2 - nx * wOut * 0.5, y2 - ny * wOut * 0.5);
+    ctx.lineTo(x1 - nx * wIn * 0.5, y1 - ny * wIn * 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawRippleDrop(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    yTop: number,
+    yBottom: number,
+    color: string,
+    isActive: boolean,
+    scale: number
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const grad = ctx.createLinearGradient(x, yTop, x, yBottom);
+    grad.addColorStop(0, 'rgba(0,0,0,0)');
+    grad.addColorStop(1, isActive ? '#FFFFFF' : color);
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = Math.max(1.5, (isActive ? 3.5 : 2.2) * scale);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x, yTop);
+    ctx.lineTo(x, yBottom);
+    ctx.stroke();
+
+    ctx.fillStyle = isActive ? '#FFFFFF' : color;
+    ctx.beginPath();
+    ctx.arc(x, yBottom, (isActive ? 4.5 : 2.8) * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawRippleSurface(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Expanding elliptical surface ripples for struck keys
+    const activeSources: { x: number; intensity: number; color: string }[] = [];
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.04) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const x = geom.centerX * width;
+      activeSources.push({ x, intensity: state.intensity, color: state.color });
+
+      for (const ringIdx of [0, 1]) {
+        const phase = Math.min(1, Math.max(0.05, 1 - state.intensity + ringIdx * 0.28));
+        const rx = (18 + phase * 95) * scale;
+        const ry = rx * 0.24;
+        const alpha = Math.max(0, state.intensity * (0.58 - ringIdx * 0.22));
+        ctx.strokeStyle = rgbaFromHex(state.color.startsWith('#') ? state.color : config.primaryColor, alpha);
+        ctx.lineWidth = Math.max(1, 1.8 * scale);
+        ctx.beginPath();
+        ctx.ellipse(x, strikeY, rx, ry, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    });
+
+    // Real-time standing-wave acoustic horizon curve
+    ctx.strokeStyle = rgbaFromHex(config.glowColor, 0.72);
+    ctx.lineWidth = Math.max(1.2, 2.0 * scale);
+    ctx.beginPath();
+    const step = Math.max(6, Math.round(width / 160));
+    for (let x = 0; x <= width; x += step) {
+      let dy = 0;
+      for (const src of activeSources) {
+        const dx = Math.abs(x - src.x) / Math.max(0.5, scale);
+        if (dx < 260) {
+          dy +=
+            src.intensity *
+            16 *
+            scale *
+            Math.sin(dx * 0.095 - timeSec * 15) *
+            Math.exp(-dx * 0.014);
+        }
+      }
+      const py = strikeY + dy;
+      if (x === 0) ctx.moveTo(x, py);
+      else ctx.lineTo(x, py);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawPrismMatrixBar(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    yTop: number,
+    w: number,
+    h: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const segH = Math.max(5 * scale, 10 * scale);
+    const gap = Math.max(1.5 * scale, 2.6 * scale);
+    const step = segH + gap;
+    const yBottom = yTop + h;
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.2) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 18 : 8) * scale * config.noteGlowIntensity;
+    }
+
+    const startIdx = Math.floor(yTop / step);
+    const endIdx = Math.ceil(yBottom / step);
+    for (let idx = startIdx; idx <= endIdx; idx++) {
+      const sy = Math.max(yTop, idx * step);
+      const ey = Math.min(yBottom, idx * step + segH);
+      const ch = ey - sy;
+      if (ch < 2 * scale) continue;
+      const isBottomCap = ey >= yBottom - step * 0.5 && isActive;
+      ctx.fillStyle = isBottomCap ? '#FFFFFF' : color;
+      roundRectPath(ctx, x, sy, w, ch, Math.min(config.noteCornerRadius * scale, 3 * scale));
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fillRect(x, sy, w, Math.max(1, ch * 0.24));
+    }
+    ctx.restore();
+  }
+
+  private drawGlowingNoteBar(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const noteStyle: NoteStyle = config.noteStyle ?? 'solid-glow';
+    const isHorizontal = w > h * 1.35;
+    const baseRadius = Math.min(config.noteCornerRadius * scale, w * 0.45, h * 0.45);
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 24 : 11) * scale * config.noteGlowIntensity;
+    }
+
+    if (noteStyle === 'hollow-neon') {
+      ctx.fillStyle = rgbaFromHex(color, isActive ? 0.24 : 0.08);
+      roundRectPath(ctx, x, y, w, h, baseRadius);
+      ctx.fill();
+
+      ctx.strokeStyle = isActive ? '#FFFFFF' : color;
+      ctx.lineWidth = Math.max(1.2, (isActive ? 2.5 : 1.7) * scale);
+      roundRectPath(ctx, x, y, w, h, baseRadius);
+      ctx.stroke();
+
+      if (isActive && Math.min(w, h) > 6 * scale) {
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = rgbaFromHex(color, 0.85);
+        ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+        roundRectPath(
+          ctx,
+          x + 2 * scale,
+          y + 2 * scale,
+          Math.max(1, w - 4 * scale),
+          Math.max(1, h - 4 * scale),
+          Math.max(0, baseRadius - 1.5 * scale)
+        );
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (noteStyle === 'capsule') {
+      const capR = Math.min(w * 0.5, h * 0.5);
+      const grad = isHorizontal
+        ? ctx.createLinearGradient(x, y, x + w, y)
+        : ctx.createLinearGradient(x, y, x, y + h);
+      if (isActive) {
+        grad.addColorStop(0, color);
+        grad.addColorStop(0.5, '#FFFFFF');
+        grad.addColorStop(1, color);
+      } else {
+        grad.addColorStop(0, rgbaFromHex(color, 0.72));
+        grad.addColorStop(0.55, color);
+        grad.addColorStop(1, rgbaFromHex(color, 0.88));
+      }
+      ctx.fillStyle = grad;
+      roundRectPath(ctx, x, y, w, h, capR);
+      ctx.fill();
+
+      // Glossy inner liquid highlight ridge
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = isActive ? 'rgba(255,255,255,0.62)' : 'rgba(255,255,255,0.28)';
+      if (isHorizontal) {
+        const inset = Math.min(w * 0.12, capR * 0.5);
+        const hlH = Math.max(1.2 * scale, h * 0.22);
+        roundRectPath(ctx, x + inset, y + h * 0.2, Math.max(1, w - inset * 2), hlH, hlH * 0.5);
+      } else {
+        const inset = Math.min(h * 0.12, capR * 0.5);
+        const hlW = Math.max(1.2 * scale, w * 0.22);
+        roundRectPath(ctx, x + w * 0.22, y + inset, hlW, Math.max(1, h - inset * 2), hlW * 0.5);
+      }
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    if (noteStyle === 'led-bar') {
+      const step = Math.max(5 * scale, 8.5 * scale);
+      const cellLen = step * 0.72;
+      const cellRadius = Math.min(baseRadius, 2.5 * scale);
+      if (isHorizontal) {
+        const count = Math.max(1, Math.floor(w / step));
+        const actualStep = w / count;
+        const actualCellW = Math.max(2 * scale, actualStep * 0.72);
+        for (let i = 0; i < count; i++) {
+          const cx = x + i * actualStep;
+          const isHead = isActive && i === 0;
+          ctx.fillStyle = isHead ? '#FFFFFF' : rgbaFromHex(color, 0.86);
+          roundRectPath(ctx, cx, y, actualCellW, h, cellRadius);
+          ctx.fill();
+        }
+      } else {
+        const count = Math.max(1, Math.floor(h / step));
+        const actualStep = h / count;
+        const actualCellH = Math.max(2 * scale, Math.min(cellLen, actualStep * 0.74));
+        for (let i = 0; i < count; i++) {
+          const cy = y + i * actualStep;
+          const isHead = isActive && i === count - 1;
+          ctx.fillStyle = isHead ? '#FFFFFF' : rgbaFromHex(color, 0.86);
+          roundRectPath(ctx, x, cy, w, actualCellH, cellRadius);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Default 'solid-glow'
+    const grad = ctx.createLinearGradient(x, y, x + w, y + h);
+    if (isActive) {
+      grad.addColorStop(0, color);
+      grad.addColorStop(0.55, '#FFFFFF');
+      grad.addColorStop(1, color);
+    } else {
+      grad.addColorStop(0, rgbaFromHex(color, 0.72));
+      grad.addColorStop(1, color);
+    }
+
+    ctx.fillStyle = grad;
+    roundRectPath(ctx, x, y, w, h, baseRadius);
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = isActive ? 'rgba(255,255,255,0.78)' : 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  private drawVibratingStrings(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    for (const k of keys) {
+      const x = k.centerX * width;
+      const state = this.keyStates.get(k.midi);
+      const intensity = state?.intensity ?? 0;
+
+      if (intensity <= 0.03) {
+        ctx.strokeStyle = k.isBlack ? 'rgba(255,255,255,0.035)' : 'rgba(255,255,255,0.085)';
+        ctx.lineWidth = (k.isBlack ? 0.75 : 1.1) * scale;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, strikeY);
+        ctx.stroke();
+        continue;
+      }
+
+      const strColor = state!.color.startsWith('#') ? state!.color : config.primaryColor;
+      const bassFactor = 1.25 - ((k.midi - 21) / 87) * 0.45;
+      const amp = intensity * 11 * scale * bassFactor;
+      const freq = 34 + (k.midi - 21) * 0.65;
+      const segments = 22;
+
+      if (config.noteGlowIntensity > 0.15) {
+        ctx.shadowColor = strColor;
+        ctx.shadowBlur = 14 * scale * intensity * config.noteGlowIntensity;
+      }
+      ctx.strokeStyle = intensity > 0.65 ? '#FFFFFF' : rgbaFromHex(strColor, 0.45 + intensity * 0.55);
+      ctx.lineWidth = Math.max(1.2, (1.6 + intensity * 2.2) * scale);
+      ctx.beginPath();
+      for (let s = 0; s <= segments; s++) {
+        const t = s / segments;
+        const y = t * strikeY;
+        const standing = Math.sin(t * Math.PI);
+        const harmonic =
+          Math.sin(timeSec * freq + k.midi) * Math.sin(t * Math.PI) +
+          0.32 * Math.sin(timeSec * freq * 2.02 + k.midi) * Math.sin(t * Math.PI * 2);
+        const dx = standing * harmonic * amp;
+        if (s === 0) ctx.moveTo(x + dx, y);
+        else ctx.lineTo(x + dx, y);
+      }
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+    ctx.restore();
+  }
+
+  private drawStringPluckNote(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    nw: number,
+    yTop: number,
+    yBottom: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 20 : 9) * scale * config.noteGlowIntensity;
+    }
+    const barW = Math.max(3 * scale, nw * 0.42);
+    this.drawGlowingNoteBar(ctx, cx - barW * 0.5, yTop, barW, Math.max(6 * scale, yBottom - yTop), color, isActive, scale, config);
+
+    // Pluck ring node at leading tip
+    const r = Math.max(4 * scale, Math.min(nw * 0.52, 8.5 * scale));
+    ctx.fillStyle = isActive ? '#FFFFFF' : color;
+    ctx.beginPath();
+    ctx.arc(cx, yBottom, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawLightningNoteSpear(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    yTop: number,
+    yBottom: number,
+    color: string,
+    isActive: boolean,
+    timeSec: number,
+    midi: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const h = Math.max(8 * scale, yBottom - yTop);
+    const segs = Math.max(3, Math.min(10, Math.round(h / (22 * scale))));
+    const frameSeed = Math.floor(timeSec * 22);
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 11) * scale * config.noteGlowIntensity;
+    }
+    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
+    ctx.lineWidth = Math.max(1.8, (isActive ? 3.4 : 2.3) * scale);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const py = yTop + t * h;
+      const hash = Math.sin((frameSeed * 19 + midi * 37 + i * 71) * 12.9898) * 43758.5453;
+      const frac = hash - Math.floor(hash);
+      const jitter = i === 0 || i === segs ? 0 : (frac - 0.5) * 9 * scale;
+      if (i === 0) ctx.moveTo(cx + jitter, py);
+      else ctx.lineTo(cx + jitter, py);
+    }
+    ctx.stroke();
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(cx, yBottom, (isActive ? 4.2 : 2.8) * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawLightningArcLayer(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const activePoints: { midi: number; x: number; intensity: number; color: string }[] = [];
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.18) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      activePoints.push({
+        midi,
+        x: geom.centerX * width,
+        intensity: state.intensity,
+        color: state.color.startsWith('#') ? state.color : config.primaryColor,
+      });
+    });
+    if (activePoints.length === 0) return;
+    activePoints.sort((a, b) => a.midi - b.midi);
+
+    const frameSeed = Math.floor(timeSec * 24);
+    const drawBolt = (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      color: string,
+      jitterAmp: number,
+      widthPx: number,
+      seedOffset: number
+    ) => {
+      const steps = 8;
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const bx = x1 + (x2 - x1) * t;
+        const by = y1 + (y2 - y1) * t;
+        const h1 = Math.sin((frameSeed * 31 + seedOffset + i * 53) * 12.9898) * 43758.5453;
+        const h2 = Math.sin((frameSeed * 17 + seedOffset + i * 97) * 78.233) * 43758.5453;
+        const jx = i === 0 || i === steps ? 0 : (h1 - Math.floor(h1) - 0.5) * jitterAmp;
+        const jy = i === 0 || i === steps ? 0 : (h2 - Math.floor(h2) - 0.5) * jitterAmp;
+        if (i === 0) ctx.moveTo(bx + jx, by + jy);
+        else ctx.lineTo(bx + jx, by + jy);
+      }
+      ctx.strokeStyle = rgbaFromHex(color, 0.72);
+      ctx.lineWidth = widthPx * 2.1;
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = widthPx * 0.75;
+      ctx.stroke();
+    };
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Connect simultaneous chord/melody keys with horizontal arching plasma arcs
+    for (let i = 0; i < activePoints.length - 1; i++) {
+      const a = activePoints[i];
+      const b = activePoints[i + 1];
+      const span = Math.abs(b.x - a.x);
+      if (span > width * 0.55) continue;
+      const arcApex = strikeY - Math.min(strikeY * 0.45, Math.max(26 * scale, span * 0.28));
+      const midX = (a.x + b.x) * 0.5;
+      drawBolt(a.x, strikeY - 4 * scale, midX, arcApex, a.color, 18 * scale, 1.5 * scale, a.midi * 13);
+      drawBolt(midX, arcApex, b.x, strikeY - 4 * scale, b.color, 18 * scale, 1.5 * scale, b.midi * 17);
+    }
+
+    // Upward plasma tendrils from struck keys
+    for (const pt of activePoints) {
+      const h = (55 + pt.intensity * 135) * scale;
+      const hash = Math.sin((frameSeed * 11 + pt.midi * 43) * 12.9898) * 43758.5453;
+      const driftX = (hash - Math.floor(hash) - 0.5) * 46 * scale;
+      drawBolt(pt.x, strikeY, pt.x + driftX, Math.max(12 * scale, strikeY - h), pt.color, 16 * scale, 1.4 * scale, pt.midi * 29);
+    }
+    ctx.restore();
+  }
+
+  private drawSpectrumRidges(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const activeSources: { x: number; intensity: number; color: string }[] = [];
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.04) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      activeSources.push({
+        x: geom.centerX * width,
+        intensity: state.intensity,
+        color: state.color.startsWith('#') ? state.color : config.primaryColor,
+      });
+    });
+
+    const layers = 5;
+    const samples = 96;
+    ctx.save();
+
+    for (let layer = layers - 1; layer >= 0; layer--) {
+      const depthNorm = layer / (layers - 1);
+      const baseY = strikeY - layer * 34 * scale;
+      const ampScale = (1 - depthNorm * 0.42) * Math.max(0.75, config.velocitySensitivity * 0.85);
+      const ridgeColor = layer % 2 === 0 ? config.primaryColor : config.secondaryColor;
+
+      ctx.beginPath();
+      ctx.moveTo(0, strikeY);
+      for (let i = 0; i <= samples; i++) {
+        const px = (i / samples) * width;
+        let peak = Math.sin(px * 0.012 + timeSec * 1.4 + layer * 0.8) * 4 * scale;
+        for (const src of activeSources) {
+          const dx = (px - src.x) / Math.max(0.5, scale);
+          const sigma = 42 + layer * 14;
+          const gauss = Math.exp(-(dx * dx) / (2 * sigma * sigma));
+          peak += src.intensity * 105 * scale * ampScale * gauss;
+        }
+        ctx.lineTo(px, Math.max(12 * scale, baseY - Math.max(0, peak)));
+      }
+      ctx.lineTo(width, strikeY);
+      ctx.closePath();
+
+      const fillGrad = ctx.createLinearGradient(0, baseY - 120 * scale, 0, strikeY);
+      fillGrad.addColorStop(0, rgbaFromHex(ridgeColor, 0.28 - depthNorm * 0.18));
+      fillGrad.addColorStop(1, rgbaFromHex(config.backgroundColor, 0.05));
+      ctx.fillStyle = fillGrad;
+      ctx.fill();
+
+      ctx.strokeStyle = rgbaFromHex(
+        layer === 0 ? config.glowColor : ridgeColor,
+        0.85 - depthNorm * 0.55
+      );
+      ctx.lineWidth = Math.max(1, (2.2 - depthNorm * 0.9) * scale);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawSpectrumNoteBar(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    yTop: number,
+    w: number,
+    h: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    this.drawGlowingNoteBar(ctx, x, yTop, w, h, color, isActive, scale, {
+      ...config,
+      noteStyle: config.noteStyle ?? 'capsule',
+    });
+  }
+
+  private drawKaleidoscopeStage(
+    ctx: CanvasRenderingContext2D,
+    notes: {
+      midi: number;
+      normDist: number;
+      tailNorm: number;
+      color: string;
+      isActive: boolean;
+      dimmed?: boolean;
+    }[],
+    width: number,
+    height: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const minR = Math.min(width, height) * 0.08;
+    const maxR = Math.min(width, height) * 0.45;
+    const arms = 8;
+    const spin = timeSec * 0.14;
+
+    ctx.save();
+    // Subtle sacred mandala rings
+    for (const frac of [0.22, 0.52, 0.82, 1.0]) {
+      const r = minR + frac * (maxR - minR);
+      ctx.strokeStyle =
+        frac === 0.22 ? rgbaFromHex(config.glowColor, 0.36) : 'rgba(255,255,255,0.06)';
+      ctx.lineWidth = (frac === 0.22 ? 1.8 : 1) * scale;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 8-fold symmetric ribs and mirror-duplicated note petals
+    ctx.globalCompositeOperation = 'lighter';
+    for (let arm = 0; arm < arms; arm++) {
+      const baseTheta = spin + (arm / arms) * Math.PI * 2;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(baseTheta);
+      if (arm % 2 === 1) ctx.scale(1, -1);
+
+      // Symmetry rib
+      ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+      ctx.lineWidth = 1 * scale;
+      ctx.beginPath();
+      ctx.moveTo(minR, 0);
+      ctx.lineTo(maxR, 0);
+      ctx.stroke();
+
+      for (const n of notes) {
+        ctx.globalAlpha = n.dimmed ? 0.24 : 0.92;
+        const pitchFrac = ((n.midi % 12) / 12) * 0.36;
+        const rHead = minR + n.normDist * (maxR - minR);
+        const rTail = minR + Math.min(1, n.tailNorm) * (maxR - minR);
+        const x1 = Math.cos(pitchFrac) * rHead;
+        const y1 = Math.sin(pitchFrac) * rHead;
+        const x2 = Math.cos(pitchFrac) * rTail;
+        const y2 = Math.sin(pitchFrac) * rTail;
+
+        if (config.noteGlowIntensity > 0.15) {
+          ctx.shadowColor = n.color;
+          ctx.shadowBlur = (n.isActive ? 18 : 8) * scale * config.noteGlowIntensity;
+        }
+        ctx.strokeStyle = n.isActive ? '#FFFFFF' : n.color;
+        ctx.lineWidth = Math.max(2.5, (n.isActive ? 6.5 : 4.2) * scale);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+
+        // Mandala diamond node at head
+        ctx.fillStyle = n.isActive ? '#FFFFFF' : n.color;
+        const dotR = (n.isActive ? 4.8 : 3.0) * scale;
+        ctx.beginPath();
+        ctx.arc(x1, y1, dotR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+
+      ctx.restore();
+    }
+
+    // Center harmonic bloom core when keys are active
+    let activePeak = 0;
+    this.keyStates.forEach((s) => {
+      if (s.intensity > activePeak) activePeak = s.intensity;
+    });
+    if (activePeak > 0.08) {
+      const sprite = this.getStarSprite(config.glowColor);
+      const s = (54 + activePeak * 78) * scale;
+      ctx.globalAlpha = Math.min(1, activePeak * 0.95);
+      ctx.drawImage(sprite, cx - s * 0.5, cy - s * 0.5, s, s);
+    }
+    ctx.restore();
+  }
+
+  private drawFireworkComet(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    nw: number,
+    yTop: number,
+    yBottom: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    const h = Math.max(6 * scale, yBottom - yTop);
+    const cometW = Math.max(2.5 * scale, nw * 0.44);
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
+    }
+
+    const grad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
+    grad.addColorStop(0, 'rgba(0,0,0,0)');
+    grad.addColorStop(0.55, rgbaFromHex(color, 0.72));
+    grad.addColorStop(1, isActive ? '#FFFFFF' : color);
+    ctx.fillStyle = grad;
+    roundRectPath(ctx, cx - cometW * 0.5, yTop, cometW, h, cometW * 0.5);
+    ctx.fill();
+
+    // Bright pyrotechnic nose spark
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(cx, yBottom, Math.max(2.8 * scale, cometW * 0.62), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawFireworkBurst(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    strikeY: number,
+    normPos: number,
+    color: string,
+    age: number,
+    seedId: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const duration = 1.15;
+    const t = Math.max(0, Math.min(1, age / duration));
+    const easeOut = 1 - Math.pow(1 - t, 3);
+    const fade = Math.max(0, 1 - Math.pow(t, 1.65));
+    if (fade <= 0.02) return;
+
+    // Higher pitch bursts higher in the night sky
+    const hashSeed = Math.sin(seedId * 19.37) * 43758.5453;
+    const jitterFrac = hashSeed - Math.floor(hashSeed);
+    const apexY = strikeY * (0.14 + (1 - normPos) * 0.42 + (jitterFrac - 0.5) * 0.08);
+    const maxR = (58 + jitterFrac * 34) * scale;
+    const dropGravity = t * t * 28 * scale;
+    const burstY = apexY + dropGravity;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Quick vertical launch streak during ignition phase
+    if (age < 0.24) {
+      const launchAlpha = (1 - age / 0.24) * 0.75;
+      const launchGrad = ctx.createLinearGradient(cx, strikeY, cx, apexY);
+      launchGrad.addColorStop(0, rgbaFromHex(color, launchAlpha * 0.25));
+      launchGrad.addColorStop(1, rgbaFromHex(color, launchAlpha));
+      ctx.strokeStyle = launchGrad;
+      ctx.lineWidth = Math.max(1.2, 2.2 * scale);
+      ctx.beginPath();
+      ctx.moveTo(cx, strikeY);
+      ctx.lineTo(cx, apexY);
+      ctx.stroke();
+    }
+
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 16 * scale * fade * config.noteGlowIntensity;
+    }
+
+    const spokes = 14;
+    const innerFrac = Math.max(0.05, easeOut - 0.34);
+    const outerR = easeOut * maxR;
+    const innerR = innerFrac * maxR;
+    const rotOffset = jitterFrac * Math.PI * 2;
+
+    for (let i = 0; i < spokes; i++) {
+      const theta = rotOffset + (i / spokes) * Math.PI * 2;
+      const sx1 = cx + Math.cos(theta) * innerR;
+      const sy1 = burstY + Math.sin(theta) * innerR + t * t * 8 * scale;
+      const sx2 = cx + Math.cos(theta) * outerR;
+      const sy2 = burstY + Math.sin(theta) * outerR + t * t * 14 * scale;
+
+      ctx.strokeStyle = rgbaFromHex(i % 2 === 0 ? color : config.glowColor, fade * 0.92);
+      ctx.lineWidth = Math.max(1.1, (2.4 - t * 1.1) * scale);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sx1, sy1);
+      ctx.lineTo(sx2, sy2);
+      ctx.stroke();
+
+      // Sparkle star tip on outer spoke
+      ctx.fillStyle = t < 0.35 ? '#FFFFFF' : rgbaFromHex(config.glowColor, fade);
+      ctx.beginPath();
+      ctx.arc(sx2, sy2, Math.max(1.2, (2.6 - t * 1.2) * scale), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Inner secondary peony ring
+    if (t < 0.72) {
+      ctx.strokeStyle = rgbaFromHex('#FFFFFF', fade * 0.45);
+      ctx.lineWidth = Math.max(0.8, 1.2 * scale);
+      ctx.beginPath();
+      ctx.arc(cx, burstY, outerR * 0.46, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  private drawVortexGuidesAndCore(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const innerR = Math.min(width, height) * 0.11;
+    const outerR = Math.min(width, height) * 0.46;
+    const spin = timeSec * 0.22;
+
+    ctx.save();
+    // Concentric accretion boundary rings
+    for (const frac of [0, 0.35, 0.7, 1]) {
+      const r = innerR + frac * (outerR - innerR);
+      ctx.strokeStyle =
+        frac === 0 ? rgbaFromHex(config.glowColor, 0.55) : 'rgba(255,255,255,0.05)';
+      ctx.lineWidth = (frac === 0 ? 2 : 1) * scale;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 4 faint spiral guide arms
+    const arms = 4;
+    const steps = 28;
+    ctx.strokeStyle = rgbaFromHex(config.secondaryColor, 0.16);
+    ctx.lineWidth = 1.2 * scale;
+    for (let arm = 0; arm < arms; arm++) {
+      const baseAngle = (arm / arms) * Math.PI * 2 + spin;
+      ctx.beginPath();
+      for (let s = 0; s <= steps; s++) {
+        const p = s / steps;
+        const r = innerR + p * (outerR - innerR);
+        const theta = baseAngle + p * Math.PI * 1.45;
+        const px = cx + Math.cos(theta) * r;
+        const py = cy + Math.sin(theta) * r;
+        if (s === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+
+    // Event horizon singularity core bloom
+    let activePeak = 0;
+    this.keyStates.forEach((s) => {
+      if (s.intensity > activePeak) activePeak = s.intensity;
+    });
+    ctx.globalCompositeOperation = 'lighter';
+    const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, innerR * (1.2 + activePeak * 0.45));
+    coreGrad.addColorStop(0, rgbaFromHex(config.glowColor, 0.24 + activePeak * 0.35));
+    coreGrad.addColorStop(0.55, rgbaFromHex(config.primaryColor, 0.12 + activePeak * 0.2));
+    coreGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerR * 1.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawVortexSpiralNote(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    innerR: number,
+    outerR: number,
+    normPos: number,
+    pHead: number,
+    pTail: number,
+    color: string,
+    isActive: boolean,
+    timeSec: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const baseAngle = -Math.PI * 0.5 + normPos * Math.PI * 2 + timeSec * 0.08;
+    const twist = Math.PI * 1.45;
+    const segments = 10;
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
+    }
+
+    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
+    ctx.lineWidth = Math.max(3 * scale, (isActive ? 7.5 : 5) * scale);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (let i = 0; i <= segments; i++) {
+      const p = pHead + (pTail - pHead) * (i / segments);
+      const r = innerR + p * (outerR - innerR);
+      const theta = baseAngle + p * twist;
+      const px = cx + Math.cos(theta) * r;
+      const py = cy + Math.sin(theta) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Glowing head orb spiraling toward the event horizon
+    const headR = innerR + pHead * (outerR - innerR);
+    const headTheta = baseAngle + pHead * twist;
+    const hx = cx + Math.cos(headTheta) * headR;
+    const hy = cy + Math.sin(headTheta) * headR;
+    ctx.fillStyle = isActive ? '#FFFFFF' : color;
+    ctx.beginPath();
+    ctx.arc(hx, hy, (isActive ? 5.2 : 3.2) * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawSilkRibbonNote(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    nw: number,
+    yTop: number,
+    yBottom: number,
+    color: string,
+    isActive: boolean,
+    timeSec: number,
+    midi: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const h = Math.max(8 * scale, yBottom - yTop);
+    const segments = Math.max(6, Math.min(20, Math.round(h / (18 * scale))));
+    const swayAmp = Math.min(13 * scale, nw * 0.95);
+    const halfBaseW = Math.max(2.6 * scale, nw * 0.56);
+
+    const pts: { x: number; y: number; hw: number }[] = [];
+    for (let i = 0; i <= segments; i++) {
+      const t = i / segments; // 0 = top tail, 1 = bottom head
+      const py = yTop + t * h;
+      const envelope = Math.sin(t * Math.PI * 0.92);
+      const wave =
+        Math.sin(py * 0.022 / Math.max(0.5, scale) + timeSec * 4.2 + midi * 0.45) * 0.7 +
+        Math.sin(py * 0.041 / Math.max(0.5, scale) - timeSec * 2.6 + midi * 0.9) * 0.3;
+      const offsetX = wave * swayAmp * (0.35 + 0.65 * envelope) * (1 - t * 0.68);
+      const hw = halfBaseW * (0.28 + 0.85 * Math.pow(t, 0.65));
+      pts.push({ x: cx + offsetX, y: py, hw });
+    }
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 20 : 10) * scale * config.noteGlowIntensity;
+    }
+
+    // Outer translucent silk body
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (i === 0) ctx.moveTo(p.x - p.hw, p.y);
+      else ctx.lineTo(p.x - p.hw, p.y);
+    }
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const p = pts[i];
+      ctx.lineTo(p.x + p.hw, p.y);
+    }
+    ctx.closePath();
+
+    const grad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
+    grad.addColorStop(0, rgbaFromHex(color, 0.12));
+    grad.addColorStop(0.55, rgbaFromHex(color, isActive ? 0.68 : 0.48));
+    grad.addColorStop(1, isActive ? '#FFFFFF' : rgbaFromHex(color, 0.92));
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Inner bright silk spine
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    }
+    ctx.strokeStyle = isActive ? '#FFFFFF' : rgbaFromHex(color, 0.95);
+    ctx.lineWidth = Math.max(1.6 * scale, halfBaseW * 0.46);
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // Satin pearl cap on strike head
+    const head = pts[pts.length - 1];
+    ctx.fillStyle = isActive ? '#FFFFFF' : rgbaFromHex(color, 0.98);
+    ctx.beginPath();
+    ctx.arc(head.x, head.y, Math.max(2.6 * scale, halfBaseW * 0.72), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawSilkRibbonPlumes(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const activeEntries: { midi: number; cx: number; color: string; intensity: number }[] = [];
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.08) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const col = state.color.startsWith('#') ? state.color : config.primaryColor;
+      activeEntries.push({ midi, cx: geom.centerX * width, color: col, intensity: state.intensity });
+    });
+    if (activeEntries.length === 0) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const entry of activeEntries) {
+      const plumeH = Math.min(strikeY * 0.72, (110 + entry.intensity * 190) * scale);
+      const sway1 = Math.sin(timeSec * 3.1 + entry.midi * 0.7) * 34 * scale;
+      const sway2 = Math.cos(timeSec * 2.2 - entry.midi * 0.4) * 48 * scale;
+      const grad = ctx.createLinearGradient(entry.cx, strikeY, entry.cx + sway2, strikeY - plumeH);
+      grad.addColorStop(0, rgbaFromHex(entry.color, 0.42 * entry.intensity));
+      grad.addColorStop(0.55, rgbaFromHex(entry.color, 0.18 * entry.intensity));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = Math.max(3.5 * scale, (6 + entry.intensity * 8) * scale);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(entry.cx, strikeY);
+      ctx.bezierCurveTo(
+        entry.cx + sway1,
+        strikeY - plumeH * 0.35,
+        entry.cx - sway1 * 0.65,
+        strikeY - plumeH * 0.72,
+        entry.cx + sway2,
+        strikeY - plumeH
+      );
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawLaserNeedleNote(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    nw: number,
+    yTop: number,
+    yBottom: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const h = Math.max(8 * scale, yBottom - yTop);
+    const beamW = Math.max(2 * scale, nw * 0.34);
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 11) * scale * config.noteGlowIntensity;
+    }
+
+    // Outer optical laser halo
+    const grad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
+    grad.addColorStop(0, rgbaFromHex(color, 0.08));
+    grad.addColorStop(0.65, rgbaFromHex(color, 0.72));
+    grad.addColorStop(1, '#FFFFFF');
+    ctx.fillStyle = grad;
+    ctx.fillRect(cx - beamW, yTop, beamW * 2, h);
+
+    // Razor sharp inner laser needle
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(cx - Math.max(0.8 * scale, beamW * 0.28), yTop, Math.max(1.6 * scale, beamW * 0.56), h);
+
+    // Optical diamond tip flare at yBottom
+    const flareR = Math.max(3.2 * scale, nw * 0.42);
+    ctx.fillStyle = isActive ? '#FFFFFF' : color;
+    ctx.beginPath();
+    ctx.moveTo(cx, yBottom + flareR * 0.45);
+    ctx.lineTo(cx + flareR, yBottom - flareR * 0.4);
+    ctx.lineTo(cx, yBottom - flareR * 1.15);
+    ctx.lineTo(cx - flareR, yBottom - flareR * 0.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawConcertLaserStage(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const trussY = Math.max(10 * scale, strikeY * 0.035);
+    const emitterFracs = [0.12, 0.31, 0.5, 0.69, 0.88];
+    const emitters = emitterFracs.map((f) => ({ x: f * width, y: trussY }));
+
+    ctx.save();
+    // Subtle overhead lighting rig truss bar
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = Math.max(1, 1.5 * scale);
+    ctx.beginPath();
+    ctx.moveTo(width * 0.06, trussY);
+    ctx.lineTo(width * 0.94, trussY);
+    ctx.stroke();
+
+    for (const em of emitters) {
+      ctx.fillStyle = rgbaFromHex(config.glowColor, 0.42);
+      ctx.beginPath();
+      ctx.arc(em.x, em.y, 2.8 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const activeTargets: { midi: number; cx: number; color: string; intensity: number }[] = [];
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.12) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const col = state.color.startsWith('#') ? state.color : config.primaryColor;
+      activeTargets.push({ midi, cx: geom.centerX * width, color: col, intensity: state.intensity });
+    });
+
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Idle gentle stage sweeper cone when few or no notes active
+    if (activeTargets.length === 0) {
+      const sweepX = width * (0.5 + 0.32 * Math.sin(timeSec * 0.7));
+      const coneW = width * 0.075;
+      const grad = ctx.createLinearGradient(width * 0.5, trussY, sweepX, strikeY);
+      grad.addColorStop(0, rgbaFromHex(config.primaryColor, 0.08));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(width * 0.5, trussY);
+      ctx.lineTo(sweepX - coneW, strikeY);
+      ctx.lineTo(sweepX + coneW, strikeY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    // Lock volumetric spotlight cones & laser rays from nearest & cross-stage emitters
+    const maxLasers = Math.min(activeTargets.length, 10);
+    for (let i = 0; i < maxLasers; i++) {
+      const target = activeTargets[i];
+      const emitterIdx = Math.min(
+        emitters.length - 1,
+        Math.max(0, Math.floor((target.cx / width) * emitters.length))
+      );
+      const em = emitters[emitterIdx];
+      const crossEm = emitters[emitters.length - 1 - emitterIdx];
+      const coneHalfW = Math.max(14 * scale, 22 * scale * target.intensity);
+
+      // Volumetric spotlight cone
+      const coneGrad = ctx.createLinearGradient(em.x, em.y, target.cx, strikeY);
+      coneGrad.addColorStop(0, rgbaFromHex(target.color, 0.22 * target.intensity));
+      coneGrad.addColorStop(0.7, rgbaFromHex(target.color, 0.08 * target.intensity));
+      coneGrad.addColorStop(1, rgbaFromHex(target.color, 0.26 * target.intensity));
+      ctx.fillStyle = coneGrad;
+      ctx.beginPath();
+      ctx.moveTo(em.x, em.y);
+      ctx.lineTo(target.cx - coneHalfW, strikeY);
+      ctx.lineTo(target.cx + coneHalfW, strikeY);
+      ctx.closePath();
+      ctx.fill();
+
+      // Primary sharp laser ray
+      ctx.strokeStyle = rgbaFromHex(target.color, 0.55 * target.intensity);
+      ctx.lineWidth = Math.max(1, 1.6 * scale);
+      ctx.beginPath();
+      ctx.moveTo(em.x, em.y);
+      ctx.lineTo(target.cx, strikeY);
+      ctx.stroke();
+
+      // Secondary crossing laser ray for stage depth
+      if (crossEm && target.intensity > 0.35) {
+        ctx.strokeStyle = rgbaFromHex(target.color, 0.26 * target.intensity);
+        ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+        ctx.beginPath();
+        ctx.moveTo(crossEm.x, crossEm.y);
+        ctx.lineTo(target.cx, strikeY);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawLightBeams(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    this.keyStates.forEach((state, midi) => {
+      if (state.beamAlpha <= 0.02) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const cx = geom.centerX * width;
+      const bw = Math.max(10 * scale, geom.w * width * 1.9);
+      const beamH = 260 * scale * (0.5 + state.beamAlpha * 0.6);
+
+      if (config.layoutMode === 'mirror') {
+        const grad = ctx.createLinearGradient(cx, strikeY - beamH * 0.5, cx, strikeY + beamH * 0.5);
+        grad.addColorStop(0, 'rgba(0,0,0,0)');
+        grad.addColorStop(0.5, rgbaFromHex(state.color.startsWith('#') ? state.color : config.primaryColor, state.beamAlpha * 0.35));
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(cx - bw * 0.5, strikeY - beamH * 0.5, bw, beamH);
+      } else {
+        const grad = ctx.createLinearGradient(cx, strikeY, cx, strikeY - beamH);
+        const beamHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+        grad.addColorStop(0, rgbaFromHex(beamHex, state.beamAlpha * 0.42));
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(cx - bw * 0.5, strikeY - beamH, bw, beamH);
+      }
+    });
+    ctx.restore();
+  }
+
+  private drawStrikeHorizon(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    if (config.noteGlowIntensity > 0.05) {
+      ctx.globalCompositeOperation = 'lighter';
+      const glowH = 18 * scale;
+      const grad = ctx.createLinearGradient(0, strikeY - glowH, 0, strikeY + glowH * 0.4);
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(0.75, rgbaFromHex(config.glowColor, 0.32));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, strikeY - glowH, width, glowH * 1.4);
+
+      ctx.strokeStyle = rgbaFromHex(config.glowColor, 0.55);
+    } else {
+      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    }
+    ctx.lineWidth = Math.max(1, 1.5 * scale);
+    ctx.beginPath();
+    ctx.moveTo(0, strikeY);
+    ctx.lineTo(width, strikeY);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawRadialRing(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    minMidi: number,
+    maxMidi: number,
+    width: number,
+    height: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const baseRadius = Math.min(width, height) * 0.19;
+
+    ctx.save();
+    ctx.strokeStyle = rgbaFromHex(config.glowColor, 0.25);
+    ctx.lineWidth = 2 * scale;
+    ctx.beginPath();
+    ctx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Radial key ticks
+    for (const k of keys) {
+      const normPos = (k.midi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const angle = -Math.PI * 0.85 + normPos * Math.PI * 1.7;
+      const state = this.keyStates.get(k.midi);
+      const len = (k.isBlack ? 10 : 18) * scale + (state ? state.intensity * 18 * scale : 0);
+      const rIn = baseRadius - len;
+      const rOut = baseRadius + (state ? state.intensity * 6 * scale : 0);
+
+      ctx.strokeStyle = state
+        ? '#FFFFFF'
+        : k.isBlack
+        ? 'rgba(255,255,255,0.18)'
+        : 'rgba(255,255,255,0.35)';
+      ctx.lineWidth = (k.isBlack ? 2 : 3.5) * scale;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(angle) * rIn, cy + Math.sin(angle) * rIn);
+      ctx.lineTo(cx + Math.cos(angle) * rOut, cy + Math.sin(angle) * rOut);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawConstellationLayer(
+    ctx: CanvasRenderingContext2D,
+    nodes: {
+      x: number;
+      y: number;
+      time: number;
+      color: string;
+      isActive: boolean;
+      tailLen?: number;
+      dimmed?: boolean;
+    }[],
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Connect harmonic chords & nearby melodic neighbors with starlight filaments
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      if (a.dimmed) continue;
+      for (let j = i + 1; j < nodes.length; j++) {
+        const b = nodes[j];
+        if (b.dimmed) continue;
+        const dt = Math.abs(b.time - a.time);
+        const dx = Math.abs(b.x - a.x);
+        const dy = Math.abs(b.y - a.y);
+        const dist = Math.hypot(dx, dy);
+        if (dt <= 0.16 && dist < 900 * scale) {
+          const lineAlpha = Math.max(0.12, 0.45 * (1 - dist / (1100 * scale)));
+          ctx.strokeStyle = rgbaFromHex(a.color, a.isActive || b.isActive ? lineAlpha * 1.4 : lineAlpha);
+          ctx.lineWidth = (a.isActive && b.isActive ? 2.0 : 1.2) * scale;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        } else if (dt > 0.16 && dt <= 0.48 && dist < 380 * scale) {
+          ctx.strokeStyle = rgbaFromHex(a.color, 0.22);
+          ctx.lineWidth = 1.0 * scale;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Draw star nodes, duration tails, and 4-point flares
+    for (const n of nodes) {
+      ctx.globalAlpha = n.dimmed ? 0.3 : 1;
+      if (n.tailLen && n.tailLen > 4 * scale) {
+        const tailGrad = ctx.createLinearGradient(n.x, n.y - n.tailLen, n.x, n.y);
+        tailGrad.addColorStop(0, 'rgba(0,0,0,0)');
+        tailGrad.addColorStop(1, rgbaFromHex(n.color, n.isActive ? 0.75 : 0.45));
+        ctx.strokeStyle = tailGrad;
+        ctx.lineWidth = (n.isActive ? 2.6 : 1.6) * scale;
+        ctx.beginPath();
+        ctx.moveTo(n.x, n.y - n.tailLen);
+        ctx.lineTo(n.x, n.y);
+        ctx.stroke();
+      }
+
+      const haloSize = (n.isActive ? 38 : 24) * scale * Math.max(0.7, config.noteGlowIntensity * 0.85);
+      const sprite = this.getGlowSprite(n.color);
+      ctx.drawImage(sprite, n.x - haloSize * 0.5, n.y - haloSize * 0.5, haloSize, haloSize);
+
+      const coreR = (n.isActive ? 5.2 : 3.4) * scale;
+      ctx.fillStyle = n.isActive ? '#FFFFFF' : n.color;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, coreR, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (n.isActive) {
+        const ray = 16 * scale;
+        ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 1.4 * scale;
+        ctx.beginPath();
+        ctx.moveTo(n.x - ray, n.y);
+        ctx.lineTo(n.x + ray, n.y);
+        ctx.moveTo(n.x, n.y - ray);
+        ctx.lineTo(n.x, n.y + ray);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawOrbitArc(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    r: number,
+    startAngle: number,
+    endAngle: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
+    ctx.lineWidth = Math.max(3.5 * scale, (isActive ? 7.5 : 5.5) * scale);
+    ctx.lineCap = 'round';
+    if (config.noteGlowIntensity > 0.2) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 20 : 9) * scale * config.noteGlowIntensity;
+    }
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, startAngle, endAngle);
+    ctx.stroke();
+
+    // Comet head dot
+    const hx = cx + Math.cos(startAngle) * r;
+    const hy = cy + Math.sin(startAngle) * r;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(hx, hy, (isActive ? 4.8 : 3.2) * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawOrbitGuidesAndMeridian(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    minMidi: number,
+    maxMidi: number,
+    width: number,
+    height: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const minR = Math.min(width, height) * 0.11;
+    const maxR = Math.min(width, height) * 0.45;
+
+    ctx.save();
+    // Subtle concentric C-octave orbit rings & bright rings for active notes
+    for (const k of keys) {
+      const state = this.keyStates.get(k.midi);
+      const isOctave = !k.isBlack && k.midi % 12 === 0;
+      if (!isOctave && (!state || state.intensity <= 0.08)) continue;
+      const normPos = (k.midi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const r = minR + normPos * (maxR - minR);
+      ctx.strokeStyle = state && state.intensity > 0.08
+        ? rgbaFromHex(state.color, Math.min(0.65, state.intensity * 0.55))
+        : 'rgba(255,255,255,0.05)';
+      ctx.lineWidth = state && state.intensity > 0.08 ? 2 * scale : 1 * scale;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 12-o'clock Meridian Strike Laser
+    ctx.globalCompositeOperation = 'lighter';
+    const grad = ctx.createLinearGradient(cx, cy - minR * 0.85, cx, cy - maxR * 1.05);
+    grad.addColorStop(0, rgbaFromHex(config.glowColor, 0.25));
+    grad.addColorStop(0.5, rgbaFromHex(config.glowColor, 0.72));
+    grad.addColorStop(1, rgbaFromHex(config.glowColor, 0.25));
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = Math.max(1.5, 2.2 * scale);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - minR * 0.85);
+    ctx.lineTo(cx, cy - maxR * 1.05);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawHorizontalLaneGuides(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    width: number,
+    height: number,
+    strikeX: number,
+    scale: number
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.038)';
+    ctx.lineWidth = Math.max(1, 1 * scale);
+    for (const k of keys) {
+      if (!k.isBlack && k.midi % 12 === 0) {
+        const ly = (1 - k.x) * height;
+        ctx.beginPath();
+        ctx.moveTo(strikeX, ly);
+        ctx.lineTo(width, ly);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawHorizontalLightBeams(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    height: number,
+    strikeX: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    this.keyStates.forEach((state, midi) => {
+      if (state.beamAlpha <= 0.02) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const cy = (1 - geom.centerX) * height;
+      const bh = Math.max(10 * scale, geom.w * height * 1.9);
+      const beamW = Math.min(width - strikeX, 280 * scale * (0.5 + state.beamAlpha * 0.6));
+      const grad = ctx.createLinearGradient(strikeX, cy, strikeX + beamW, cy);
+      const beamHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+      grad.addColorStop(0, rgbaFromHex(beamHex, state.beamAlpha * 0.42));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(strikeX, cy - bh * 0.5, beamW, bh);
+    });
+    ctx.restore();
+  }
+
+  private drawVerticalStrikeHorizon(
+    ctx: CanvasRenderingContext2D,
+    height: number,
+    strikeX: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    if (config.noteGlowIntensity > 0.05) {
+      ctx.globalCompositeOperation = 'lighter';
+      const glowW = 18 * scale;
+      const grad = ctx.createLinearGradient(strikeX - glowW * 0.4, 0, strikeX + glowW, 0);
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(0.25, rgbaFromHex(config.glowColor, 0.34));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(strikeX - glowW * 0.4, 0, glowW * 1.4, height);
+
+      ctx.strokeStyle = rgbaFromHex(config.glowColor, 0.58);
+    } else {
+      ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    }
+    ctx.lineWidth = Math.max(1, 1.5 * scale);
+    ctx.beginPath();
+    ctx.moveTo(strikeX, 0);
+    ctx.lineTo(strikeX, height);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawVerticalPianoKeyboard(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    leftKeyboardWidth: number,
+    height: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+
+    ctx.fillStyle = '#0B0C11';
+    ctx.fillRect(0, 0, leftKeyboardWidth, height);
+
+    // White keys (low at bottom -> high at top)
+    for (const k of keys) {
+      if (k.isBlack) continue;
+      const ky = (1 - k.x - k.w) * height + 0.8 * scale;
+      const kh = k.w * height - 1.6 * scale;
+      const state = this.keyStates.get(k.midi);
+      const pressed = (state?.intensity ?? 0) > 0.08;
+      const depressOffset = pressed ? 3 * scale * (state?.intensity ?? 0) : 0;
+      const kx = 1 * scale + depressOffset;
+      const kw = leftKeyboardWidth - 3 * scale - depressOffset;
+
+      if (state && state.intensity > 0.05) {
+        const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+        const grad = ctx.createLinearGradient(kx, ky, kx + kw, ky);
+        grad.addColorStop(0, '#CBD2DC');
+        grad.addColorStop(0.45, lerpColor('#E8EAEE', activeHex, state.intensity * 0.72));
+        grad.addColorStop(1, activeHex);
+        ctx.fillStyle = grad;
+      } else {
+        const grad = ctx.createLinearGradient(kx, ky, kx + kw, ky);
+        grad.addColorStop(0, '#B8BFC9');
+        grad.addColorStop(0.12, '#E2E6EC');
+        grad.addColorStop(0.88, '#F4F5F7');
+        grad.addColorStop(1, '#D4D8DF');
+        ctx.fillStyle = grad;
+      }
+
+      roundRectPath(ctx, kx, ky, kw, kh, 3 * scale);
+      ctx.fill();
+
+      // C1-C8 markers on left end of matching white keys
+      if (k.midi % 12 === 0) {
+        const octave = Math.floor(k.midi / 12) - 1;
+        if (octave >= 1 && octave <= 8) {
+          const fontSize = Math.max(7 * scale, Math.min(kh * 0.78, kw * 0.22, 16 * scale));
+          if (fontSize >= 5.5 * scale && kw >= 36 * scale) {
+            ctx.save();
+            ctx.font = `600 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle =
+              state && state.intensity > 0.18
+                ? 'rgba(15, 23, 42, 0.92)'
+                : 'rgba(71, 85, 105, 0.85)';
+            ctx.fillText(`C${octave}`, kx + Math.max(4 * scale, kw * 0.06), ky + kh * 0.5);
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // Black keys on left 62%
+    const blackW = leftKeyboardWidth * 0.62;
+    for (const k of keys) {
+      if (!k.isBlack) continue;
+      const ky = (1 - k.x - k.w) * height;
+      const kh = k.w * height;
+      const state = this.keyStates.get(k.midi);
+      const pressed = (state?.intensity ?? 0) > 0.08;
+      const depressOffset = pressed ? 2 * scale * (state?.intensity ?? 0) : 0;
+      const kx = 1 * scale + depressOffset;
+
+      if (state && state.intensity > 0.05) {
+        const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+        const grad = ctx.createLinearGradient(kx, ky, kx + blackW, ky);
+        grad.addColorStop(0, '#1A1C24');
+        grad.addColorStop(0.65, lerpColor('#242733', activeHex, state.intensity * 0.9));
+        grad.addColorStop(1, activeHex);
+        ctx.fillStyle = grad;
+      } else {
+        const grad = ctx.createLinearGradient(kx, ky, kx + blackW, ky);
+        grad.addColorStop(0, '#11131A');
+        grad.addColorStop(0.85, '#1D202A');
+        grad.addColorStop(1, '#2D3240');
+        ctx.fillStyle = grad;
+      }
+
+      roundRectPath(ctx, kx, ky, blackW, kh, 2.5 * scale);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = Math.max(0.8, 1 * scale);
+      ctx.stroke();
+    }
+
+    // Crimson felt strip along strikeX
+    ctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
+    ctx.fillRect(leftKeyboardWidth - Math.max(2, 3 * scale), 0, Math.max(2, 3 * scale), height);
+    ctx.restore();
+  }
+
+  private drawVerticalActiveKeyLabels(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    height: number,
+    strikeX: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const labelScale = Math.max(0.6, Math.min(2.2, config.keyLabelScale ?? 1));
+    const firstWhite = keys.find((k) => !k.isBlack);
+    const whiteKeyPx = firstWhite ? firstWhite.w * height : 22 * scale;
+    const labelW = Math.max(20 * scale, Math.min(whiteKeyPx * 1.15, 32 * scale)) * labelScale;
+    const labelH = labelW * (4 / 3);
+    const leftGap = Math.max(5 * scale, 8 * scale * Math.min(1.4, labelScale));
+
+    const activeEntries: { geom: KeyGeometry; originalMidi: number; alpha: number }[] = [];
+    this.keyStates.forEach((state, displayMidi) => {
+      if (state.intensity <= 0.14) return;
+      const geom = keyMap.get(displayMidi);
+      if (!geom) return;
+      activeEntries.push({
+        geom,
+        originalMidi: state.originalMidi,
+        alpha: Math.min(1, state.intensity * 1.4),
+      });
+    });
+    if (activeEntries.length === 0) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    const singleCharFontSize = Math.max(8 * scale, Math.min(labelW * 0.48, 15 * scale * labelScale));
+    const twoCharFontSize = Math.max(7.5 * scale, Math.min(labelW * 0.4, 12.5 * scale * labelScale));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (const entry of activeEntries) {
+      const { geom, originalMidi, alpha } = entry;
+      const text = getKeyLabelText(originalMidi, geom.midi, config);
+      const fontSize = text.length > 1 ? twoCharFontSize : singleCharFontSize;
+      ctx.font = `700 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+
+      const colOffset = geom.isBlack ? labelW * 1.12 : 0;
+      const lx = Math.min(width - labelW - 2 * scale, strikeX + leftGap + colOffset);
+      const rawY = (1 - geom.centerX) * height - labelH * 0.5;
+      const ly = Math.max(2 * scale, Math.min(height - labelH - 2 * scale, rawY));
+
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = 'rgba(8, 10, 15, 0.82)';
+      roundRectPath(ctx, lx, ly, labelW, labelH, 3 * scale * Math.min(1.5, labelScale));
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+      ctx.stroke();
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(text, lx + labelW * 0.5, ly + labelH * 0.52);
+    }
+    ctx.restore();
+  }
+
+  private spawnNoteBurst(
+    note: MidiNote,
+    displayMidi: number,
+    geom: KeyGeometry,
+    minMidi: number,
+    maxMidi: number,
+    color: string,
+    width: number,
+    height: number,
+    strikeX: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const velFactor = Math.min(1.6, Math.max(0.35, note.velocity * config.velocitySensitivity));
+    const count = Math.round(12 * config.particleDensity * velFactor);
+
+    const { originX, originY, baseAngle, spread } = this.resolveStrikeOrigin(
+      displayMidi,
+      geom,
+      minMidi,
+      maxMidi,
+      width,
+      height,
+      strikeX,
+      strikeY,
+      config
+    );
+
+    if (config.shockwaveEnabled) {
+      this.shockwaves.push({
+        x: originX,
+        y: originY,
+        radius: 4 * scale,
+        maxRadius: (36 + velFactor * 42) * scale,
+        alpha: 0.72,
+        color,
+      });
+    }
+
+    const shape: ParticleShape = config.particleShape ?? 'glow';
+    const bounceFloor =
+      config.layoutMode !== 'radial' &&
+      config.layoutMode !== 'orbit' &&
+      config.layoutMode !== 'tunnel' &&
+      config.layoutMode !== 'kaleidoscope' &&
+      config.layoutMode !== 'vortex'
+        ? strikeY
+        : undefined;
+
+    for (let i = 0; i < count; i++) {
+      if (this.particles.length >= 2600) break;
+      const angle = baseAngle + (Math.random() - 0.5) * spread;
+      const speed = (65 + Math.random() * 210) * config.particleSpeed * velFactor * scale;
+      const maxLife = (0.45 + Math.random() * 0.75) / Math.max(0.4, config.decaySpeed);
+
+      this.particles.push({
+        x: originX + (config.layoutMode === 'scroll' ? 0 : (Math.random() - 0.5) * geom.w * width * 0.55),
+        y: originY + (config.layoutMode === 'scroll' ? (Math.random() - 0.5) * geom.w * height * 0.55 : 0),
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        size: (10 + Math.random() * 18) * config.particleSize * scale,
+        alpha: 0.85 + Math.random() * 0.15,
+        life: 0,
+        maxLife,
+        color,
+        trailX: originX,
+        trailY: originY,
+        shape,
+        rotation: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 7.5,
+        flutterPhase: Math.random() * Math.PI * 2,
+        bounceY: bounceFloor,
+      });
+    }
+  }
+
+  private spawnSustainSpark(
+    displayMidi: number,
+    geom: KeyGeometry,
+    minMidi: number,
+    maxMidi: number,
+    color: string,
+    width: number,
+    height: number,
+    strikeX: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const { originX: baseX, originY: baseY, baseAngle } = this.resolveStrikeOrigin(
+      displayMidi,
+      geom,
+      minMidi,
+      maxMidi,
+      width,
+      height,
+      strikeX,
+      strikeY,
+      config
+    );
+
+    let originX = baseX;
+    let originY = baseY;
+    let vx = (Math.random() - 0.5) * 45 * config.particleSpeed * scale;
+    let vy = (-40 - Math.random() * 90) * config.particleSpeed * scale;
+
+    if (
+      config.layoutMode === 'radial' ||
+      config.layoutMode === 'orbit' ||
+      config.layoutMode === 'kaleidoscope' ||
+      config.layoutMode === 'vortex'
+    ) {
+      vx = Math.cos(baseAngle) * 80 * config.particleSpeed * scale;
+      vy = Math.sin(baseAngle) * 80 * config.particleSpeed * scale;
+    } else if (config.layoutMode === 'scroll') {
+      originY = baseY + (Math.random() - 0.5) * geom.w * height * 0.5;
+      vx = (45 + Math.random() * 90) * config.particleSpeed * scale;
+      vy = (Math.random() - 0.5) * 45 * config.particleSpeed * scale;
+    } else {
+      originX = baseX + (Math.random() - 0.5) * geom.w * width * 0.5;
+    }
+
+    this.particles.push({
+      x: originX,
+      y: originY,
+      vx,
+      vy,
+      size: (8 + Math.random() * 11) * config.particleSize * scale,
+      alpha: 0.7,
+      life: 0,
+      maxLife: (0.4 + Math.random() * 0.5) / Math.max(0.4, config.decaySpeed),
+      color,
+      trailX: originX,
+      trailY: originY,
+      shape: config.particleShape ?? 'glow',
+      rotation: Math.random() * Math.PI * 2,
+      vRot: (Math.random() - 0.5) * 5.0,
+      flutterPhase: Math.random() * Math.PI * 2,
+    });
+  }
+
+  private updateAndDrawShockwaves(
+    ctx: CanvasRenderingContext2D,
+    scale: number,
+    dt: number
+  ): void {
+    if (this.shockwaves.length === 0) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.radius += (sw.maxRadius - sw.radius) * Math.min(1, dt * 8.5);
+      sw.alpha -= dt * 2.1;
+      if (sw.alpha <= 0.01) {
+        this.shockwaves.splice(i, 1);
+        continue;
+      }
+      ctx.strokeStyle = sw.color.startsWith('#')
+        ? rgbaFromHex(sw.color, sw.alpha)
+        : sw.color;
+      ctx.globalAlpha = Math.max(0, sw.alpha);
+      ctx.lineWidth = Math.max(1, 2.2 * scale);
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private updateAndDrawParticles(
+    ctx: CanvasRenderingContext2D,
+    scale: number,
+    dt: number,
+    config: VisualizerConfig
+  ): void {
+    if (this.particles.length === 0) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    const gravityAccel = config.particleGravity * 260 * scale;
+    const drag = Math.pow(0.28, dt);
+
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        this.particles.splice(i, 1);
+        continue;
+      }
+
+      p.trailX = p.x;
+      p.trailY = p.y;
+      p.vx *= drag;
+      p.vy = p.vy * drag + gravityAccel * dt;
+      if (p.shape === 'petal') {
+        p.x += (p.vx + Math.sin(p.life * 6.5 + p.flutterPhase) * 28 * scale) * dt;
+      } else {
+        p.x += p.vx * dt;
+      }
+      p.y += p.vy * dt;
+      p.rotation += p.vRot * dt;
+
+      // Secondary bounce on strike line for falling shards/sparks
+      if (
+        p.shape === 'shard' &&
+        !p.bounced &&
+        p.bounceY !== undefined &&
+        config.particleGravity > 0.3 &&
+        p.vy > 0 &&
+        p.y >= p.bounceY
+      ) {
+        p.y = p.bounceY - 1 * scale;
+        p.vy = -Math.abs(p.vy) * 0.48;
+        p.vx *= 1.15;
+        p.bounced = true;
+      }
+
+      const progress = p.life / p.maxLife;
+      const alpha = p.alpha * (1 - progress * progress);
+
+      // Trail streak
+      if (config.particleTrail > 0.08) {
+        const tailX = p.x - (p.x - p.trailX) * (1 + config.particleTrail * 3.5);
+        const tailY = p.y - (p.y - p.trailY) * (1 + config.particleTrail * 3.5);
+        ctx.globalAlpha = alpha * 0.55;
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = Math.max(1, p.size * 0.14);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(tailX, tailY);
+        ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+      }
+
+      const drawSize = p.size * (1 - progress * 0.35);
+      ctx.globalAlpha = alpha;
+
+      if (p.shape === 'star') {
+        const star = this.getStarSprite(p.color);
+        const s = drawSize * 1.25;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.drawImage(star, -s * 0.5, -s * 0.5, s, s);
+        ctx.restore();
+      } else if (p.shape === 'shard') {
+        const len = drawSize * 0.58;
+        const wid = drawSize * 0.22;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.moveTo(len, 0);
+        ctx.lineTo(-len * 0.5, wid);
+        ctx.lineTo(-len * 0.25, 0);
+        ctx.lineTo(-len * 0.5, -wid);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(0, 0, wid * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (p.shape === 'petal') {
+        const rx = drawSize * 0.36;
+        const ry = drawSize * 0.18;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
+        ctx.beginPath();
+        ctx.ellipse(rx * 0.15, 0, rx * 0.45, ry * 0.45, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (p.shape === 'ring') {
+        const rad = drawSize * 0.36;
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = Math.max(1.1, drawSize * 0.08);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+        ctx.lineWidth = Math.max(0.7, drawSize * 0.04);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, rad * 0.72, -Math.PI * 0.85, -Math.PI * 0.25);
+        ctx.stroke();
+      } else {
+        const sprite = this.getGlowSprite(p.color);
+        ctx.drawImage(sprite, p.x - drawSize * 0.5, p.y - drawSize * 0.5, drawSize, drawSize);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private updateAndDrawDust(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    scale: number,
+    dt: number,
+    config: VisualizerConfig,
+    songTime: number
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const sprite = this.getGlowSprite(config.glowColor);
+    for (const d of this.dust) {
+      d.x = (d.x + d.vx * dt + 1) % 1;
+      d.y = (d.y + d.vy * dt + 1) % 1;
+      const twinkle = 0.6 + 0.4 * Math.sin(songTime * 2.2 + d.phase);
+      ctx.globalAlpha = d.alpha * twinkle;
+      const s = d.size * 7 * scale;
+      ctx.drawImage(sprite, d.x * width - s * 0.5, d.y * height - s * 0.5, s, s);
+    }
+    ctx.restore();
+  }
+
+  private drawPianoKeyboard(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    width: number,
+    height: number,
+    keyboardHeight: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+
+    // Keybed top shadow / felt strip
+    ctx.fillStyle = '#0B0C11';
+    ctx.fillRect(0, strikeY, width, keyboardHeight);
+
+    // Draw white keys first
+    for (const k of keys) {
+      if (k.isBlack) continue;
+      const kx = k.x * width + 0.8 * scale;
+      const kw = k.w * width - 1.6 * scale;
+      const state = this.keyStates.get(k.midi);
+      const pressed = (state?.intensity ?? 0) > 0.08;
+      const depressOffset = pressed ? 3 * scale * (state?.intensity ?? 0) : 0;
+      const ky = strikeY + 2 * scale + depressOffset;
+      const kh = keyboardHeight - 3 * scale - depressOffset;
+
+      if (state && state.intensity > 0.05) {
+        const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+        const grad = ctx.createLinearGradient(kx, ky, kx, ky + kh);
+        grad.addColorStop(0, activeHex);
+        grad.addColorStop(0.55, lerpColor('#E8EAEE', activeHex, state.intensity * 0.72));
+        grad.addColorStop(1, '#CBD2DC');
+        ctx.fillStyle = grad;
+      } else {
+        const grad = ctx.createLinearGradient(kx, ky, kx, ky + kh);
+        grad.addColorStop(0, '#D4D8DF');
+        grad.addColorStop(0.12, '#F4F5F7');
+        grad.addColorStop(0.92, '#E2E6EC');
+        grad.addColorStop(1, '#B8BFC9');
+        ctx.fillStyle = grad;
+      }
+
+      roundRectPath(ctx, kx, ky, kw, kh, 3 * scale);
+      ctx.fill();
+
+      if (state && state.intensity > 0.15) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = rgbaFromHex(config.glowColor, state.intensity * 0.35);
+        ctx.fillRect(kx, ky, kw, kh * 0.35);
+        ctx.restore();
+      }
+
+      // Draw C1 - C8 label at the bottom of matching white keys only
+      if (k.midi % 12 === 0) {
+        const octave = Math.floor(k.midi / 12) - 1;
+        if (octave >= 1 && octave <= 8) {
+          const fontSize = Math.max(7 * scale, Math.min(kw * 0.56, kh * 0.17, 18 * scale));
+          if (fontSize >= 5.5 * scale && kh >= 28 * scale) {
+            ctx.save();
+            ctx.font = `600 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillStyle =
+              state && state.intensity > 0.18
+                ? 'rgba(15, 23, 42, 0.92)'
+                : 'rgba(71, 85, 105, 0.85)';
+            const labelY = ky + kh - Math.max(4 * scale, kh * 0.055);
+            ctx.fillText(`C${octave}`, kx + kw * 0.5, labelY);
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // Draw black keys on top
+    const blackH = keyboardHeight * 0.62;
+    for (const k of keys) {
+      if (!k.isBlack) continue;
+      const kx = k.x * width;
+      const kw = k.w * width;
+      const state = this.keyStates.get(k.midi);
+      const pressed = (state?.intensity ?? 0) > 0.08;
+      const depressOffset = pressed ? 2.5 * scale * (state?.intensity ?? 0) : 0;
+      const ky = strikeY + 1 * scale + depressOffset;
+
+      if (state && state.intensity > 0.05) {
+        const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+        const grad = ctx.createLinearGradient(kx, ky, kx, ky + blackH);
+        grad.addColorStop(0, '#1A1C24');
+        grad.addColorStop(0.65, lerpColor('#242733', activeHex, state.intensity * 0.9));
+        grad.addColorStop(1, activeHex);
+        ctx.fillStyle = grad;
+      } else {
+        const grad = ctx.createLinearGradient(kx, ky, kx, ky + blackH);
+        grad.addColorStop(0, '#11131A');
+        grad.addColorStop(0.85, '#1D202A');
+        grad.addColorStop(1, '#2D3240');
+        ctx.fillStyle = grad;
+      }
+
+      roundRectPath(ctx, kx, ky, kw, blackH, 2.5 * scale);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = Math.max(0.8, 1 * scale);
+      ctx.stroke();
+    }
+
+    // Top crimson/velvet felt rail line (authentic grand piano detail)
+    ctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
+    ctx.fillRect(0, strikeY, width, Math.max(2, 3 * scale));
+
+    ctx.restore();
+  }
+
+  private drawActiveKeyLabels(
+    ctx: CanvasRenderingContext2D,
+    keys: KeyGeometry[],
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    // Find white key reference width so 3:4 labels fit cleanly above keys
+    const labelScale = Math.max(0.6, Math.min(2.2, config.keyLabelScale ?? 1));
+    const firstWhite = keys.find((k) => !k.isBlack);
+    const whiteKeyPx = firstWhite ? firstWhite.w * width : 36 * scale;
+    const labelW = Math.max(20 * scale, Math.min(whiteKeyPx * 0.94, 34 * scale)) * labelScale;
+    const labelH = labelW * (4 / 3); // 3:4 width-to-height ratio
+    const bottomGap = Math.max(4 * scale, 7 * scale * Math.min(1.4, labelScale));
+
+    const activeEntries: { geom: KeyGeometry; originalMidi: number; alpha: number }[] = [];
+    this.keyStates.forEach((state, displayMidi) => {
+      if (state.intensity <= 0.14) return;
+      const geom = keyMap.get(displayMidi);
+      if (!geom) return;
+      activeEntries.push({
+        geom,
+        originalMidi: state.originalMidi,
+        alpha: Math.min(1, state.intensity * 1.4),
+      });
+    });
+
+    if (activeEntries.length === 0) return;
+
+    // Draw white-key labels first, then black-key labels slightly staggered above so chords never overlap
+    activeEntries.sort((a, b) => Number(a.geom.isBlack) - Number(b.geom.isBlack) || a.geom.midi - b.geom.midi);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    const singleCharFontSize = Math.max(8 * scale, Math.min(labelW * 0.48, 16 * scale * labelScale));
+    const twoCharFontSize = Math.max(7.5 * scale, Math.min(labelW * 0.4, 13.5 * scale * labelScale));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (const entry of activeEntries) {
+      const { geom, originalMidi, alpha } = entry;
+      const text = getKeyLabelText(originalMidi, geom.midi, config);
+      const fontSize = text.length > 1 ? twoCharFontSize : singleCharFontSize;
+      ctx.font = `700 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+
+      const rawX = geom.centerX * width - labelW * 0.5;
+      const lx = Math.max(2 * scale, Math.min(width - labelW - 2 * scale, rawX));
+      const rowOffset = geom.isBlack ? labelH * 0.55 : 0;
+      const ly = Math.max(4 * scale, strikeY - labelH - bottomGap - rowOffset);
+
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = 'rgba(8, 10, 15, 0.82)';
+      roundRectPath(ctx, lx, ly, labelW, labelH, 3 * scale * Math.min(1.5, labelScale));
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+      ctx.stroke();
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(text, lx + labelW * 0.5, ly + labelH * 0.52);
+    }
+
+    ctx.restore();
+  }
+}
