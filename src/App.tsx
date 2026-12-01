@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { GalleryView } from './components/GalleryView';
 import { StudioLoadingScreen } from './components/StudioLoadingScreen';
 import { DEMO_MIDI_TRACKS } from './lib/demoMidis';
@@ -28,6 +28,12 @@ const CreateProjectModal = lazy(() =>
 
 const LAST_PROJECT_STORAGE_KEY = 'chordvis_last_project_id_v1';
 
+declare global {
+  interface Window {
+    _hmt?: Array<unknown[]>;
+  }
+}
+
 export default function App() {
   const { locale, setLocale, L } = useI18n();
   const [projects, setProjects] = useState<SavedProject[]>([]);
@@ -41,6 +47,8 @@ export default function App() {
     Boolean(parseAppLocation(window.location.pathname, window.location.hash).scrollToProjects)
   );
   const [isLoaded, setIsLoaded] = useState(false);
+
+  const lastTrackedPathRef = useRef<string | null>(null);
 
   useEffect(() => {
     syncRouteSeo({
@@ -102,6 +110,20 @@ export default function App() {
       });
     }
   }, [locale, currentView, activeProject?.id, syncBrowserUrl]);
+
+  // Report SPA route changes to Baidu Tongji (skip initial page load since hm.js tracks it automatically)
+  useEffect(() => {
+    const pageUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (lastTrackedPathRef.current === null) {
+      lastTrackedPathRef.current = pageUrl;
+      return;
+    }
+    if (lastTrackedPathRef.current !== pageUrl) {
+      lastTrackedPathRef.current = pageUrl;
+      window._hmt = window._hmt || [];
+      window._hmt.push(['_trackPageview', pageUrl]);
+    }
+  }, [currentView, locale, activeProject?.id]);
 
   // Load initial IndexedDB data & reconcile initial path/hash route
   useEffect(() => {
