@@ -41,6 +41,7 @@ import {
   getPresetById,
 } from '../lib/presets';
 import { AppView, ParsedMidi, SavedProject } from '../types/visualizer';
+import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import {
   filterAndSortProjects,
   hasProjectCustomAudio,
@@ -1334,6 +1335,15 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     {item.label}
                   </a>
                 ))}
+                <a
+                  href={GITHUB_REPO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-zinc-300 hover:text-[#F2B705] transition-colors underline underline-offset-4 decoration-white/15 hover:decoration-[#F2B705]/60"
+                >
+                  <GitHubIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{L('GitHub 开源仓库', 'GitHub Repository')}</span>
+                </a>
               </nav>
             </div>
 

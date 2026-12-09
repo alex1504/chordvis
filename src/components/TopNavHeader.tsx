@@ -3,6 +3,7 @@ import { ArrowUpRight, FolderOpen, Upload } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import { buildAppHref } from '../lib/seoData';
 import { AppView, SavedProject } from '../types/visualizer';
+import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import { LanguageToggle } from './LanguageToggle';
 
 interface TopNavHeaderProps {
@@ -119,6 +120,17 @@ export const TopNavHeader: React.FC<TopNavHeaderProps> = ({
               <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
             </button>
           )}
+
+          <a
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-8 h-8 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06] flex items-center justify-center transition-colors shrink-0"
+            title={L('访问 GitHub 开源仓库', 'View source on GitHub')}
+            aria-label={L('访问 Chordvis GitHub 开源仓库', 'Open Chordvis GitHub repository')}
+          >
+            <GitHubIcon className="w-4 h-4" />
+          </a>
 
           <LanguageToggle compact />
 

@@ -74,6 +74,7 @@ import {
   VisualizerLayoutMode,
   VisualizerPreset,
 } from '../types/visualizer';
+import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import { InstrumentSelector } from './InstrumentSelector';
 import { LanguageToggle } from './LanguageToggle';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
@@ -1318,6 +1319,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               </div>
             )}
           </div>
+
+          <a
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hidden sm:flex items-center justify-center w-8 h-8 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-white hover:border-white/20 hover:bg-white/[0.06] transition-colors shrink-0"
+            title={L('访问 GitHub 开源仓库', 'View source on GitHub')}
+            aria-label={L('访问 Chordvis GitHub 开源仓库', 'Open Chordvis GitHub repository')}
+          >
+            <GitHubIcon className="w-4 h-4" />
+          </a>
 
           <LanguageToggle compact />
           <button
