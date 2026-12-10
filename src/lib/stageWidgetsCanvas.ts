@@ -1,5 +1,9 @@
 import { tl } from './i18n';
-import { KEY_SIGNATURE_OPTIONS, getVisualSemitoneShift } from './presets';
+import {
+  KEY_SIGNATURE_OPTIONS,
+  getVisualSemitoneShift,
+  hasBottomPianoKeyboard,
+} from './presets';
 import {
   AnalyzedChordSlot,
   AnalyzedMeasure,
@@ -7,8 +11,10 @@ import {
   TaiwanBarToken,
   analyzeMidiMeasureScore,
   analyzeWindowChord,
-  midiToStaffNote,
-  midiToTaiwanJianpu,
+  findBarIndexAtTime,
+  formatAccidentalGlyph,
+  getKeySignatureSpec,
+  midiToKeySigStaffNote,
 } from './scoreNotation';
 import {
   MidiNote,
@@ -44,27 +50,6 @@ interface WidgetPalette {
 }
 
 const FLAT_TONICS = new Set([1, 3, 5, 6, 8, 10]);
-
-// Key signature accidental steps in Treble & Bass clefs (diatonicStep relative to C4=0)
-const SHARP_KEY_TREBLE_STEPS = [9, 6, 10, 7, 4, 8, 5]; // F5 C5 G5 D5 A4 E5 B4
-const SHARP_KEY_BASS_STEPS = [-5, -8, -4, -7, -10, -6, -9]; // F3 C3 G3 D3 A2 E3 B2
-const FLAT_KEY_TREBLE_STEPS = [5, 8, 4, 7, 3, 6, 2]; // B4 E5 A4 D5 G4 C5 F4
-const FLAT_KEY_BASS_STEPS = [-9, -6, -10, -7, -11, -8, -12]; // B2 E3 A2 D3 G2 C3 F2
-
-const KEY_ACCIDENTAL_COUNTS: Record<number, { type: '' | '#' | 'b'; count: number }> = {
-  0: { type: '', count: 0 },
-  1: { type: 'b', count: 5 }, // Db
-  2: { type: '#', count: 2 }, // D
-  3: { type: 'b', count: 3 }, // Eb
-  4: { type: '#', count: 4 }, // E
-  5: { type: 'b', count: 1 }, // F
-  6: { type: '#', count: 6 }, // F#
-  7: { type: '#', count: 1 }, // G
-  8: { type: 'b', count: 4 }, // Ab
-  9: { type: '#', count: 3 }, // A
-  10: { type: 'b', count: 2 }, // Bb
-  11: { type: '#', count: 5 }, // B
-};
 
 // Cache analyzed scores & max note durations per ParsedMidi instance to guarantee fast 4K MP4 offline export
 const scoreCache = new WeakMap<ParsedMidi, Map<string, AnalyzedMeasureScore>>();
@@ -120,19 +105,22 @@ function getSoundingMidisAt(
 export function getCachedAnalyzedScore(
   parsedMidi: ParsedMidi,
   tonicPc: number,
-  voice: TeachingTaiwanVoice
+  voice: TeachingTaiwanVoice,
+  semitoneShift = 0
 ): AnalyzedMeasureScore {
   let inner = scoreCache.get(parsedMidi);
   if (!inner) {
     inner = new Map();
     scoreCache.set(parsedMidi, inner);
   }
-  const key = `${tonicPc}:${voice}`;
+  const shift = Math.round(semitoneShift);
+  const key = `${tonicPc}:${voice}:${shift}`;
   let cached = inner.get(key);
   if (!cached) {
     cached = analyzeMidiMeasureScore(parsedMidi, tonicPc, {
       chordGranularity: 'half-bar',
       taiwanVoice: voice,
+      semitoneShift: shift,
     });
     inner.set(key, cached);
   }
@@ -319,11 +307,21 @@ export class LiveJianpuTracker {
   private events: { midi: number; startSec: number; endSec: number | null }[] = [];
   private activeByMidi = new Map<number, { midi: number; startSec: number; endSec: number | null }>();
   private maxBarsKeep = 16;
+  private version = 0;
+  private cachedKey = '';
+  private cachedSnapshot: {
+    measures: AnalyzedMeasure[];
+    currentBarIndex: number;
+    currentRelTime: number;
+  } | null = null;
 
   public reset(): void {
     this.originSec = null;
     this.events = [];
     this.activeByMidi.clear();
+    this.version++;
+    this.cachedKey = '';
+    this.cachedSnapshot = null;
   }
 
   public noteOn(midi: number, nowSec: number): void {
@@ -340,6 +338,7 @@ export class LiveJianpuTracker {
     if (this.events.length > 180) {
       this.events = this.events.slice(-140);
     }
+    this.version++;
   }
 
   public noteOff(midi: number, nowSec: number): void {
@@ -348,6 +347,7 @@ export class LiveJianpuTracker {
       existing.endSec = Math.max(existing.startSec + 0.08, nowSec);
     }
     this.activeByMidi.delete(midi);
+    this.version++;
   }
 
   public buildSnapshot(
@@ -364,6 +364,10 @@ export class LiveJianpuTracker {
     const barDur = beatDur * beatsPerBar;
 
     if (this.originSec === null || this.events.length === 0) {
+      const emptyKey = `empty:${bpm}:${beatsPerBar}`;
+      if (this.cachedKey === emptyKey && this.cachedSnapshot) {
+        return this.cachedSnapshot;
+      }
       const emptyMeasures: AnalyzedMeasure[] = Array.from({ length: 4 }, (_, b) => ({
         barIndex: b,
         barNumber: b + 1,
@@ -406,11 +410,24 @@ export class LiveJianpuTracker {
         ],
         notes: [],
       }));
-      return { measures: emptyMeasures, currentBarIndex: 0, currentRelTime: 0 };
+      this.cachedKey = emptyKey;
+      this.cachedSnapshot = { measures: emptyMeasures, currentBarIndex: 0, currentRelTime: 0 };
+      return this.cachedSnapshot;
     }
 
     const relNow = Math.max(0, nowSec - this.originSec);
     const currentTotalBar = Math.floor(relNow / barDur);
+    // Only recompute full measure score when notes change, bar changes, or held notes cross a new 16th-note boundary
+    const activeQuarterSlot = this.activeByMidi.size > 0 ? Math.floor(relNow / (beatDur * 0.25)) : -1;
+    const cacheKey = `${this.version}:${currentTotalBar}:${activeQuarterSlot}:${bpm}:${beatsPerBar}:${tonicPc}`;
+    if (this.cachedKey === cacheKey && this.cachedSnapshot) {
+      return {
+        measures: this.cachedSnapshot.measures,
+        currentBarIndex: this.cachedSnapshot.currentBarIndex,
+        currentRelTime: relNow,
+      };
+    }
+
     const startBarOffset = Math.max(0, Math.floor(currentTotalBar / 4) * 4 - 4);
     const endBarOffset = Math.max(startBarOffset + 4, currentTotalBar + 1);
     const windowOriginOffset = Math.max(0, endBarOffset - this.maxBarsKeep);
@@ -451,11 +468,13 @@ export class LiveJianpuTracker {
     const sliced = score.measures.slice(windowOriginOffset, endBarOffset);
     const normalizedBarIdx = Math.max(0, Math.min(sliced.length - 1, currentTotalBar - windowOriginOffset));
 
-    return {
+    this.cachedKey = cacheKey;
+    this.cachedSnapshot = {
       measures: sliced,
       currentBarIndex: normalizedBarIdx,
       currentRelTime: relNow,
     };
+    return this.cachedSnapshot;
   }
 }
 
@@ -478,7 +497,7 @@ export function drawTeachingWidgetsOnCanvas(
   const visualShift = getVisualSemitoneShift(config);
 
   const stageLimitH =
-    config.showKeyboard && config.layoutMode !== 'scroll'
+    config.showKeyboard && hasBottomPianoKeyboard(config.layoutMode)
       ? canvasH * (1 - config.keyboardHeightRatio)
       : canvasH;
 
@@ -502,7 +521,7 @@ export function drawTeachingWidgetsOnCanvas(
 
   if (widgets.jianpu.visible) {
     const r = clampRect(widgets.jianpu);
-    drawJianpuWidget(ctx, r.x, r.y, r.w, r.h, scale, palette, widgets.jianpu, parsedMidi, songTime, tonicPc, liveState);
+    drawJianpuWidget(ctx, r.x, r.y, r.w, r.h, scale, palette, widgets.jianpu, parsedMidi, songTime, tonicPc, visualShift, liveState);
   }
 }
 
@@ -540,18 +559,19 @@ function drawChordWidget(
   let notesLine = '';
   let isLiveActive = false;
 
-  if (liveState && liveState.heldOriginalMidis.length > 0) {
+  if (liveState && (liveState.heldDisplayMidis.length > 0 || liveState.heldOriginalMidis.length > 0)) {
     isLiveActive = true;
-    const det = detectRichLiveChord(liveState.heldOriginalMidis, tonicPc);
+    const liveMidis =
+      liveState.heldDisplayMidis.length > 0
+        ? liveState.heldDisplayMidis
+        : liveState.heldOriginalMidis;
+    const det = detectRichLiveChord(liveMidis, tonicPc);
     chordText = det.symbol;
     degreeText = det.degreeLabel;
     notesLine = det.noteNames.join(' · ');
   } else if (parsedMidi && parsedMidi.notes.length > 0) {
-    const score = getCachedAnalyzedScore(parsedMidi, tonicPc, 'melody');
-    const barIdx = Math.max(
-      0,
-      Math.min(score.measures.length - 1, Math.floor(Math.max(0, songTime) / Math.max(0.25, score.barDuration)))
-    );
+    const score = getCachedAnalyzedScore(parsedMidi, tonicPc, 'melody', visualShift);
+    const barIdx = findBarIndexAtTime(score, songTime);
     const measure = score.measures[barIdx];
     let slot: AnalyzedChordSlot | null = measure?.chords[0] ?? null;
     if (measure) {
@@ -653,8 +673,8 @@ function drawStaffWidget(
   const clefs: TeachingStaffClefMode = opts.clefs || 'grand';
   const showTreble = clefs === 'grand' || clefs === 'treble';
   const showBass = clefs === 'grand' || clefs === 'bass';
-  const preferFlat = FLAT_TONICS.has(tonicPc);
   const keySigInfo = KEY_SIGNATURE_OPTIONS[tonicPc] ?? KEY_SIGNATURE_OPTIONS[0];
+  const keySigSpec = getKeySignatureSpec(tonicPc);
   const keyHeader = tonicPc === 0 ? 'Key: C' : `Key: ${keySigInfo.shortLabel}`;
 
   // Layout staff coordinates proportionally to widget height
@@ -680,7 +700,7 @@ function drawStaffWidget(
   const yForTrebleStep = (step: number) => trebleBottomY - (step - 2) * stepPx;
   const yForBassStep = (step: number) => bassBottomY - (step - -10) * stepPx;
 
-  // Draw Key header (ref "Key: No Key" / "Key: C")
+  // Draw Key header
   ctx.font = `400 ${headerSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
   ctx.fillStyle = palette.inkSecondary;
   ctx.textAlign = 'left';
@@ -689,11 +709,8 @@ function drawStaffWidget(
 
   // Optional current measure badge at top-right if MIDI is loaded
   if (parsedMidi && (!liveState || liveState.heldOriginalMidis.length === 0)) {
-    const score = getCachedAnalyzedScore(parsedMidi, tonicPc, 'melody');
-    const barIdx = Math.max(
-      0,
-      Math.min(score.measures.length - 1, Math.floor(Math.max(0, songTime) / Math.max(0.25, score.barDuration)))
-    );
+    const score = getCachedAnalyzedScore(parsedMidi, tonicPc, 'melody', visualShift);
+    const barIdx = findBarIndexAtTime(score, songTime);
     ctx.font = `500 ${(headerSize * 0.78).toFixed(1)}px "JetBrains Mono", monospace`;
     ctx.fillStyle = palette.inkMuted;
     ctx.textAlign = 'right';
@@ -746,22 +763,19 @@ function drawStaffWidget(
     ctx.fillText('𝄢', clefX + stepPx * 0.2, yForBassStep(-5.5));
   }
 
-  // Draw Key Signature Accidentals
-  const keyAcc = KEY_ACCIDENTAL_COUNTS[tonicPc] ?? { type: '', count: 0 };
+  // Draw Key Signature Accidentals using exact standard diatonic steps
   const accStartX = clefX + stepPx * 6.8;
   const accSpacing = stepPx * 1.5;
-  if (keyAcc.type && keyAcc.count > 0) {
-    const sym = keyAcc.type === '#' ? '♯' : '♭';
+  if (keySigSpec.sigCount > 0) {
+    const sym = keySigSpec.sigType === 'sharp' ? '♯' : '♭';
     ctx.font = `600 ${(stepPx * 3.1).toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
     ctx.fillStyle = palette.inkSecondary;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const trebleSteps = keyAcc.type === '#' ? SHARP_KEY_TREBLE_STEPS : FLAT_KEY_TREBLE_STEPS;
-    const bassSteps = keyAcc.type === '#' ? SHARP_KEY_BASS_STEPS : FLAT_KEY_BASS_STEPS;
-    for (let i = 0; i < keyAcc.count; i++) {
+    for (let i = 0; i < keySigSpec.sigCount; i++) {
       const ax = accStartX + i * accSpacing;
-      if (showTreble) ctx.fillText(sym, ax, yForTrebleStep(trebleSteps[i]));
-      if (showBass) ctx.fillText(sym, ax, yForBassStep(bassSteps[i]));
+      if (showTreble) ctx.fillText(sym, ax, yForTrebleStep(keySigSpec.trebleSigSteps[i]));
+      if (showBass) ctx.fillText(sym, ax, yForBassStep(keySigSpec.bassSigSteps[i]));
     }
   }
 
@@ -778,12 +792,12 @@ function drawStaffWidget(
     return;
   }
 
-  // Separate into Treble and Bass note lists with 2nd-interval stagger calculation
+  // Separate into Treble and Bass note lists with key-signature-aware accidentals & 2nd-interval stagger
   interface StaffPlottedNote {
     midi: number;
     clef: 'treble' | 'bass';
     step: number;
-    accidental: '' | '#' | 'b';
+    accidental: '' | '#' | 'b' | 'n';
     letter: string;
     ny: number;
     staggerCol: 0 | 1;
@@ -793,7 +807,7 @@ function drawStaffWidget(
   const bassNotes: StaffPlottedNote[] = [];
 
   for (const m of rawActiveMidis.sort((a, b) => a - b)) {
-    const info = midiToStaffNote(m, preferFlat);
+    const info = midiToKeySigStaffNote(m, tonicPc);
     const useTreble = clefs === 'treble' || (clefs === 'grand' && m >= 60);
     if (useTreble && !showTreble) continue;
     if (!useTreble && !showBass) continue;
@@ -804,7 +818,7 @@ function drawStaffWidget(
       midi: m,
       clef,
       step: info.diatonicStep,
-      accidental: info.accidental,
+      accidental: info.inlineAccidental,
       letter,
       ny,
       staggerCol: 0,
@@ -828,7 +842,7 @@ function drawStaffWidget(
   const rx = Math.max(4.5 * scale, stepPx * 1.48);
   const ry = Math.max(3.2 * scale, stepPx * 0.96);
   const noteAnchorX = Math.max(
-    accStartX + keyAcc.count * accSpacing + stepPx * 6,
+    accStartX + keySigSpec.sigCount * accSpacing + stepPx * 6,
     staffStartX + (staffEndX - staffStartX) * 0.68
   );
 
@@ -858,16 +872,17 @@ function drawStaffWidget(
         }
       }
 
-      // Accidental in front of notehead
-      if (item.accidental) {
+      // Key-signature-aware Accidental (♯ / ♭ / ♮) in front of notehead
+      const accGlyph = formatAccidentalGlyph(item.accidental);
+      if (accGlyph) {
         ctx.font = `700 ${(stepPx * 2.8).toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
         ctx.fillStyle = palette.accent;
         ctx.textAlign = 'right';
         ctx.textBaseline = 'middle';
-        ctx.fillText(item.accidental === '#' ? '♯' : '♭', nx - rx * 1.25 - item.staggerCol * rx * 0.2, ny);
+        ctx.fillText(accGlyph, nx - rx * 1.25 - item.staggerCol * rx * 0.2, ny);
       }
 
-      // Whole-note oval (clean hollow notehead matching ref image)
+      // Whole-note oval
       ctx.save();
       ctx.translate(nx, ny);
       ctx.rotate(-0.22);
@@ -876,14 +891,13 @@ function drawStaffWidget(
       ctx.strokeStyle = palette.inkPrimary;
       ctx.lineWidth = Math.max(1.8, stepPx * 0.42);
       ctx.stroke();
-      // Subtle inner accent highlight ring
       ctx.beginPath();
       ctx.ellipse(0, 0, rx * 0.62, ry * 0.56, 0, 0, Math.PI * 2);
       ctx.fillStyle = config.backgroundColor;
       ctx.fill();
       ctx.restore();
 
-      // Left-margin note letter column (ref C B E D / G C)
+      // Left-margin note letter column
       if (showLeftNames && leftNameColW > 12) {
         const labelSize = Math.max(9.5 * scale, Math.min(16 * scale, stepPx * 2.45));
         ctx.font = `600 ${labelSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
@@ -1222,6 +1236,7 @@ function drawJianpuWidget(
   parsedMidi: ParsedMidi | null,
   songTime: number,
   tonicPc: number,
+  visualShift: number,
   liveState?: LiveTeachingCanvasState | null
 ): void {
   ctx.save();
@@ -1252,13 +1267,10 @@ function drawJianpuWidget(
     activeCursorTime = liveState.currentTimeInBeatTimeline;
     beatsPerBar = liveState.beatsPerBar;
   } else if (parsedMidi && parsedMidi.notes.length > 0) {
-    const score = getCachedAnalyzedScore(parsedMidi, tonicPc, resolvedVoice);
+    const score = getCachedAnalyzedScore(parsedMidi, tonicPc, resolvedVoice, visualShift);
     measures = score.measures;
     beatsPerBar = score.beatsPerBar;
-    activeBarIdx = Math.max(
-      0,
-      Math.min(measures.length - 1, Math.floor(Math.max(0, songTime) / Math.max(0.25, score.barDuration)))
-    );
+    activeBarIdx = findBarIndexAtTime(score, songTime);
     isFinalScoreEnd = true;
   }
 

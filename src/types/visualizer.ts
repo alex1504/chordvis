@@ -19,6 +19,9 @@ export type VisualizerLayoutMode =
   | 'vortex'
   | 'ribbon'
   | 'laser'
+  | 'stainedglass'
+  | 'inkwash'
+  | 'helix'
   | 'teaching';
 
 export type ParticleShape = 'glow' | 'star' | 'shard' | 'petal' | 'ring';
@@ -46,6 +49,12 @@ export interface MidiControlEvent {
   value: number; // 0..1
 }
 
+export interface MidiTempoSegment {
+  tick: number;
+  startSec: number;
+  usPerQuarter: number;
+}
+
 export interface ParsedMidi {
   name: string;
   duration: number;
@@ -56,6 +65,8 @@ export interface ParsedMidi {
   tracks: number;
   minNote: number;
   maxNote: number;
+  ticksPerQuarter?: number;
+  tempoMap?: MidiTempoSegment[];
 }
 
 export interface StageWidgetBox {
@@ -320,6 +331,7 @@ export interface TeachingScoreConfig {
   moveMode: 'dock' | 'free';
   moduleOrder: TeachingModuleId[];
   freePositions: Record<TeachingModuleId, { x: number; y: number }>;
+  freeSizes?: Partial<Record<TeachingModuleId, { width: number; height: number }>>;
   showChord: boolean;
   showStaff: boolean;
   showTaiwan: boolean;

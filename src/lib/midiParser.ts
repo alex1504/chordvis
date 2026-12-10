@@ -372,5 +372,11 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
     tracks: Math.max(1, distinctTracks.size),
     minNote,
     maxNote,
+    ticksPerQuarter,
+    tempoMap: cleanTempos.map((seg) => ({
+      tick: seg.tick,
+      startSec: seg.startSec,
+      usPerQuarter: seg.usPerQuarter,
+    })),
   };
 }

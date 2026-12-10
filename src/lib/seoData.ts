@@ -175,7 +175,7 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
     en: {
       title: 'Chordvis — Free MIDI Piano Visualizer & 4K MP4 Studio',
       description:
-        'Turn any MIDI file into a 4K 60fps piano particle waterfall or teaching video in your browser. 21 visual styles, USB MIDI chords/staff/Jianpu & wait-mode practice.',
+        'Turn any MIDI file into a 4K 60fps piano particle waterfall or teaching video in your browser. 24 visual styles, USB MIDI chords/staff/Jianpu & wait-mode practice.',
       keywords:
         'MIDI piano visualizer,online piano waterfall,MIDI to 4K MP4,Synthesia alternative online,piano tutorial video maker,USB MIDI chord detector,grand staff Jianpu visualizer,piano sight reading app,Chordvis',
       breadcrumbName: 'Home',
@@ -183,9 +183,9 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
         'Chordvis MIDI Piano Visualizer with glowing dual-hand falling notes, golden and cyan light particles, grand staff lines, and an illuminated piano keyboard',
       h1: 'Chordvis — Browser-Based MIDI Piano Visualizer, Live Teaching Studio & 4K MP4 Exporter',
       summary:
-        'Create cinematic piano particle waterfalls and crystal-clear teaching videos directly in your browser. Chordvis runs 100% client-side with 21 visual engines, 65 presets, USB MIDI real-time chord/staff/Jianpu overlays, wait-mode practice, and WebCodecs 4K 60fps MP4 export.',
+        'Create cinematic piano particle waterfalls and crystal-clear teaching videos directly in your browser. Chordvis runs 100% client-side with 24 visual engines, 74 presets, USB MIDI real-time chord/staff/Jianpu overlays, wait-mode practice, and WebCodecs 4K 60fps MP4 export.',
       highlights: [
-        '21 visual engines & 65 presets: Waterfall, Pure Teaching Mode, Aurora, Constellation, Mirror, Fireworks & Laser Stage',
+        '24 visual engines & 74 presets: Waterfall, Stained Glass, Ink Wash, Harmonic Helix, Pure Teaching Mode, Aurora & Fireworks',
         'Local 4K 60fps MP4 rendering via WebCodecs with synchronized Web Audio or custom audio track',
         'USB MIDI live performance with instant chord recognition, grand staff & Jianpu numbered notation',
         'Wait-mode song practice, left/right hand separation, A-B looping & adaptive sight-reading drills',
@@ -194,7 +194,7 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
         {
           question: 'How do I turn a MIDI file into a 4K 60fps piano waterfall MP4 video online?',
           answer:
-            'Import any .mid file in Chordvis, pick from 21 particle or pure-teaching visual engines, customize dual-hand colors, key labels, and chord/staff/Jianpu overlays, then export up to 4K 60fps MP4 locally in your browser using WebCodecs—no installation or server upload required.',
+            'Import any .mid file in Chordvis, pick from 24 particle or pure-teaching visual engines, customize dual-hand colors, key labels, and chord/staff/Jianpu overlays, then export up to 4K 60fps MP4 locally in your browser using WebCodecs—no installation or server upload required.',
         },
         {
           question: 'Are my MIDI files uploaded to a server?',
@@ -216,7 +216,7 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
     cn: {
       title: 'Chordvis — 在线 MIDI 钢琴可视化与 4K MP4 视频工作室',
       description:
-        '免费纯前端 MIDI 钢琴瀑布流可视化与互动教学平台，内置 21 种粒子与纯净教学风格，支持 USB MIDI 实时和弦五线谱简谱、跟弹练琴与 4K 60fps MP4 导出。',
+        '免费纯前端 MIDI 钢琴瀑布流可视化与互动教学平台，内置 24 种粒子与纯净教学风格，支持 USB MIDI 实时和弦五线谱简谱、跟弹练琴与 4K 60fps MP4 导出。',
       keywords:
         'MIDI 钢琴可视化,钢琴瀑布流,在线 MIDI 转 MP4,4K 钢琴视频制作,钢琴教学视频工具,USB MIDI 实时和弦识别,五线谱简谱同步,钢琴跟弹练琴,视奏训练,Chordvis',
       breadcrumbName: '首页',
@@ -224,9 +224,9 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
         'Chordvis MIDI 钢琴粒子可视化工作室界面：暗黑舞台背景、金蓝双色瀑布流光效粒子、五线谱与底部发光钢琴键盘',
       h1: 'Chordvis — 纯前端 MIDI 钢琴粒子可视化、实时教学与 4K MP4 视频工作室',
       summary:
-        '无需安装软件、无需上传服务器，在浏览器本地即可将任意 MIDI 乐谱渲染为炫酷粒子瀑布流或专业钢琴教学视频。内置 21 大视觉引擎与 65 套风格预设，支持 USB MIDI 实时和弦/五线谱/简谱、等待模式跟弹练琴与最高 4K 60fps MP4 本地导出。',
+        '无需安装软件、无需上传服务器，在浏览器本地即可将任意 MIDI 乐谱渲染为炫酷粒子瀑布流或专业钢琴教学视频。内置 24 大视觉引擎与 74 套风格预设，支持 USB MIDI 实时和弦/五线谱/简谱、等待模式跟弹练琴与最高 4K 60fps MP4 本地导出。',
       highlights: [
-        '21 种粒子与教学视觉引擎、65 套精选风格，支持左右手双色、琴键音名缩放与高度自由调节',
+        '24 种粒子与教学视觉引擎、74 套精选风格，涵盖圣殿花窗、水墨丹青、音律双螺旋与纯净教学模式',
         '基于 WebCodecs 纯前端本地渲染最高 4K 60fps 高清 MP4，支持内置钢琴音色或绑定外部原声音频',
         '直连 USB MIDI 电钢琴实时演奏，同步识别和弦名称、五线谱与简谱，并可一键录制成 MIDI 工程',
         '内置等待模式跟弹、左右手拆分、A-B 降速循环，以及音程、和弦、调号与五线谱薄弱项视奏训练',
@@ -258,16 +258,16 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
 
   'preset-gallery': {
     en: {
-      title: '21 MIDI Piano Visualizer Presets & Particle Styles | Chordvis',
+      title: '24 MIDI Piano Visualizer Presets & Particle Styles | Chordvis',
       description:
-        'Browse 21 visual engines and 65 piano visualizer styles—Waterfall, Pure Teaching Mode, Aurora, Constellation & Laser Stage—with live preview and 4K MP4 export.',
+        'Browse 24 visual engines and 74 piano visualizer styles—Stained Glass, Ink Wash, Harmonic Helix, Waterfall, Pure Teaching Mode & Aurora—with live preview and 4K MP4 export.',
       keywords:
         'MIDI visualizer presets,piano waterfall styles,piano particle effects,Synthesia visual templates,pure teaching piano overlay,Chordvis presets',
       breadcrumbName: 'Presets',
-      ogImageAlt: 'Chordvis 21 MIDI piano visualizer preset families and particle styles gallery',
-      h1: '21 MIDI Piano Visualizer Engines & 65 Curated Visual Styles',
+      ogImageAlt: 'Chordvis 24 MIDI piano visualizer preset families and particle styles gallery',
+      h1: '24 MIDI Piano Visualizer Engines & 74 Curated Visual Styles',
       summary:
-        'Preview every Chordvis visual family—from clean grand-staff & Jianpu teaching layouts to luminous waterfall particles, orbital constellations, aurora waves, and laser stages—and launch any style in one click.',
+        'Preview every Chordvis visual family—from Stained Glass, Ink Wash, and Harmonic Helix to clean grand-staff & Jianpu teaching layouts and luminous waterfall particles—and launch any style in one click.',
       highlights: [
         'Teaching-first presets with crisp keyboard geometry, chord cards, grand staff & Jianpu overlays',
         'Stage & cosmic particle styles with customizable glow, shockwaves, gravity, and dual-hand palettes',
@@ -282,18 +282,18 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
       ],
     },
     cn: {
-      title: '21 种 MIDI 钢琴粒子与纯净教学视觉预设库 | Chordvis',
+      title: '24 种 MIDI 钢琴粒子与纯净教学视觉预设库 | Chordvis',
       description:
-        '浏览 Chordvis 21 大视觉引擎与 65 套钢琴可视化预设：瀑布流、纯净教学、极光粒子、星轨、焰火与激光舞台，支持在线试听与一键导出 4K MP4。',
+        '浏览 Chordvis 24 大视觉引擎与 74 套钢琴可视化预设：圣殿花窗、水墨丹青、音律双螺旋、瀑布流、纯净教学与极光粒子，支持在线试听与一键导出 4K MP4。',
       keywords:
         'MIDI 视觉预设,钢琴瀑布流模板,钢琴粒子特效,纯净教学钢琴皮肤,钢琴视频风格库,Chordvis 预设',
       breadcrumbName: '预设画廊',
-      ogImageAlt: 'Chordvis 21 种 MIDI 钢琴粒子与纯净教学视觉预设风格画廊',
-      h1: '21 大 MIDI 钢琴视觉引擎与 65 套精选风格预设库',
+      ogImageAlt: 'Chordvis 24 种 MIDI 钢琴粒子与纯净教学视觉预设风格画廊',
+      h1: '24 大 MIDI 钢琴视觉引擎与 74 套精选风格预设库',
       summary:
         '按教学、舞台、氛围、星际四大分类快速浏览并实时试听 Chordvis 全部视觉家族，支持一键套用创建作品或导入导出 JSON 自定义预设。',
       highlights: [
-        '覆盖纯净教学、经典瀑布流、极光、镜像、星轨、激光舞台等 21 种实时 Canvas 渲染引擎',
+        '覆盖圣殿花窗、水墨丹青、音律双螺旋、纯净教学、经典瀑布流、极光、星轨等 24 种实时 Canvas 渲染引擎',
         '每个家族内置多套调色变体，支持实时预览与 JSON 预设导入导出分享',
         '全部预设均与 4K 60fps MP4 导出管线完全同步，所见即所得',
       ],
@@ -342,7 +342,7 @@ export const SEO_ROUTE_COPY: Record<PublicSeoView, Record<SeoLocale, SeoRouteCop
       ogImageAlt: 'Chordvis USB MIDI 电钢琴实时演奏与和弦五线谱识别界面',
       h1: 'USB MIDI 电钢琴实时演奏、和弦识别与五线谱简谱同步',
       summary:
-        '接入 USB MIDI 键盘或电钢琴，即可在浏览器中实时驱动 21 种粒子与教学舞台，同步识别当前和弦、音级、五线谱与简谱，并可将演奏一键录制成 MIDI 工程继续调参导出视频。',
+        '接入 USB MIDI 键盘或电钢琴，即可在浏览器中实时驱动 24 种粒子与教学舞台，同步识别当前和弦、音级、五线谱与简谱，并可将演奏一键录制成 MIDI 工程继续调参导出视频。',
       highlights: [
         '原生 Web MIDI 自动识别设备，完整支持力度响应与延音踏板（CC64）',
         '实时和弦名、级数、大谱表五线谱与简谱同步显示，适合直播与钢琴教学演示',

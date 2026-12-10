@@ -35,6 +35,158 @@ export function midiToStaffNote(midi: number, preferFlat = false): StaffNoteInfo
   };
 }
 
+export interface KeySignatureSpec {
+  tonicPc: number;
+  label: string;
+  preferFlat: boolean;
+  sigType: 'none' | 'sharp' | 'flat';
+  sigCount: number;
+  letterAlterations: number[];
+  trebleSigSteps: number[];
+  bassSigSteps: number[];
+  scalePcs: number[];
+}
+
+const TREBLE_SHARP_STEPS = [10, 7, 11, 8, 5, 9, 6]; // F5, C5, G5, D5, A4, E5, B4
+const BASS_SHARP_STEPS = [-4, -7, -3, -6, -9, -5, -8]; // F3, C3, G3, D3, A2, E3, B2
+const SHARP_LETTER_ORDER = [3, 0, 4, 1, 5, 2, 6]; // F, C, G, D, A, E, B
+
+const TREBLE_FLAT_STEPS = [6, 9, 5, 8, 4, 7, 3]; // B4, E5, A4, D5, G4, C5, F4
+const BASS_FLAT_STEPS = [-8, -5, -9, -6, -10, -7, -11]; // B2, E3, A2, D3, G2, C3, F2
+const FLAT_LETTER_ORDER = [6, 2, 5, 1, 4, 0, 3]; // B, E, A, D, G, C, F
+
+const KEY_SIG_COUNTS: Record<number, { type: 'none' | 'sharp' | 'flat'; count: number }> = {
+  0: { type: 'none', count: 0 }, // C
+  1: { type: 'flat', count: 5 }, // Db
+  2: { type: 'sharp', count: 2 }, // D
+  3: { type: 'flat', count: 3 }, // Eb
+  4: { type: 'sharp', count: 4 }, // E
+  5: { type: 'flat', count: 1 }, // F
+  6: { type: 'flat', count: 6 }, // Gb
+  7: { type: 'sharp', count: 1 }, // G
+  8: { type: 'flat', count: 4 }, // Ab
+  9: { type: 'sharp', count: 3 }, // A
+  10: { type: 'flat', count: 2 }, // Bb
+  11: { type: 'sharp', count: 5 }, // B
+};
+
+const MAJOR_SCALE_INTERVALS = [0, 2, 4, 5, 7, 9, 11];
+const NATURAL_LETTER_PC = [0, 2, 4, 5, 7, 9, 11];
+
+export function getKeySignatureSpec(tonicPc: number): KeySignatureSpec {
+  const pc = ((tonicPc % 12) + 12) % 12;
+  const cfg = KEY_SIG_COUNTS[pc] ?? { type: 'none', count: 0 };
+  const letterAlterations = [0, 0, 0, 0, 0, 0, 0];
+
+  if (cfg.type === 'sharp') {
+    for (let i = 0; i < cfg.count; i++) {
+      letterAlterations[SHARP_LETTER_ORDER[i]] = 1;
+    }
+  } else if (cfg.type === 'flat') {
+    for (let i = 0; i < cfg.count; i++) {
+      letterAlterations[FLAT_LETTER_ORDER[i]] = -1;
+    }
+  }
+
+  const trebleSigSteps =
+    cfg.type === 'sharp'
+      ? TREBLE_SHARP_STEPS.slice(0, cfg.count)
+      : cfg.type === 'flat'
+      ? TREBLE_FLAT_STEPS.slice(0, cfg.count)
+      : [];
+  const bassSigSteps =
+    cfg.type === 'sharp'
+      ? BASS_SHARP_STEPS.slice(0, cfg.count)
+      : cfg.type === 'flat'
+      ? BASS_FLAT_STEPS.slice(0, cfg.count)
+      : [];
+
+  return {
+    tonicPc: pc,
+    label: `${pc}`,
+    preferFlat: cfg.type === 'flat',
+    sigType: cfg.type,
+    sigCount: cfg.count,
+    letterAlterations,
+    trebleSigSteps,
+    bassSigSteps,
+    scalePcs: MAJOR_SCALE_INTERVALS.map((iv) => (pc + iv) % 12),
+  };
+}
+
+export interface KeySigStaffNote {
+  midi: number;
+  diatonicStep: number; // 0 = C4
+  inlineAccidental: '' | '#' | 'b' | 'n'; // accidental drawn next to notehead relative to key sig
+  noteName: string;
+}
+
+export function midiToKeySigStaffNote(midi: number, keyTonicPc = 0): KeySigStaffNote {
+  const clamped = Math.max(21, Math.min(108, Math.round(midi)));
+  const pc = ((clamped % 12) + 12) % 12;
+  const spec = getKeySignatureSpec(keyTonicPc);
+  const preferFlat = spec.preferFlat;
+  const names = preferFlat ? FLAT_NAMES : SHARP_NAMES;
+  const baseOctave = Math.floor(clamped / 12) - 1;
+  const noteName = `${names[pc]}${baseOctave}`;
+
+  let chosenLetter = -1;
+  let octaveAdjust = 0;
+  for (let letter = 0; letter < 7; letter++) {
+    const keyPc = (NATURAL_LETTER_PC[letter] + spec.letterAlterations[letter] + 12) % 12;
+    if (keyPc === pc) {
+      chosenLetter = letter;
+      if (letter === 0 && spec.letterAlterations[letter] === -1 && pc === 11) {
+        octaveAdjust = 1;
+      } else if (letter === 6 && spec.letterAlterations[letter] === 1 && pc === 0) {
+        octaveAdjust = -1;
+      }
+      break;
+    }
+  }
+
+  if (chosenLetter >= 0) {
+    const octave = baseOctave + octaveAdjust;
+    const diatonicStep = (octave - 4) * 7 + chosenLetter;
+    return {
+      midi: clamped,
+      diatonicStep,
+      inlineAccidental: '',
+      noteName,
+    };
+  }
+
+  const stepOffset = preferFlat
+    ? FLAT_DIATONIC_STEP_IN_OCTAVE[pc]
+    : SHARP_DIATONIC_STEP_IN_OCTAVE[pc];
+  const naturalPc = NATURAL_LETTER_PC[stepOffset];
+  const targetAlt =
+    pc === naturalPc ? 0 : (pc - naturalPc + 12) % 12 === 1 ? 1 : -1;
+  const keySigAlt = spec.letterAlterations[stepOffset];
+
+  let inlineAccidental: '' | '#' | 'b' | 'n' = '';
+  if (targetAlt !== keySigAlt) {
+    if (targetAlt === 0) inlineAccidental = 'n';
+    else if (targetAlt === 1) inlineAccidental = '#';
+    else inlineAccidental = 'b';
+  }
+
+  const diatonicStep = (baseOctave - 4) * 7 + stepOffset;
+  return {
+    midi: clamped,
+    diatonicStep,
+    inlineAccidental,
+    noteName,
+  };
+}
+
+export function formatAccidentalGlyph(acc: '' | '#' | 'b' | 'n'): string {
+  if (acc === '#') return '♯';
+  if (acc === 'b') return '♭';
+  if (acc === 'n') return '♮';
+  return '';
+}
+
 export interface TaiwanJianpuPitch {
   digit: '1' | '2' | '3' | '4' | '5' | '6' | '7';
   accidental: '' | '#' | 'b';
@@ -498,12 +650,89 @@ function buildBarTokensFromVoice(params: {
   return tokens;
 }
 
+export function findBarIndexAtTime(score: AnalyzedMeasureScore, songTime: number): number {
+  const measures = score.measures;
+  if (measures.length === 0) return 0;
+  const t = Math.max(0, songTime);
+  if (t < measures[0].endTime) return 0;
+  const lastIdx = measures.length - 1;
+  if (t >= measures[lastIdx].startTime) return lastIdx;
+
+  let lo = 0;
+  let hi = lastIdx;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const m = measures[mid];
+    if (t < m.startTime) {
+      hi = mid - 1;
+    } else if (t >= m.endTime) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return Math.max(0, Math.min(lastIdx, lo));
+}
+
+function buildBarBoundaryTimes(
+  parsedMidi: ParsedMidi,
+  beatsPerBar: number,
+  beatUnit: number,
+  fallbackBarDuration: number
+): number[] {
+  const tempoMap = parsedMidi.tempoMap;
+  const tpq = parsedMidi.ticksPerQuarter;
+
+  if (!tempoMap || tempoMap.length <= 1 || !tpq || tpq <= 0) {
+    const totalBars = Math.max(4, Math.ceil(parsedMidi.duration / fallbackBarDuration));
+    const boundaries: number[] = [];
+    for (let b = 0; b <= totalBars; b++) {
+      boundaries.push(b * fallbackBarDuration);
+    }
+    return boundaries;
+  }
+
+  const ticksPerBeat = tpq * (4 / Math.max(1, beatUnit));
+  const ticksPerBar = ticksPerBeat * beatsPerBar;
+
+  const tickToSec = (tick: number): number => {
+    let low = 0;
+    let high = tempoMap.length - 1;
+    let idx = 0;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (tempoMap[mid].tick <= tick) {
+        idx = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    const seg = tempoMap[idx];
+    return seg.startSec + ((tick - seg.tick) / tpq) * (seg.usPerQuarter / 1_000_000);
+  };
+
+  const boundaries: number[] = [0];
+  let barIdx = 0;
+  const maxBarsGuard = 4000;
+  while (barIdx < maxBarsGuard) {
+    barIdx++;
+    const nextSec = tickToSec(barIdx * ticksPerBar);
+    boundaries.push(nextSec);
+    if (barIdx >= 4 && nextSec >= parsedMidi.duration) {
+      break;
+    }
+  }
+  return boundaries;
+}
+
 export function analyzeMidiMeasureScore(
   parsedMidi: ParsedMidi,
   tonicPc: number,
   options?: {
     chordGranularity?: 'bar' | 'half-bar';
     taiwanVoice?: TeachingTaiwanVoice;
+    semitoneShift?: number;
   }
 ): AnalyzedMeasureScore {
   const bpm = Math.max(30, Math.min(260, parsedMidi.bpm || 120));
@@ -511,12 +740,22 @@ export function analyzeMidiMeasureScore(
   const beatUnit = parsedMidi.timeSignature?.[1] || 4;
   const beatDuration = (60 / bpm) * (4 / beatUnit);
   const barDuration = beatDuration * beatsPerBar;
+  const semitoneShift = Math.round(options?.semitoneShift ?? 0);
 
-  const totalBars = Math.max(4, Math.ceil(parsedMidi.duration / barDuration));
+  const boundaries = buildBarBoundaryTimes(parsedMidi, beatsPerBar, beatUnit, barDuration);
+  const totalBars = Math.max(1, boundaries.length - 1);
   const granularity = options?.chordGranularity ?? 'bar';
 
   const measures: AnalyzedMeasure[] = [];
-  const notes = parsedMidi.notes;
+  const rawNotes = parsedMidi.notes;
+  const notes: MidiNote[] =
+    semitoneShift === 0
+      ? rawNotes
+      : rawNotes.map((n) => ({
+          ...n,
+          midi: Math.max(21, Math.min(108, n.midi + semitoneShift)),
+        }));
+
   let maxNoteDur = 0;
   let hasRightHand = false;
   let hasLeftHand = false;
@@ -529,8 +768,11 @@ export function analyzeMidiMeasureScore(
   let scanCursor = 0;
 
   for (let b = 0; b < totalBars; b++) {
-    const barStart = b * barDuration;
-    const barEnd = (b + 1) * barDuration;
+    const barStart = boundaries[b];
+    const barEnd = boundaries[b + 1];
+    const localBarDur = Math.max(0.2, barEnd - barStart);
+    const localBeatDur = localBarDur / beatsPerBar;
+
     const earliestStart = barStart - maxNoteDur - 0.05;
     while (scanCursor < notes.length && notes[scanCursor].time < earliestStart) {
       scanCursor++;
@@ -553,7 +795,7 @@ export function analyzeMidiMeasureScore(
     const chords: AnalyzedChordSlot[] = [];
     if (granularity === 'half-bar' && beatsPerBar >= 4) {
       const halfBeat = beatsPerBar / 2;
-      const midTime = barStart + halfBeat * beatDuration;
+      const midTime = barStart + halfBeat * localBeatDur;
       const first = analyzeWindowChord(overlapping, barStart, midTime, tonicPc);
       const second = analyzeWindowChord(overlapping, midTime, barEnd, tonicPc);
       chords.push({
@@ -588,7 +830,7 @@ export function analyzeMidiMeasureScore(
       barIndex: b,
       barStart,
       barEnd,
-      beatDuration,
+      beatDuration: localBeatDur,
       beatsPerBar,
       tonicPc,
       chords,
@@ -601,7 +843,7 @@ export function analyzeMidiMeasureScore(
       barIndex: b,
       barStart,
       barEnd,
-      beatDuration,
+      beatDuration: localBeatDur,
       beatsPerBar,
       tonicPc,
       preferHighest: false,

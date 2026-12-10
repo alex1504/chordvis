@@ -208,8 +208,15 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const customAudioInputRef = useRef<HTMLInputElement | null>(null);
   const replaceMidiInputRef = useRef<HTMLInputElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const stageOuterRef = useRef<HTMLDivElement | null>(null);
+  const [stageOuterBounds, setStageOuterBounds] = useState<{ w: number; h: number }>({
+    w: 0,
+    h: 0,
+  });
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const saveTimeoutRef = useRef<number | null>(null);
+  const isWidgetInteractingRef = useRef(false);
+  const widgetInteractionStartSnapRef = useRef<VisualizerConfig | null>(null);
   const projectRef = useRef(project);
   projectRef.current = project;
   const configRef = useRef(config);
@@ -354,6 +361,29 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     return () => window.removeEventListener('mousedown', handleOutside);
   }, [isMoreMenuOpen]);
 
+  // Measure outer stage frame via rAF-deferred ResizeObserver so locked 16:9 / 9:16 / 1:1 boxes never stretch
+  useEffect(() => {
+    const el = stageOuterRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const syncBounds = () => {
+      rafId = 0;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setStageOuterBounds((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    syncBounds();
+    const ro = new ResizeObserver(() => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(syncBounds);
+    });
+    ro.observe(el);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, []);
+
   // Capture an initial lightweight cover thumbnail if this project doesn't have one yet
   useEffect(() => {
     if (project.thumbnailDataUrl) return;
@@ -413,6 +443,14 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     (updater: (prev: VisualizerConfig) => VisualizerConfig, coalesceKey?: string) => {
       const prev = configRef.current;
       const next = updater(prev);
+
+      // During continuous widget/piano drag, update visual state at 60fps without flooding Undo or IndexedDB
+      if (isWidgetInteractingRef.current) {
+        setConfig(next);
+        configRef.current = next;
+        return;
+      }
+
       const now = Date.now();
       const shouldCoalesce =
         Boolean(coalesceKey) &&
@@ -431,6 +469,23 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     },
     [scheduleSave]
   );
+
+  const handleWidgetInteractionStart = useCallback(() => {
+    isWidgetInteractingRef.current = true;
+    widgetInteractionStartSnapRef.current = structuredClone(configRef.current);
+  }, []);
+
+  const handleWidgetInteractionEnd = useCallback(() => {
+    isWidgetInteractingRef.current = false;
+    const startSnap = widgetInteractionStartSnapRef.current;
+    widgetInteractionStartSnapRef.current = null;
+    if (startSnap) {
+      setUndoStack((stack) => [...stack.slice(-(MAX_UNDO_STEPS - 1)), startSnap]);
+      setRedoStack([]);
+      lastPushMetaRef.current = { time: 0, key: null };
+      scheduleSave(localNameRef.current, configRef.current);
+    }
+  }, [scheduleSave]);
 
   const handleUndo = useCallback(() => {
     setUndoStack((prevUndo) => {
@@ -642,18 +697,32 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     const template = getPresetById(presetId, customPresets);
     setActivePresetTemplateId(template.id);
     priorVisualStateRef.current = null;
-    commitConfigChange((prev) => ({
-      ...structuredClone(template.config),
-      midiOriginalKey: prev.midiOriginalKey ?? 0,
-      fingeringDisplayKey: prev.fingeringDisplayKey ?? 0,
-      fingeringOctaveShift: prev.fingeringOctaveShift ?? 0,
-      keyLabelScale: template.isCustom
-        ? (template.config.keyLabelScale ?? 1)
-        : (prev.keyLabelScale ?? 1),
-      teachingWidgets: template.config.teachingWidgets
+    commitConfigChange((prev) => {
+      const switchingToTeaching = template.config.layoutMode === 'teaching';
+      const leavingTeaching = prev.layoutMode === 'teaching' && !switchingToTeaching;
+      const curW = ensureTeachingWidgets(prev.teachingWidgets);
+      const nextTeachingWidgets: TeachingWidgetsConfig | undefined = switchingToTeaching
+        ? structuredClone(template.config.teachingWidgets ?? cloneDefaultTeachingWidgets(true))
+        : template.config.teachingWidgets
         ? structuredClone(template.config.teachingWidgets)
-        : prev.teachingWidgets,
-    }));
+        : leavingTeaching
+        ? {
+            chord: { ...curW.chord, visible: false },
+            staff: { ...curW.staff, visible: false },
+            jianpu: { ...curW.jianpu, visible: false },
+          }
+        : prev.teachingWidgets;
+      return {
+        ...structuredClone(template.config),
+        midiOriginalKey: prev.midiOriginalKey ?? 0,
+        fingeringDisplayKey: prev.fingeringDisplayKey ?? 0,
+        fingeringOctaveShift: prev.fingeringOctaveShift ?? 0,
+        keyLabelScale: template.isCustom
+          ? (template.config.keyLabelScale ?? 1)
+          : (prev.keyLabelScale ?? 1),
+        teachingWidgets: nextTeachingWidgets,
+      };
+    });
   };
 
   const handleOpenSavePresetModal = () => {
@@ -1036,15 +1105,27 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       ? { startSec: clipStartSec, endSec: clipEndSec }
       : null;
 
-  // Mathematically locked aspect stage wrapper classes so Canvas + Handles match exported aspect ratio 1:1
-  const stageBoxStyle: React.CSSProperties =
-    stageAspectRatio === 'auto'
-      ? { width: '100%', height: '100%' }
-      : stageAspectRatio === '16:9'
-      ? { aspectRatio: '16 / 9', maxWidth: '100%', maxHeight: '100%', width: '100%' }
-      : stageAspectRatio === '9:16'
-      ? { aspectRatio: '9 / 16', maxHeight: '100%', maxWidth: '100%', height: '100%' }
-      : { aspectRatio: '1 / 1', maxHeight: '100%', maxWidth: '100%', height: '100%' };
+  // Mathematically exact aspect-ratio box computed from measured outer stage bounds (never warps on widescreen or sidebar collapse)
+  const stageBoxStyle: React.CSSProperties = (() => {
+    if (stageAspectRatio === 'auto') {
+      return { width: '100%', height: '100%' };
+    }
+    const ratio =
+      stageAspectRatio === '16:9' ? 16 / 9 : stageAspectRatio === '9:16' ? 9 / 16 : 1;
+    if (stageOuterBounds.w > 0 && stageOuterBounds.h > 0) {
+      const fitW = Math.min(stageOuterBounds.w, stageOuterBounds.h * ratio);
+      const fitH = fitW / ratio;
+      return {
+        width: `${Math.max(120, Math.floor(fitW))}px`,
+        height: `${Math.max(120, Math.floor(fitH))}px`,
+      };
+    }
+    return {
+      aspectRatio: stageAspectRatio === '16:9' ? '16 / 9' : stageAspectRatio === '9:16' ? '9 / 16' : '1 / 1',
+      maxWidth: '100%',
+      maxHeight: '100%',
+    };
+  })();
 
   return (
     <div className="min-h-screen lg:h-screen w-full flex flex-col bg-[#08090D] text-zinc-100 lg:overflow-hidden">
@@ -1115,8 +1196,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             </span>
           )}
 
-          {/* Undo / Redo History Controls */}
-          <div className="hidden sm:flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#08090D] p-0.5">
+          {/* Undo / Redo History Controls (accessible on all viewports) */}
+          <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#08090D] p-0.5">
             <button
               type="button"
               disabled={undoStack.length === 0}
@@ -1152,7 +1233,20 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             }}
           />
 
-          {/* Quick Aspect Ratio Switcher */}
+          {/* Compact Aspect Ratio Select for Mobile / Narrow Viewports */}
+          <select
+            value={stageAspectRatio}
+            onChange={(e) => updateConfig('aspectRatio', e.target.value as StageAspectRatio)}
+            aria-label={L('画布画幅比例', 'Stage aspect ratio')}
+            className="md:hidden h-8 px-1.5 rounded-lg bg-[#08090D] border border-white/[0.08] text-[11px] font-mono text-zinc-200 focus:border-[#F2B705] focus:outline-none"
+          >
+            <option value="auto">{L('自适应', 'Auto')}</option>
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="1:1">1:1</option>
+          </select>
+
+          {/* Quick Aspect Ratio Switcher (Desktop) */}
           <div
             className="hidden md:flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08]"
             role="group"
@@ -1354,51 +1448,56 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         {/* Left/Center Canvas Stage + Transport */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
           <div className="relative flex-1 min-h-[340px] sm:min-h-[420px] lg:min-h-0 flex items-center justify-center overflow-hidden p-0 sm:p-2">
-            {/* Aspect-Ratio Locked Stage Box */}
-            <div
-              style={stageBoxStyle}
-              className={`relative overflow-hidden ${
-                stageAspectRatio !== 'auto'
-                  ? 'rounded-lg border border-white/[0.12] shadow-2xl bg-[#08090D]'
-                  : 'w-full h-full'
-              }`}
-            >
-              <VisualizerCanvas
-                parsedMidi={project.parsedMidi}
-                config={config}
-                currentTime={currentTime}
-                isPlaying={isPlaying}
-                speed={speed}
-                uiTimeThrottleMs={80}
-                onAudioSync={handleAudioSync}
-                onTimeUpdate={handleTimeUpdate}
-                onCanvasReady={(el) => {
-                  stageCanvasRef.current = el;
-                }}
-                onEnded={handleEnded}
-              />
+            {/* Inner measurable viewport frame so aspect-ratio math matches exact inner content area */}
+            <div ref={stageOuterRef} className="w-full h-full flex items-center justify-center">
+              {/* Aspect-Ratio Locked Stage Box */}
+              <div
+                style={stageBoxStyle}
+                className={`relative overflow-hidden ${
+                  stageAspectRatio !== 'auto'
+                    ? 'rounded-lg border border-white/[0.12] shadow-2xl bg-[#08090D]'
+                    : 'w-full h-full'
+                }`}
+              >
+                <VisualizerCanvas
+                  parsedMidi={project.parsedMidi}
+                  config={config}
+                  currentTime={currentTime}
+                  isPlaying={isPlaying}
+                  speed={speed}
+                  uiTimeThrottleMs={80}
+                  onAudioSync={handleAudioSync}
+                  onTimeUpdate={handleTimeUpdate}
+                  onCanvasReady={(el) => {
+                    stageCanvasRef.current = el;
+                  }}
+                  onEnded={handleEnded}
+                />
 
-              {/* Interactive Drag & Resize Handles for Canvas-Native Score/Chord Widgets */}
-              <TeachingWidgetHandles
-                config={config}
-                editingEnabled={editingWidgetHandles}
-                onChangeWidgets={handleUpdateWidgets}
-                onChangeKeyboardHeight={(ratio) => updateConfig('keyboardHeightRatio', ratio)}
-              />
+                {/* Interactive Drag & Resize Handles for Canvas-Native Score/Chord Widgets */}
+                <TeachingWidgetHandles
+                  config={config}
+                  editingEnabled={editingWidgetHandles}
+                  onChangeWidgets={handleUpdateWidgets}
+                  onChangeKeyboardHeight={(ratio) => updateConfig('keyboardHeightRatio', ratio)}
+                  onInteractionStart={handleWidgetInteractionStart}
+                  onInteractionEnd={handleWidgetInteractionEnd}
+                />
 
-              {/* Initial paused play overlay hint */}
-              {!isPlaying && currentTime === 0 && (
-                <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-                  <button
-                    type="button"
-                    onClick={togglePlay}
-                    className="pointer-events-auto w-16 h-16 rounded-full bg-[#F2B705] text-[#08090D] flex items-center justify-center shadow-2xl hover:scale-105 transition-transform"
-                    aria-label={L('开始播放预览', 'Start preview playback')}
-                  >
-                    <Play className="w-7 h-7 ml-0.5 fill-current" />
-                  </button>
-                </div>
-              )}
+                {/* Initial paused play overlay hint */}
+                {!isPlaying && currentTime === 0 && (
+                  <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
+                    <button
+                      type="button"
+                      onClick={togglePlay}
+                      className="pointer-events-auto w-16 h-16 rounded-full bg-[#F2B705] text-[#08090D] flex items-center justify-center shadow-2xl hover:scale-105 transition-transform"
+                      aria-label={L('开始播放预览', 'Start preview playback')}
+                    >
+                      <Play className="w-7 h-7 ml-0.5 fill-current" />
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Top-right Quick Teaching Stage & Canvas Widget Controls */}

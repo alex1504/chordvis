@@ -1316,7 +1316,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               >
                 {(
                   [
-                    { view: 'preset-gallery', label: L('21 种视觉预设库', '21 Visual Presets') },
+                    {
+                      view: 'preset-gallery',
+                      label: L(
+                        `${PRESET_FAMILIES.length} 种视觉预设库`,
+                        `${PRESET_FAMILIES.length} Visual Presets`
+                      ),
+                    },
                     { view: 'live-play', label: L('USB MIDI 实时演奏与和弦识别', 'USB MIDI Live Chords') },
                     { view: 'practice', label: L('等待模式跟弹与视奏训练', 'Wait-Mode Practice & Drills') },
                   ] as const

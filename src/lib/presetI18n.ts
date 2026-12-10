@@ -42,6 +42,9 @@ export const LAYOUT_NAMES_EN: Record<VisualizerLayoutMode, string> = {
   prism: 'Prism Matrix',
   fireworks: 'Fireworks',
   vortex: 'Spiral Vortex',
+  stainedglass: 'Stained Glass',
+  inkwash: 'Ink Wash',
+  helix: 'Harmonic Helix',
 };
 
 export const PRESET_CATEGORY_NAMES_EN: Record<PresetCategory, string> = {
@@ -137,6 +140,12 @@ const FAMILY_DESC_EN: Record<string, string> = {
     'Acoustic water surface radiating concentric ripples and liquid light echoes from every struck key.',
   'family-prism':
     'Holographic crystal prism matrix refracting notes into faceted geometric bursts.',
+  'family-stainedglass':
+    'Gothic cathedral lancet arches and a central rose window frame faceted leaded-glass note tiles, sending stained volumetric sunbeams cascading across the keys.',
+  'family-inkwash':
+    'Layered misty Shan-shui ink ridges back calligraphic brush-stroke notes veined with gold leaf, blooming into wet Sumi-e ink halos and rising smoke curls on impact.',
+  'family-helix':
+    'Fullscreen 3D horizontal harmonic DNA double helix where left- and right-hand notes glide along intertwined strands and ignite luminous base-pair resonance bridges.',
 };
 
 const DEMO_TRACK_EN: Record<string, { title: string; composer: string; mood: string }> = {

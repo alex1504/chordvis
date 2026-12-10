@@ -341,9 +341,9 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       );
       syncHeldMidisState();
 
-      // Track live Jianpu timeline
+      // Track live Jianpu timeline using display pitch so Staff, Chord & Jianpu stay aligned
       const liveTime = performance.now() / 1000;
-      liveJianpuRef.current.noteOn(soundedMidi, liveTime);
+      liveJianpuRef.current.noteOn(visualMidi, liveTime);
 
       // Close previous live bar on same visual pitch if any
       const existingBar = activeBarsByMidiRef.current.get(visualMidi);
@@ -394,7 +394,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       syncHeldMidisState();
 
       const liveTime = performance.now() / 1000;
-      liveJianpuRef.current.noteOff(soundedMidi, liveTime);
+      liveJianpuRef.current.noteOff(visualMidi, liveTime);
       const bar = activeBarsByMidiRef.current.get(visualMidi);
       if (bar && bar.endTime === null) {
         bar.endTime = liveTime;
@@ -633,7 +633,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     if (!qwertyEnabled) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat) return;
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -1122,6 +1122,19 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     setSelectedPresetId(p.id);
     setConfig((prev) => {
       const switchingToTeaching = p.config.layoutMode === 'teaching';
+      const leavingTeaching = prev.layoutMode === 'teaching' && !switchingToTeaching;
+      const curW = ensureTeachingWidgets(prev.teachingWidgets);
+      const nextTeachingWidgets: TeachingWidgetsConfig | undefined = switchingToTeaching
+        ? structuredClone(p.config.teachingWidgets ?? cloneDefaultTeachingWidgets(true))
+        : p.config.teachingWidgets
+        ? structuredClone(p.config.teachingWidgets)
+        : leavingTeaching
+        ? {
+            chord: { ...curW.chord, visible: false },
+            staff: { ...curW.staff, visible: false },
+            jianpu: { ...curW.jianpu, visible: false },
+          }
+        : prev.teachingWidgets;
       return {
         ...structuredClone(p.config),
         keyRangeMode: prev.keyRangeMode,
@@ -1133,9 +1146,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
         fingeringDisplayKey: prev.fingeringDisplayKey,
         showNoteBars: switchingToTeaching ? false : (p.config.showNoteBars ?? true),
         particlesEnabled: !switchingToTeaching,
-        teachingWidgets: switchingToTeaching
-          ? structuredClone(p.config.teachingWidgets ?? cloneDefaultTeachingWidgets(true))
-          : prev.teachingWidgets,
+        teachingWidgets: nextTeachingWidgets,
       };
     });
   };

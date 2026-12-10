@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignCenterHorizontal,
+  AlignEndHorizontal,
+  AlignStartHorizontal,
   Eye,
   EyeOff,
   GripVertical,
@@ -13,7 +16,10 @@ import { KEY_SIGNATURE_OPTIONS, getVisualSemitoneShift } from '../lib/presets';
 import {
   analyzeMidiMeasureScore,
   analyzeWindowChord,
-  midiToStaffNote,
+  findBarIndexAtTime,
+  formatAccidentalGlyph,
+  getKeySignatureSpec,
+  midiToKeySigStaffNote,
   midiToTaiwanJianpu,
   TaiwanBarToken,
 } from '../lib/scoreNotation';
@@ -135,6 +141,15 @@ function clampBox(
 }
 
 type FloatingWidgetKey = 'chord' | 'staff' | 'jianpu';
+type ResizeDirection =
+  | 'resize-n'
+  | 'resize-s'
+  | 'resize-e'
+  | 'resize-w'
+  | 'resize-ne'
+  | 'resize-nw'
+  | 'resize-se'
+  | 'resize-sw';
 
 type DragInteraction =
   | {
@@ -146,7 +161,7 @@ type DragInteraction =
     }
   | {
       widget: FloatingWidgetKey;
-      kind: 'resize-se' | 'resize-e' | 'resize-s';
+      kind: ResizeDirection;
       startClientX: number;
       startClientY: number;
       origBox: FloatingBoxGeometry;
@@ -192,8 +207,11 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
     }
   }, [chordBox, staffBox, jianpuBox, staffClefs]);
 
-  // Observe overlay container size so boxes always clamp inside stage bounds
+  const hasAnyVisible = showChord || showStaff || showJianpu;
+
+  // Observe overlay container size whenever any widget is visible so boxes always track real stage bounds (even after sidebar collapse/expand)
   useEffect(() => {
+    if (!hasAnyVisible) return;
     const el = layerRef.current;
     if (!el) return;
     let resizeRafId = 0;
@@ -221,7 +239,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
       if (resizeRafId) cancelAnimationFrame(resizeRafId);
       ro.disconnect();
     };
-  }, []);
+  }, [hasAnyVisible]);
 
   // Re-clamp immediately when widget becomes visible
   useEffect(() => {
@@ -242,11 +260,15 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
     }
   }, [showJianpu, stageSize.width, stageSize.height]);
 
-  // Global window pointer move / up during drag or resize
+  // Global window pointer move / up during drag or 8-direction resize
   useEffect(() => {
     if (!activeInteraction) return;
 
     const handleMove = (e: PointerEvent) => {
+      const liveRect = layerRef.current?.getBoundingClientRect();
+      const boundW = liveRect && liveRect.width > 0 ? Math.round(liveRect.width) : stageSize.width;
+      const boundH = liveRect && liveRect.height > 0 ? Math.round(liveRect.height) : stageSize.height;
+
       const dx = e.clientX - activeInteraction.startClientX;
       const dy = e.clientY - activeInteraction.startClientY;
       const minW =
@@ -263,23 +285,38 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
           : 138;
       const { origBox, kind, widget } = activeInteraction;
 
+      const pad = 8;
       let next: FloatingBoxGeometry = { ...origBox };
       if (kind === 'move') {
         next.x = origBox.x + dx;
         next.y = origBox.y + dy;
       } else {
-        if (kind === 'resize-e' || kind === 'resize-se') {
-          next.width = Math.max(minW, Math.min(stageSize.width - origBox.x - 8, origBox.width + dx));
+        const affectsE = kind === 'resize-e' || kind === 'resize-ne' || kind === 'resize-se';
+        const affectsW = kind === 'resize-w' || kind === 'resize-nw' || kind === 'resize-sw';
+        const affectsS = kind === 'resize-s' || kind === 'resize-se' || kind === 'resize-sw';
+        const affectsN = kind === 'resize-n' || kind === 'resize-ne' || kind === 'resize-nw';
+
+        if (affectsE) {
+          next.width = Math.max(minW, Math.min(boundW - origBox.x - pad, origBox.width + dx));
         }
-        if (kind === 'resize-s' || kind === 'resize-se') {
-          next.height = Math.max(
-            minH,
-            Math.min(stageSize.height - origBox.y - 8, origBox.height + dy)
-          );
+        if (affectsW) {
+          const origRight = origBox.x + origBox.width;
+          const nextX = Math.max(pad, Math.min(origRight - minW, origBox.x + dx));
+          next.x = nextX;
+          next.width = origRight - nextX;
+        }
+        if (affectsS) {
+          next.height = Math.max(minH, Math.min(boundH - origBox.y - pad, origBox.height + dy));
+        }
+        if (affectsN) {
+          const origBottom = origBox.y + origBox.height;
+          const nextY = Math.max(pad, Math.min(origBottom - minH, origBox.y + dy));
+          next.y = nextY;
+          next.height = origBottom - nextY;
         }
       }
 
-      const clamped = clampBox(next, stageSize.width, stageSize.height, minW, minH);
+      const clamped = clampBox(next, boundW, boundH, minW, minH);
       if (widget === 'chord') {
         setChordBox(clamped);
       } else if (widget === 'staff') {
@@ -304,9 +341,9 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
   }, [activeInteraction, stageSize.width, stageSize.height]);
 
   const tonicPc = config.fingeringDisplayKey ?? 0;
-  const preferFlat = FLAT_TONICS.has(tonicPc);
   const visualShift = getVisualSemitoneShift(config);
   const keySigInfo = KEY_SIGNATURE_OPTIONS[tonicPc] ?? KEY_SIGNATURE_OPTIONS[0];
+  const keySigSpec = useMemo(() => getKeySignatureSpec(tonicPc), [tonicPc]);
 
   // Analyze score when MIDI is present & any score overlay is visible
   const score = useMemo(() => {
@@ -314,13 +351,13 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
     return analyzeMidiMeasureScore(parsedMidi, tonicPc, {
       chordGranularity: 'half-bar',
       taiwanVoice: showJianpu ? 'grand' : 'melody',
+      semitoneShift: visualShift,
     });
-  }, [parsedMidi, tonicPc, showChord, showStaff, showJianpu]);
+  }, [parsedMidi, tonicPc, visualShift, showChord, showStaff, showJianpu]);
 
   const currentBarIndex = useMemo(() => {
     if (!score) return 0;
-    const idx = Math.floor(Math.max(0, songTime) / Math.max(0.25, score.barDuration));
-    return Math.max(0, Math.min(score.measures.length - 1, idx));
+    return findBarIndexAtTime(score, songTime);
   }, [score, songTime]);
 
   // Compute chord information for Chord Widget
@@ -598,14 +635,37 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
       }
       return midis.map((m, idx) => {
         const jp = midiToTaiwanJianpu(m, tonicPc);
+        const highDots = jp.octaveDots > 0 ? Math.min(2, jp.octaveDots) : 0;
+        const lowDots = jp.octaveDots < 0 ? Math.min(2, Math.abs(jp.octaveDots)) : 0;
         return (
           <span
             key={`${m}-${idx}`}
-            className={`font-mono font-bold ${isBass ? 'text-sky-300 text-sm' : 'text-[#F2B705] text-base'}`}
+            className={`inline-flex flex-col items-center leading-none font-mono font-bold ${
+              isBass ? 'text-sky-300 text-sm' : 'text-[#F2B705] text-base'
+            }`}
           >
-            {jp.accidental === '#' ? '♯' : jp.accidental === 'b' ? '♭' : ''}
-            {jp.digit}
-            {jp.octaveDots > 0 ? '˙'.repeat(jp.octaveDots) : jp.octaveDots < 0 ? '̣'.repeat(-jp.octaveDots) : ''}
+            {highDots > 0 && (
+              <span className="flex flex-col items-center gap-[1px] mb-0.5">
+                {Array.from({ length: highDots }).map((_, di) => (
+                  <span key={di} className="w-1 h-1 rounded-full bg-current" />
+                ))}
+              </span>
+            )}
+            <span className="inline-flex items-baseline">
+              {jp.accidental && (
+                <span className="text-[10px] mr-[1px] font-sans opacity-90">
+                  {jp.accidental === '#' ? '♯' : '♭'}
+                </span>
+              )}
+              <span>{jp.digit}</span>
+            </span>
+            {lowDots > 0 && (
+              <span className="flex flex-col items-center gap-[1px] mt-0.5">
+                {Array.from({ length: lowDots }).map((_, di) => (
+                  <span key={di} className="w-1 h-1 rounded-full bg-current" />
+                ))}
+              </span>
+            )}
           </span>
         );
       });
@@ -631,9 +691,10 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
     const showBass = staffClefs === 'grand' || staffClefs === 'bass';
     const svgW = Math.max(360, Math.round(staffBox.width * 1.35));
     const svgH = showTreble && showBass ? 168 : 96;
-    const leftPad = 56;
+    const keySigWidth = keySigSpec.sigCount > 0 ? keySigSpec.sigCount * 8.5 + 8 : 0;
+    const leftPad = 56 + keySigWidth;
     const rightPad = 20;
-    const plotW = Math.max(180, svgW - leftPad - rightPad);
+    const plotW = Math.max(160, svgW - leftPad - rightPad);
 
     const stepPx = 4.6;
     const trebleBottomY = 66; // E4 (diatonicStep = 2)
@@ -653,6 +714,44 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
       return ys;
     };
 
+    const renderKeySignatureSvg = () => {
+      if (keySigSpec.sigCount === 0) return null;
+      const sym = keySigSpec.sigType === 'sharp' ? '♯' : '♭';
+      const startX = 48;
+      return (
+        <g>
+          {showTreble &&
+            keySigSpec.trebleSigSteps.map((step, idx) => (
+              <text
+                key={`ks-t-${idx}`}
+                x={startX + idx * 8.5}
+                y={yForTrebleStep(step) + 4}
+                fill="#CBD5E1"
+                fontSize="12"
+                fontWeight="600"
+                textAnchor="middle"
+              >
+                {sym}
+              </text>
+            ))}
+          {showBass &&
+            keySigSpec.bassSigSteps.map((step, idx) => (
+              <text
+                key={`ks-b-${idx}`}
+                x={startX + idx * 8.5}
+                y={yForBassStep(step) + 4}
+                fill="#CBD5E1"
+                fontSize="12"
+                fontWeight="600"
+                textAnchor="middle"
+              >
+                {sym}
+              </text>
+            ))}
+        </g>
+      );
+    };
+
     // Case A: MIDI score mode
     if (score && parsedMidi) {
       const barsToShow = staffBox.width >= 560 ? 3 : 2;
@@ -661,8 +760,9 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
       const winStart = staffMeasures[0]?.startTime ?? 0;
       const winEnd = staffMeasures[staffMeasures.length - 1]?.endTime ?? winStart + score.barDuration;
       const winDur = Math.max(0.5, winEnd - winStart);
+      // Only plot notes whose onset lies within this measure window so held notes from prior bar never overlap clefs
       const notesInWin = parsedMidi.notes.filter(
-        (n) => n.time + n.duration >= winStart && n.time <= winEnd
+        (n) => n.time >= winStart - 0.02 && n.time <= winEnd - 0.01
       );
       const playheadNorm = Math.max(0, Math.min(1, (songTime - winStart) / winDur));
       const playheadX = leftPad + playheadNorm * plotW;
@@ -725,6 +825,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
               𝄢
             </text>
           )}
+          {renderKeySignatureSvg()}
 
           {staffMeasures.map((m, idx) => {
             const bx = leftPad + ((m.startTime - winStart) / winDur) * plotW;
@@ -766,14 +867,15 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
 
           {notesInWin.map((n) => {
             const displayMidi = Math.max(21, Math.min(108, n.midi + visualShift));
-            const info = midiToStaffNote(displayMidi, preferFlat);
+            const info = midiToKeySigStaffNote(displayMidi, tonicPc);
+            const accGlyph = formatAccidentalGlyph(info.inlineAccidental);
             const useTreble =
               staffClefs === 'treble' || (staffClefs === 'grand' && displayMidi >= 60);
             if (useTreble && !showTreble) return null;
             if (!useTreble && !showBass) return null;
             const clef: 'treble' | 'bass' = useTreble ? 'treble' : 'bass';
             const ny = clef === 'treble' ? yForTrebleStep(info.diatonicStep) : yForBassStep(info.diatonicStep);
-            const nx = leftPad + ((n.time - winStart) / winDur) * plotW;
+            const nx = Math.max(leftPad + 6, leftPad + ((n.time - winStart) / winDur) * plotW);
             const isActive = songTime >= n.time - 0.04 && songTime <= n.time + n.duration + 0.04;
             const isPassed = n.time + n.duration < songTime - 0.04;
             const isHalfOrWhole = n.duration >= score.beatDuration * 1.6;
@@ -810,9 +912,9 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
                     strokeWidth="1.3"
                   />
                 )}
-                {info.accidental && (
+                {accGlyph && (
                   <text x={nx - 13} y={ny + 3.5} fill={color} fontSize="11" fontWeight="700">
-                    {info.accidental === '#' ? '♯' : '♭'}
+                    {accGlyph}
                   </text>
                 )}
                 <ellipse
@@ -831,7 +933,8 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
 
           {heldMidis.map((rawMidi) => {
             const displayMidi = Math.max(21, Math.min(108, rawMidi + visualShift));
-            const info = midiToStaffNote(displayMidi, preferFlat);
+            const info = midiToKeySigStaffNote(displayMidi, tonicPc);
+            const accGlyph = formatAccidentalGlyph(info.inlineAccidental);
             const useTreble =
               staffClefs === 'treble' || (staffClefs === 'grand' && displayMidi >= 60);
             if (useTreble && !showTreble) return null;
@@ -853,9 +956,9 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
                     strokeWidth="1.2"
                   />
                 ))}
-                {info.accidental && (
+                {accGlyph && (
                   <text x={playheadX - 14} y={ny + 3.5} fill="#34D399" fontSize="11" fontWeight="700">
-                    {info.accidental === '#' ? '♯' : '♭'}
+                    {accGlyph}
                   </text>
                 )}
                 <ellipse
@@ -939,13 +1042,15 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
             𝄢
           </text>
         )}
+        {renderKeySignatureSvg()}
 
         {/* Recent live note trail scrolling left */}
         {liveRecentNotes.map((ev) => {
           const age = Math.max(0, liveNowSec - ev.time);
           if (age > liveSpanSec) return null;
           const displayMidi = Math.max(21, Math.min(108, ev.midi + visualShift));
-          const info = midiToStaffNote(displayMidi, preferFlat);
+          const info = midiToKeySigStaffNote(displayMidi, tonicPc);
+          const accGlyph = formatAccidentalGlyph(info.inlineAccidental);
           const useTreble =
             staffClefs === 'treble' || (staffClefs === 'grand' && displayMidi >= 60);
           if (useTreble && !showTreble) return null;
@@ -969,9 +1074,9 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
                   strokeWidth="1"
                 />
               ))}
-              {info.accidental && (
+              {accGlyph && (
                 <text x={nx - 13} y={ny + 3.5} fill="#CBD5E1" fontSize="11" fontWeight="700">
-                  {info.accidental === '#' ? '♯' : '♭'}
+                  {accGlyph}
                 </text>
               )}
               <ellipse
@@ -989,7 +1094,8 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
         {/* Active live held keys right on the cursor */}
         {heldMidis.map((rawMidi) => {
           const displayMidi = Math.max(21, Math.min(108, rawMidi + visualShift));
-          const info = midiToStaffNote(displayMidi, preferFlat);
+          const info = midiToKeySigStaffNote(displayMidi, tonicPc);
+          const accGlyph = formatAccidentalGlyph(info.inlineAccidental);
           const useTreble =
             staffClefs === 'treble' || (staffClefs === 'grand' && displayMidi >= 60);
           if (useTreble && !showTreble) return null;
@@ -1011,9 +1117,9 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
                   strokeWidth="1.2"
                 />
               ))}
-              {info.accidental && (
+              {accGlyph && (
                 <text x={liveCursorX - 14} y={ny + 3.5} fill="#F2B705" fontSize="11" fontWeight="700">
-                  {info.accidental === '#' ? '♯' : '♭'}
+                  {accGlyph}
                 </text>
               )}
               <ellipse
@@ -1052,6 +1158,105 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
     );
   };
 
+  const alignWidget = (widget: FloatingWidgetKey, align: 'left' | 'center' | 'right') => {
+    const liveRect = layerRef.current?.getBoundingClientRect();
+    const boundW = liveRect && liveRect.width > 0 ? Math.round(liveRect.width) : stageSize.width;
+    const boundH = liveRect && liveRect.height > 0 ? Math.round(liveRect.height) : stageSize.height;
+    const applyAlign = (prev: FloatingBoxGeometry, minW: number, minH: number) => {
+      const targetX =
+        align === 'left'
+          ? 16
+          : align === 'center'
+          ? Math.round((boundW - prev.width) / 2)
+          : Math.round(boundW - prev.width - 16);
+      return clampBox({ ...prev, x: targetX }, boundW, boundH, minW, minH);
+    };
+    if (widget === 'chord') setChordBox((prev) => applyAlign(prev, 196, 98));
+    else if (widget === 'staff') setStaffBox((prev) => applyAlign(prev, 280, 138));
+    else setJianpuBox((prev) => applyAlign(prev, 300, 128));
+  };
+
+  const renderAlignControls = (widget: FloatingWidgetKey) => (
+    <div className="hidden sm:flex items-center gap-0.5 rounded bg-[#08090D]/80 border border-white/[0.07] p-0.5">
+      <button
+        type="button"
+        onClick={() => alignWidget(widget, 'left')}
+        className="p-0.5 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.07]"
+        title={L('贴靠左侧', 'Align left')}
+        aria-label={L('贴靠左侧', 'Align left')}
+      >
+        <AlignStartHorizontal className="w-3 h-3" />
+      </button>
+      <button
+        type="button"
+        onClick={() => alignWidget(widget, 'center')}
+        className="p-0.5 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.07]"
+        title={L('水平居中', 'Align center')}
+        aria-label={L('水平居中', 'Align center')}
+      >
+        <AlignCenterHorizontal className="w-3 h-3" />
+      </button>
+      <button
+        type="button"
+        onClick={() => alignWidget(widget, 'right')}
+        className="p-0.5 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.07]"
+        title={L('贴靠右侧', 'Align right')}
+        aria-label={L('贴靠右侧', 'Align right')}
+      >
+        <AlignEndHorizontal className="w-3 h-3" />
+      </button>
+    </div>
+  );
+
+  const renderEightWayResizeHandles = (widget: FloatingWidgetKey) => (
+    <>
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-n', e)}
+        className="absolute left-3 right-3 top-0 h-2 cursor-ns-resize touch-none"
+        title={L('拖动调整上边距与高度', 'Drag top edge to resize')}
+      />
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-w', e)}
+        className="absolute top-3 left-0 bottom-3 w-2.5 sm:w-2 cursor-ew-resize touch-none"
+        title={L('拖动调整左侧宽度', 'Drag left edge to resize')}
+      />
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-e', e)}
+        className="absolute top-3 right-0 bottom-5 w-3 sm:w-2 cursor-ew-resize touch-none"
+        title={L('拖动调整右侧宽度', 'Drag right edge to resize')}
+      />
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-s', e)}
+        className="absolute left-3 right-5 bottom-0 h-3 sm:h-2 cursor-ns-resize touch-none"
+        title={L('拖动调整高度', 'Drag bottom edge to resize')}
+      />
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-nw', e)}
+        className="absolute left-0 top-0 w-4 h-4 cursor-nwse-resize touch-none"
+        title={L('拖动调整左上角大小', 'Drag top-left corner to resize')}
+      />
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-ne', e)}
+        className="absolute right-0 top-0 w-4 h-4 cursor-nesw-resize touch-none"
+        title={L('拖动调整右上角大小', 'Drag top-right corner to resize')}
+      />
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-sw', e)}
+        className="absolute left-0 bottom-0 w-4 h-4 cursor-nesw-resize touch-none"
+        title={L('拖动调整左下角大小', 'Drag bottom-left corner to resize')}
+      />
+      <div
+        onPointerDown={(e) => startDrag(widget, 'resize-se', e)}
+        className="absolute right-0 bottom-0 w-7 h-7 sm:w-5 sm:h-5 cursor-nwse-resize touch-none flex items-end justify-end p-1.5 sm:p-1 text-zinc-500 hover:text-[#F2B705]"
+        title={L('拖动调整大小', 'Drag to resize')}
+      >
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+          <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        </svg>
+      </div>
+    </>
+  );
+
   return (
     <div
       ref={layerRef}
@@ -1078,7 +1283,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
           {/* Drag Header */}
           <div
             onPointerDown={(e) => startDrag('chord', 'move', e)}
-            className="px-2.5 py-1.5 bg-white/[0.03] border-b border-white/[0.08] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none shrink-0"
+            className="px-2.5 py-1.5 bg-white/[0.03] border-b border-white/[0.08] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none shrink-0"
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <GripVertical className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
@@ -1094,6 +1299,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
               className="flex items-center gap-1 shrink-0"
               onPointerDown={(e) => e.stopPropagation()}
             >
+              {renderAlignControls('chord')}
               <button
                 type="button"
                 onClick={() =>
@@ -1155,26 +1361,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
             </div>
           </div>
 
-          {/* Edge & Corner Resize Handles */}
-          <div
-            onPointerDown={(e) => startDrag('chord', 'resize-e', e)}
-            className="absolute top-7 right-0 bottom-5 w-3 sm:w-2 cursor-ew-resize touch-none"
-            title={L('拖动调整宽度', 'Drag to resize width')}
-          />
-          <div
-            onPointerDown={(e) => startDrag('chord', 'resize-s', e)}
-            className="absolute left-2 right-5 bottom-0 h-3 sm:h-2 cursor-ns-resize touch-none"
-            title={L('拖动调整高度', 'Drag to resize height')}
-          />
-          <div
-            onPointerDown={(e) => startDrag('chord', 'resize-se', e)}
-            className="absolute right-0 bottom-0 w-7 h-7 sm:w-5 sm:h-5 cursor-nwse-resize touch-none flex items-end justify-end p-1.5 sm:p-1 text-zinc-500 hover:text-[#F2B705]"
-            title={L('拖动调整大小', 'Drag to resize')}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-              <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            </svg>
-          </div>
+          {renderEightWayResizeHandles('chord')}
         </section>
       )}
 
@@ -1199,7 +1386,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
           {/* Drag Header */}
           <div
             onPointerDown={(e) => startDrag('staff', 'move', e)}
-            className="px-2.5 py-1.5 bg-white/[0.03] border-b border-white/[0.08] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none shrink-0"
+            className="px-2.5 py-1.5 bg-white/[0.03] border-b border-white/[0.08] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none shrink-0"
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <GripVertical className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
@@ -1221,6 +1408,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
               className="flex items-center gap-1 shrink-0"
               onPointerDown={(e) => e.stopPropagation()}
             >
+              {renderAlignControls('staff')}
               {/* Clef mode switcher */}
               <div className="flex items-center rounded bg-[#08090D] border border-white/[0.08] p-0.5 text-[10px]">
                 {(
@@ -1275,26 +1463,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
             {renderStaffSvg()}
           </div>
 
-          {/* Edge & Corner Resize Handles */}
-          <div
-            onPointerDown={(e) => startDrag('staff', 'resize-e', e)}
-            className="absolute top-7 right-0 bottom-5 w-3 sm:w-2 cursor-ew-resize touch-none"
-            title={L('拖动调整宽度', 'Drag to resize width')}
-          />
-          <div
-            onPointerDown={(e) => startDrag('staff', 'resize-s', e)}
-            className="absolute left-2 right-5 bottom-0 h-3 sm:h-2 cursor-ns-resize touch-none"
-            title={L('拖动调整高度', 'Drag to resize height')}
-          />
-          <div
-            onPointerDown={(e) => startDrag('staff', 'resize-se', e)}
-            className="absolute right-0 bottom-0 w-7 h-7 sm:w-5 sm:h-5 cursor-nwse-resize touch-none flex items-end justify-end p-1.5 sm:p-1 text-zinc-500 hover:text-[#F2B705]"
-            title={L('拖动调整大小', 'Drag to resize')}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-              <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            </svg>
-          </div>
+          {renderEightWayResizeHandles('staff')}
         </section>
       )}
 
@@ -1319,7 +1488,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
           {/* Drag Header */}
           <div
             onPointerDown={(e) => startDrag('jianpu', 'move', e)}
-            className="px-2.5 py-1.5 bg-white/[0.03] border-b border-white/[0.08] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none shrink-0"
+            className="px-2.5 py-1.5 bg-white/[0.03] border-b border-white/[0.08] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none touch-none shrink-0"
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <GripVertical className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
@@ -1340,6 +1509,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
               className="flex items-center gap-1 shrink-0"
               onPointerDown={(e) => e.stopPropagation()}
             >
+              {renderAlignControls('jianpu')}
               <button
                 type="button"
                 onClick={() =>
@@ -1370,26 +1540,7 @@ export const StageScoreOverlays: React.FC<StageScoreOverlaysProps> = ({
           {/* Two-Line Jianpu Body */}
           <div className="flex-1 min-h-0 flex flex-col bg-[#07090F]/80">{renderJianpuBody()}</div>
 
-          {/* Edge & Corner Resize Handles */}
-          <div
-            onPointerDown={(e) => startDrag('jianpu', 'resize-e', e)}
-            className="absolute top-7 right-0 bottom-5 w-3 sm:w-2 cursor-ew-resize touch-none"
-            title={L('拖动调整宽度', 'Drag to resize width')}
-          />
-          <div
-            onPointerDown={(e) => startDrag('jianpu', 'resize-s', e)}
-            className="absolute left-2 right-5 bottom-0 h-3 sm:h-2 cursor-ns-resize touch-none"
-            title={L('拖动调整高度', 'Drag to resize height')}
-          />
-          <div
-            onPointerDown={(e) => startDrag('jianpu', 'resize-se', e)}
-            className="absolute right-0 bottom-0 w-7 h-7 sm:w-5 sm:h-5 cursor-nwse-resize touch-none flex items-end justify-end p-1.5 sm:p-1 text-zinc-500 hover:text-[#F2B705]"
-            title={L('拖动调整大小', 'Drag to resize')}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-              <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            </svg>
-          </div>
+          {renderEightWayResizeHandles('jianpu')}
         </section>
       )}
     </div>

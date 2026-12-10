@@ -159,6 +159,7 @@ export class VisualizerEngine {
   private bgGrainPatternCtx: CanvasRenderingContext2D | null = null;
   private lastTime = -999;
   private lastVisualShift: number | null = null;
+  private lastHelixTimeSec = 0;
 
   constructor() {
     // Deterministic ambient dust motes
@@ -184,6 +185,7 @@ export class VisualizerEngine {
     this.keyStates.clear();
     this.triggeredNotes.clear();
     this.lastTime = songTime;
+    this.lastHelixTimeSec = songTime;
   }
 
   private getGlowSprite(color: string): HTMLCanvasElement {
@@ -651,7 +653,8 @@ export class VisualizerEngine {
       layout !== 'scroll' &&
       layout !== 'tunnel' &&
       layout !== 'kaleidoscope' &&
-      layout !== 'vortex';
+      layout !== 'vortex' &&
+      layout !== 'helix';
     const usesLeftKeyboard = config.showKeyboard && layout === 'scroll';
     const keyboardHeight = usesBottomKeyboard ? Math.round(height * config.keyboardHeightRatio) : 0;
     const leftKeyboardWidth = usesLeftKeyboard
@@ -670,7 +673,8 @@ export class VisualizerEngine {
       layout === 'scroll' ||
       layout === 'tunnel' ||
       layout === 'kaleidoscope' ||
-      layout === 'vortex'
+      layout === 'vortex' ||
+      layout === 'helix'
         ? height * 0.5
         : layout === 'ripple' && !config.showKeyboard
         ? height * 0.74
@@ -814,6 +818,22 @@ export class VisualizerEngine {
       };
     }
 
+    if (config.layoutMode === 'helix') {
+      const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+      const xStart = width * 0.08;
+      const xSpan = width * 0.84;
+      const strandOffset = displayMidi >= 60 ? 0 : Math.PI;
+      const theta = normPos * Math.PI * 3.2 - this.lastHelixTimeSec * 1.15 + strandOffset;
+      const originX = xStart + normPos * xSpan;
+      const originY = height * 0.5 + Math.sin(theta) * height * 0.25;
+      return {
+        originX,
+        originY,
+        baseAngle: strandOffset === 0 ? -Math.PI * 0.5 : Math.PI * 0.5,
+        spread: Math.PI * 1.6,
+      };
+    }
+
     return {
       originX: geom.centerX * width,
       originY: strikeY,
@@ -835,7 +855,8 @@ export class VisualizerEngine {
       config.layoutMode === 'orbit' ||
       config.layoutMode === 'tunnel' ||
       config.layoutMode === 'kaleidoscope' ||
-      config.layoutMode === 'vortex'
+      config.layoutMode === 'vortex' ||
+      config.layoutMode === 'helix'
     ) {
       return null;
     }
@@ -1157,6 +1178,8 @@ export class VisualizerEngine {
       }
     });
 
+    this.lastHelixTimeSec = liveTime;
+
     // Lane guides (hidden in teaching mode or when note bars are turned off)
     if (showNoteBars) {
       if (config.layoutMode === 'aurora') {
@@ -1165,6 +1188,10 @@ export class VisualizerEngine {
         this.drawVibratingStrings(ctx, keys, width, strikeY, scale, liveTime, renderConfig);
       } else if (config.layoutMode === 'spectrum') {
         this.drawSpectrumRidges(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+      } else if (config.layoutMode === 'stainedglass') {
+        this.drawStainedGlassBackdrop(ctx, keyMap, width, strikeY, scale, renderConfig);
+      } else if (config.layoutMode === 'inkwash') {
+        this.drawInkWashBackdrop(ctx, width, strikeY, scale, liveTime, renderConfig);
       } else if (config.layoutMode === 'scroll') {
         this.drawHorizontalLaneGuides(ctx, keys, width, height, strikeX, scale);
       } else if (config.layoutMode === 'cascade') {
@@ -1174,7 +1201,8 @@ export class VisualizerEngine {
         config.layoutMode !== 'orbit' &&
         config.layoutMode !== 'tunnel' &&
         config.layoutMode !== 'kaleidoscope' &&
-        config.layoutMode !== 'vortex'
+        config.layoutMode !== 'vortex' &&
+        config.layoutMode !== 'helix'
       ) {
         ctx.strokeStyle = 'rgba(255,255,255,0.035)';
         ctx.lineWidth = Math.max(1, 1 * scale);
@@ -1267,6 +1295,32 @@ export class VisualizerEngine {
                   clampedBottom,
                   color,
                   isCurrentlyActive,
+                  scale,
+                  config
+                );
+              } else if (config.layoutMode === 'stainedglass') {
+                this.drawStainedGlassNote(
+                  ctx,
+                  nx,
+                  yTop,
+                  nw,
+                  clampedH,
+                  color,
+                  isCurrentlyActive,
+                  scale,
+                  config
+                );
+              } else if (config.layoutMode === 'inkwash') {
+                this.drawInkBrushNote(
+                  ctx,
+                  geom.centerX * width,
+                  nw,
+                  yTop,
+                  clampedBottom,
+                  color,
+                  isCurrentlyActive,
+                  loopTime,
+                  displayMidi,
                   scale,
                   config
                 );
@@ -1446,6 +1500,26 @@ export class VisualizerEngine {
           scale,
           renderConfig
         );
+      } else if (config.layoutMode === 'helix') {
+        const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+        const travelSec = Math.max(0.7, (height * 0.44) / Math.max(120, fallSpeedPx));
+        const pHead = bar.endTime === null ? 0 : (liveTime - bar.endTime) / travelSec;
+        const pTail = Math.max(pHead + 0.08, (liveTime - bar.startTime) / travelSec);
+        if (pHead > 1.05) continue;
+        this.drawHelixNote(
+          ctx,
+          width,
+          height,
+          normPos,
+          displayMidi >= 60 ? 0 : 1,
+          Math.max(0, pHead),
+          Math.min(1.05, pTail),
+          bar.color,
+          bar.endTime === null,
+          liveTime,
+          scale,
+          renderConfig
+        );
       } else {
         const yBottom =
           bar.endTime === null
@@ -1526,6 +1600,32 @@ export class VisualizerEngine {
             scale,
             renderConfig
           );
+        } else if (config.layoutMode === 'stainedglass') {
+          this.drawStainedGlassNote(
+            ctx,
+            nx,
+            yTop,
+            nw,
+            clampedH,
+            bar.color,
+            bar.endTime === null,
+            scale,
+            renderConfig
+          );
+        } else if (config.layoutMode === 'inkwash') {
+          this.drawInkBrushNote(
+            ctx,
+            geom.centerX * width,
+            nw,
+            yTop,
+            clampedBottom,
+            bar.color,
+            bar.endTime === null,
+            liveTime,
+            displayMidi,
+            scale,
+            renderConfig
+          );
         } else {
           this.drawGlowingNoteBar(ctx, nx, yTop, nw, clampedH, bar.color, bar.endTime === null, scale, renderConfig);
         }
@@ -1544,6 +1644,12 @@ export class VisualizerEngine {
     if (showNoteBars && config.layoutMode === 'laser') {
       this.drawConcertLaserStage(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
     }
+    if (showNoteBars && config.layoutMode === 'stainedglass') {
+      this.drawStainedGlassShafts(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'inkwash') {
+      this.drawInkBloomLayer(ctx, keyMap, width, strikeY, scale, liveTime, renderConfig);
+    }
 
     if (
       particlesEnabled &&
@@ -1552,7 +1658,8 @@ export class VisualizerEngine {
       config.layoutMode !== 'orbit' &&
       config.layoutMode !== 'tunnel' &&
       config.layoutMode !== 'kaleidoscope' &&
-      config.layoutMode !== 'vortex'
+      config.layoutMode !== 'vortex' &&
+      config.layoutMode !== 'helix'
     ) {
       if (config.layoutMode === 'scroll') {
         this.drawHorizontalLightBeams(ctx, keyMap, width, height, strikeX, scale, config);
@@ -1572,6 +1679,8 @@ export class VisualizerEngine {
         this.drawKaleidoscopeStage(ctx, liveKaleidoNotes, width, height, scale, liveTime, renderConfig);
       } else if (config.layoutMode === 'vortex') {
         this.drawVortexGuidesAndCore(ctx, width, height, scale, liveTime, renderConfig);
+      } else if (config.layoutMode === 'helix') {
+        this.drawHelixStage(ctx, minMidi, maxMidi, width, height, scale, liveTime, renderConfig);
       } else if (config.layoutMode === 'scroll') {
         this.drawVerticalStrikeHorizon(ctx, height, strikeX, scale, renderConfig);
       } else if (config.layoutMode === 'ripple') {
@@ -1693,6 +1802,8 @@ export class VisualizerEngine {
       }
     });
 
+    this.lastHelixTimeSec = songTime;
+
     // 3. Draw background lane guides or aurora/vibrating strings
     if (showNoteBars) {
       if (config.layoutMode === 'aurora') {
@@ -1701,6 +1812,10 @@ export class VisualizerEngine {
         this.drawVibratingStrings(ctx, keys, width, strikeY, scale, songTime, renderConfig);
       } else if (config.layoutMode === 'spectrum') {
         this.drawSpectrumRidges(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+      } else if (config.layoutMode === 'stainedglass') {
+        this.drawStainedGlassBackdrop(ctx, keyMap, width, strikeY, scale, renderConfig);
+      } else if (config.layoutMode === 'inkwash') {
+        this.drawInkWashBackdrop(ctx, width, strikeY, scale, songTime, renderConfig);
       } else if (config.layoutMode === 'scroll') {
         this.drawHorizontalLaneGuides(ctx, keys, width, height, strikeX, scale);
       } else if (config.layoutMode === 'cascade') {
@@ -1743,6 +1858,8 @@ export class VisualizerEngine {
           config.layoutMode === 'kaleidoscope' ||
           config.layoutMode === 'vortex'
         ? (Math.min(width, height) * 0.35) / fallSpeedPx + 0.45
+        : config.layoutMode === 'helix'
+        ? (height * 0.46) / fallSpeedPx + 0.4
         : config.layoutMode === 'orbit'
         ? (Math.PI * 1.65) / angSpeed + 0.3
         : config.layoutMode === 'scroll'
@@ -2241,6 +2358,71 @@ export class VisualizerEngine {
             renderConfig
           );
         }
+      } else if (config.layoutMode === 'stainedglass') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(10 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        const clampedH = clampedBottom - yTop;
+        if (clampedH > 0) {
+          const pad = geom.w * width * 0.06;
+          const nx = geom.x * width + pad;
+          const nw = Math.max(4 * scale, geom.w * width - pad * 2);
+          this.drawStainedGlassNote(
+            ctx,
+            nx,
+            yTop,
+            nw,
+            clampedH,
+            color,
+            isCurrentlyActive,
+            scale,
+            renderConfig
+          );
+        }
+      } else if (config.layoutMode === 'inkwash') {
+        const yBottom = strikeY - (note.time - songTime) * fallSpeedPx;
+        const barH = Math.max(12 * scale, note.duration * fallSpeedPx);
+        const yTop = yBottom - barH;
+        const clampedBottom = Math.min(strikeY, yBottom);
+        if (clampedBottom > yTop) {
+          const nw = Math.max(4 * scale, geom.w * width * 0.92);
+          this.drawInkBrushNote(
+            ctx,
+            geom.centerX * width,
+            nw,
+            yTop,
+            clampedBottom,
+            color,
+            isCurrentlyActive,
+            songTime,
+            displayMidi,
+            scale,
+            renderConfig
+          );
+        }
+      } else if (config.layoutMode === 'helix') {
+        const leadWindow = Math.max(0.45, visibleLeadTime);
+        const pHead = Math.max(0, (note.time - songTime) / leadWindow);
+        const pTail = Math.min(1.05, Math.max(pHead + 0.055, (noteEnd - songTime) / leadWindow));
+        if (pTail > 0 && pHead <= 1) {
+          const normPos = (displayMidi - minMidi) / Math.max(1, maxMidi - minMidi);
+          const strand = note.hand === 'right' ? 0 : 1;
+          this.drawHelixNote(
+            ctx,
+            width,
+            height,
+            normPos,
+            strand,
+            pHead,
+            pTail,
+            color,
+            isCurrentlyActive,
+            songTime,
+            scale,
+            renderConfig
+          );
+        }
       }
 
       if (isAccompaniment) {
@@ -2259,6 +2441,12 @@ export class VisualizerEngine {
     }
     if (showNoteBars && config.layoutMode === 'laser') {
       this.drawConcertLaserStage(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'stainedglass') {
+      this.drawStainedGlassShafts(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
+    }
+    if (showNoteBars && config.layoutMode === 'inkwash') {
+      this.drawInkBloomLayer(ctx, keyMap, width, strikeY, scale, songTime, renderConfig);
     }
 
     // Practice overlay: force-highlight waited targets & user held keys
@@ -2293,7 +2481,8 @@ export class VisualizerEngine {
       config.layoutMode !== 'orbit' &&
       config.layoutMode !== 'tunnel' &&
       config.layoutMode !== 'kaleidoscope' &&
-      config.layoutMode !== 'vortex'
+      config.layoutMode !== 'vortex' &&
+      config.layoutMode !== 'helix'
     ) {
       if (config.layoutMode === 'scroll') {
         this.drawHorizontalLightBeams(ctx, keyMap, width, height, strikeX, scale, config);
@@ -2313,6 +2502,8 @@ export class VisualizerEngine {
         this.drawKaleidoscopeStage(ctx, kaleidoNotes, width, height, scale, songTime, renderConfig);
       } else if (config.layoutMode === 'vortex') {
         this.drawVortexGuidesAndCore(ctx, width, height, scale, songTime, renderConfig);
+      } else if (config.layoutMode === 'helix') {
+        this.drawHelixStage(ctx, minMidi, maxMidi, width, height, scale, songTime, renderConfig);
       } else if (config.layoutMode === 'scroll') {
         this.drawVerticalStrikeHorizon(ctx, height, strikeX, scale, renderConfig);
       } else if (config.layoutMode === 'ripple') {
@@ -3707,6 +3898,635 @@ export class VisualizerEngine {
     ctx.restore();
   }
 
+  private drawStainedGlassBackdrop(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const bays = 7;
+    const bayW = width / bays;
+    const archSpringY = strikeY * 0.34;
+    const archApexY = Math.max(14 * scale, strikeY * 0.05);
+
+    // Measure bay energy so cathedral lancets softly tint when keys in that bay ring
+    const bayEnergy = new Float32Array(bays);
+    const bayColors: (string | null)[] = new Array(bays).fill(null);
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.06) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const b = Math.min(bays - 1, Math.max(0, Math.floor(geom.centerX * bays)));
+      if (state.intensity > bayEnergy[b]) {
+        bayEnergy[b] = state.intensity;
+        bayColors[b] = state.color.startsWith('#') ? state.color : config.primaryColor;
+      }
+    });
+
+    ctx.save();
+    for (let i = 0; i < bays; i++) {
+      const bx0 = i * bayW;
+      const bx1 = bx0 + bayW;
+      const bMid = bx0 + bayW * 0.5;
+      const energy = bayEnergy[i];
+      const tint = bayColors[i] ?? config.primaryColor;
+
+      // Subtle cathedral lancet backlit tint
+      if (energy > 0.05) {
+        const bayGrad = ctx.createLinearGradient(bMid, archApexY, bMid, strikeY);
+        bayGrad.addColorStop(0, rgbaFromHex(tint, 0.025 + energy * 0.08));
+        bayGrad.addColorStop(0.65, rgbaFromHex(tint, 0.04 + energy * 0.11));
+        bayGrad.addColorStop(1, rgbaFromHex(tint, 0.015 + energy * 0.06));
+        ctx.fillStyle = bayGrad;
+        ctx.beginPath();
+        ctx.moveTo(bx0, strikeY);
+        ctx.lineTo(bx0, archSpringY);
+        ctx.quadraticCurveTo(bx0 + bayW * 0.08, archApexY + (archSpringY - archApexY) * 0.35, bMid, archApexY);
+        ctx.quadraticCurveTo(bx1 - bayW * 0.08, archApexY + (archSpringY - archApexY) * 0.35, bx1, archSpringY);
+        ctx.lineTo(bx1, strikeY);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Gothic pointed arch mullion tracery
+      ctx.strokeStyle =
+        energy > 0.15
+          ? rgbaFromHex(tint, 0.16 + energy * 0.22)
+          : 'rgba(255, 255, 255, 0.065)';
+      ctx.lineWidth = Math.max(1, 1.5 * scale);
+      ctx.beginPath();
+      ctx.moveTo(bx0, strikeY);
+      ctx.lineTo(bx0, archSpringY);
+      ctx.quadraticCurveTo(bx0 + bayW * 0.08, archApexY + (archSpringY - archApexY) * 0.35, bMid, archApexY);
+      ctx.quadraticCurveTo(bx1 - bayW * 0.08, archApexY + (archSpringY - archApexY) * 0.35, bx1, archSpringY);
+      ctx.lineTo(bx1, strikeY);
+      ctx.stroke();
+
+      // Delicate rose-oculus ring tucked inside each lancet crown
+      const oculusR = Math.min(bayW * 0.19, (archSpringY - archApexY) * 0.34);
+      if (oculusR > 4 * scale) {
+        ctx.strokeStyle =
+          energy > 0.15
+            ? rgbaFromHex(config.glowColor, 0.18 + energy * 0.25)
+            : 'rgba(255, 255, 255, 0.05)';
+        ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+        ctx.beginPath();
+        ctx.arc(bMid, archApexY + (archSpringY - archApexY) * 0.56, oculusR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // Grand cathedral rose window silhouette watermark centered above stage
+    const roseCx = width * 0.5;
+    const roseCy = strikeY * 0.3;
+    const roseR = Math.min(width * 0.15, strikeY * 0.24);
+    ctx.strokeStyle = rgbaFromHex(config.glowColor, 0.085);
+    ctx.lineWidth = Math.max(1, 1.4 * scale);
+    ctx.beginPath();
+    ctx.arc(roseCx, roseCy, roseR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(roseCx, roseCy, roseR * 0.58, 0, Math.PI * 2);
+    ctx.stroke();
+    const petals = 12;
+    for (let p = 0; p < petals; p++) {
+      const a = (p / petals) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(roseCx + Math.cos(a) * roseR * 0.22, roseCy + Math.sin(a) * roseR * 0.22);
+      ctx.lineTo(roseCx + Math.cos(a) * roseR, roseCy + Math.sin(a) * roseR);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawStainedGlassNote(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const r = Math.min(config.noteCornerRadius * scale, w * 0.35, h * 0.35);
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 24 : 10) * scale * config.noteGlowIntensity;
+    }
+
+    // Jewel-toned translucent stained glass fill
+    const grad = ctx.createLinearGradient(x, y, x + w, y + h);
+    grad.addColorStop(0, rgbaFromHex(color, isActive ? 0.96 : 0.78));
+    grad.addColorStop(0.45, isActive ? '#FFFFFF' : rgbaFromHex(config.glowColor, 0.85));
+    grad.addColorStop(0.65, rgbaFromHex(color, isActive ? 0.96 : 0.86));
+    grad.addColorStop(1, rgbaFromHex(color, 0.65));
+
+    roundRectPath(ctx, x, y, w, h, r);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Clip inside glass tile to render leaded diamond cames & diagonal specular glass glint
+    ctx.save();
+    ctx.clip();
+
+    const cellH = Math.max(14 * scale, w * 1.45);
+    ctx.strokeStyle = 'rgba(7, 8, 14, 0.62)';
+    ctx.lineWidth = Math.max(1, 1.35 * scale);
+    for (let cy = y; cy < y + h + cellH; cy += cellH) {
+      // Diamond lead lattice cross
+      ctx.beginPath();
+      ctx.moveTo(x, cy);
+      ctx.lineTo(x + w, cy + cellH * 0.5);
+      ctx.lineTo(x, cy + cellH);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(x + w, cy);
+      ctx.lineTo(x, cy + cellH * 0.5);
+      ctx.lineTo(x + w, cy + cellH);
+      ctx.stroke();
+    }
+
+    // Specular cathedral glass highlight strip
+    ctx.fillStyle = isActive ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.22)';
+    ctx.fillRect(x + w * 0.14, y, Math.max(1.2 * scale, w * 0.2), h);
+    ctx.restore();
+
+    // Dark outer lead came frame + inner sunlit bezel
+    roundRectPath(ctx, x, y, w, h, r);
+    ctx.strokeStyle = isActive ? rgbaFromHex(config.glowColor, 0.95) : 'rgba(10, 11, 18, 0.85)';
+    ctx.lineWidth = Math.max(1.2, 1.9 * scale);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  private drawStainedGlassShafts(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const activeEntries: { cx: number; w: number; color: string; intensity: number }[] = [];
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.1) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const col = state.color.startsWith('#') ? state.color : config.primaryColor;
+      activeEntries.push({
+        cx: geom.centerX * width,
+        w: Math.max(12 * scale, geom.w * width * 1.4),
+        color: col,
+        intensity: state.intensity,
+      });
+    });
+    if (activeEntries.length === 0) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const slantOffset = (width * 0.09) + Math.sin(timeSec * 0.4) * 14 * scale;
+    const maxShafts = Math.min(activeEntries.length, 12);
+
+    for (let i = 0; i < maxShafts; i++) {
+      const entry = activeEntries[i];
+      const topX = entry.cx + (entry.cx < width * 0.5 ? slantOffset * 0.45 : -slantOffset * 0.45);
+      const halfTopW = entry.w * 0.45;
+      const halfBotW = entry.w * (1.25 + entry.intensity * 0.75);
+
+      const grad = ctx.createLinearGradient(topX, 0, entry.cx, strikeY);
+      grad.addColorStop(0, rgbaFromHex(entry.color, 0.04 * entry.intensity));
+      grad.addColorStop(0.55, rgbaFromHex(entry.color, 0.14 * entry.intensity));
+      grad.addColorStop(1, rgbaFromHex(entry.color, 0.34 * entry.intensity));
+      ctx.fillStyle = grad;
+
+      ctx.beginPath();
+      ctx.moveTo(topX - halfTopW, 0);
+      ctx.lineTo(topX + halfTopW, 0);
+      ctx.lineTo(entry.cx + halfBotW, strikeY);
+      ctx.lineTo(entry.cx - halfBotW, strikeY);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  private drawInkWashBackdrop(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    let totalEnergy = 0;
+    this.keyStates.forEach((s) => {
+      totalEnergy += s.intensity;
+    });
+    const breath = Math.min(1, totalEnergy * 0.14);
+
+    ctx.save();
+    // 3 misty Shan-shui ink mountain silhouettes receding into distance
+    const layers = [
+      { baseY: strikeY * 0.56, amp: strikeY * 0.12, freq: 2.3, phase: 0.4, alpha: 0.12, col: config.secondaryColor },
+      { baseY: strikeY * 0.72, amp: strikeY * 0.1, freq: 3.1, phase: 2.1, alpha: 0.14, col: config.primaryColor },
+      { baseY: strikeY * 0.86, amp: strikeY * 0.07, freq: 4.2, phase: 4.3, alpha: 0.18, col: config.secondaryColor },
+    ];
+
+    const steps = 48;
+    for (let li = 0; li < layers.length; li++) {
+      const layer = layers[li];
+      const drift = timeSec * (0.08 + li * 0.03);
+      ctx.beginPath();
+      ctx.moveTo(0, strikeY);
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        const x = u * width;
+        const ridge =
+          Math.sin(u * Math.PI * layer.freq + layer.phase + drift) * layer.amp * 0.65 +
+          Math.sin(u * Math.PI * (layer.freq * 2.1) - layer.phase * 1.4) * layer.amp * 0.35;
+        const y = layer.baseY - ridge - breath * 10 * scale * (1 - li * 0.25);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(width, strikeY);
+      ctx.closePath();
+
+      const grad = ctx.createLinearGradient(0, layer.baseY - layer.amp, 0, strikeY);
+      grad.addColorStop(0, rgbaFromHex(layer.col, layer.alpha * (0.85 + breath * 0.45)));
+      grad.addColorStop(0.55, rgbaFromHex(layer.col, layer.alpha * 0.35));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Delicate gilded calligraphy contour line along ridge crest
+      ctx.beginPath();
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        const x = u * width;
+        const ridge =
+          Math.sin(u * Math.PI * layer.freq + layer.phase + drift) * layer.amp * 0.65 +
+          Math.sin(u * Math.PI * (layer.freq * 2.1) - layer.phase * 1.4) * layer.amp * 0.35;
+        const y = layer.baseY - ridge - breath * 10 * scale * (1 - li * 0.25);
+        if (s === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = rgbaFromHex(config.glowColor, 0.08 + breath * 0.1);
+      ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawInkBrushNote(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    nw: number,
+    yTop: number,
+    yBottom: number,
+    color: string,
+    isActive: boolean,
+    timeSec: number,
+    midi: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const h = Math.max(10 * scale, yBottom - yTop);
+    const segments = Math.max(6, Math.min(18, Math.round(h / (16 * scale))));
+    const halfMaxW = Math.max(3 * scale, nw * 0.62);
+
+    const pts: { x: number; y: number; hw: number }[] = [];
+    for (let i = 0; i <= segments; i++) {
+      const t = i / segments; // 0 = top dry-brush tail, 1 = bottom wet calligraphy tip
+      const py = yTop + t * h;
+      // Calligraphic width profile: feathered tapered tail -> full brush belly -> crisp ink drop head
+      const taper = Math.pow(t, 0.58) * (1 - 0.15 * Math.pow(Math.max(0, t - 0.85) / 0.15, 2));
+      const bristleRipple =
+        1 + 0.16 * Math.sin(t * Math.PI * 3.5 + midi * 0.7) * (1 - t * 0.5);
+      const sway =
+        Math.sin(py * 0.016 / Math.max(0.5, scale) + timeSec * 1.8 + midi * 0.5) *
+        Math.min(6 * scale, nw * 0.35) *
+        (1 - t * 0.75);
+      pts.push({
+        x: cx + sway,
+        y: py,
+        hw: Math.max(1 * scale, halfMaxW * taper * bristleRipple),
+      });
+    }
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
+    }
+
+    // 1. Soft wet ink-wash bleed halo around brush body
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (i === 0) ctx.moveTo(p.x - p.hw * 1.45, p.y);
+      else ctx.lineTo(p.x - p.hw * 1.45, p.y);
+    }
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const p = pts[i];
+      ctx.lineTo(p.x + p.hw * 1.45, p.y);
+    }
+    ctx.closePath();
+    const bleedGrad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
+    bleedGrad.addColorStop(0, rgbaFromHex(color, 0.02));
+    bleedGrad.addColorStop(0.65, rgbaFromHex(color, isActive ? 0.32 : 0.2));
+    bleedGrad.addColorStop(1, rgbaFromHex(color, isActive ? 0.5 : 0.3));
+    ctx.fillStyle = bleedGrad;
+    ctx.fill();
+
+    // 2. Crisp calligraphic lacquer/ink stroke body
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (i === 0) ctx.moveTo(p.x - p.hw, p.y);
+      else ctx.lineTo(p.x - p.hw, p.y);
+    }
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const p = pts[i];
+      ctx.lineTo(p.x + p.hw, p.y);
+    }
+    ctx.closePath();
+    const bodyGrad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
+    bodyGrad.addColorStop(0, rgbaFromHex(color, 0.1));
+    bodyGrad.addColorStop(0.45, rgbaFromHex(color, isActive ? 0.92 : 0.72));
+    bodyGrad.addColorStop(1, isActive ? '#FFFFFF' : rgbaFromHex(config.glowColor, 0.95));
+    ctx.fillStyle = bodyGrad;
+    ctx.fill();
+
+    // 3. Delicate gold-leaf center ink vein
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    }
+    ctx.strokeStyle = isActive ? '#FFFFFF' : rgbaFromHex(config.glowColor, 0.78);
+    ctx.lineWidth = Math.max(1.1 * scale, halfMaxW * 0.28);
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // 4. Rounded wet ink drop at calligraphy head
+    const head = pts[pts.length - 1];
+    ctx.fillStyle = isActive ? '#FFFFFF' : rgbaFromHex(color, 0.95);
+    ctx.beginPath();
+    ctx.arc(head.x, head.y, Math.max(2.5 * scale, halfMaxW * 0.78), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawInkBloomLayer(
+    ctx: CanvasRenderingContext2D,
+    keyMap: Map<number, KeyGeometry>,
+    width: number,
+    strikeY: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const activeEntries: { midi: number; cx: number; color: string; intensity: number }[] = [];
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.08) return;
+      const geom = keyMap.get(midi);
+      if (!geom) return;
+      const col = state.color.startsWith('#') ? state.color : config.primaryColor;
+      activeEntries.push({ midi, cx: geom.centerX * width, color: col, intensity: state.intensity });
+    });
+    if (activeEntries.length === 0) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const entry of activeEntries) {
+      const bloomR = (30 + entry.intensity * 64) * scale;
+      const bloomY = strikeY - (14 + entry.intensity * 26) * scale;
+      const grad = ctx.createRadialGradient(entry.cx, bloomY, 2 * scale, entry.cx, bloomY, bloomR);
+      grad.addColorStop(0, rgbaFromHex(config.glowColor, 0.34 * entry.intensity));
+      grad.addColorStop(0.45, rgbaFromHex(entry.color, 0.22 * entry.intensity));
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(entry.cx, bloomY, bloomR * 1.15, bloomR * 0.72, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Delicate rising calligraphy ink-smoke curl
+      const curlH = (65 + entry.intensity * 105) * scale;
+      const curlSway = Math.sin(timeSec * 2.4 + entry.midi * 0.9) * 26 * scale;
+      ctx.strokeStyle = rgbaFromHex(entry.color, 0.26 * entry.intensity);
+      ctx.lineWidth = Math.max(1.2, 2.2 * scale * entry.intensity);
+      ctx.beginPath();
+      ctx.moveTo(entry.cx, strikeY);
+      ctx.quadraticCurveTo(entry.cx + curlSway, strikeY - curlH * 0.55, entry.cx - curlSway * 0.5, strikeY - curlH);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private computeHelixPoint(
+    normPos: number,
+    strand: 0 | 1,
+    timeSec: number,
+    width: number,
+    height: number
+  ): { x: number; y: number; z: number; depthScale: number } {
+    const xStart = width * 0.08;
+    const xSpan = width * 0.84;
+    const cy = height * 0.5;
+    const ampY = height * 0.25;
+    const theta = normPos * Math.PI * 3.2 - timeSec * 1.15 + (strand === 1 ? Math.PI : 0);
+    const z = Math.cos(theta); // -1 back .. +1 front
+    return {
+      x: xStart + normPos * xSpan,
+      y: cy + Math.sin(theta) * ampY,
+      z,
+      depthScale: 0.68 + 0.42 * ((z + 1) * 0.5),
+    };
+  }
+
+  private drawHelixStage(
+    ctx: CanvasRenderingContext2D,
+    minMidi: number,
+    maxMidi: number,
+    width: number,
+    height: number,
+    scale: number,
+    timeSec: number,
+    config: VisualizerConfig
+  ): void {
+    const rungCount = 30;
+    const spanMidi = Math.max(1, maxMidi - minMidi);
+
+    ctx.save();
+    // 1. Subtle horizontal molecular axis
+    ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+    ctx.lineWidth = Math.max(1, 1.1 * scale);
+    ctx.beginPath();
+    ctx.moveTo(width * 0.06, height * 0.5);
+    ctx.lineTo(width * 0.94, height * 0.5);
+    ctx.stroke();
+
+    // 2. Harmonic base-pair rungs bridging Strand A and Strand B
+    for (let i = 0; i <= rungCount; i++) {
+      const u = i / rungCount;
+      const pA = this.computeHelixPoint(u, 0, timeSec, width, height);
+      const pB = this.computeHelixPoint(u, 1, timeSec, width, height);
+      const approxMidi = Math.round(minMidi + u * spanMidi);
+
+      let peak = 0;
+      let peakCol = config.glowColor;
+      for (let m = approxMidi - 1; m <= approxMidi + 1; m++) {
+        const st = this.keyStates.get(m);
+        if (st && st.intensity > peak) {
+          peak = st.intensity;
+          peakCol = st.color.startsWith('#') ? st.color : config.glowColor;
+        }
+      }
+
+      const rungGrad = ctx.createLinearGradient(pA.x, pA.y, pB.x, pB.y);
+      const baseAlpha = 0.09 + peak * 0.72;
+      rungGrad.addColorStop(0, rgbaFromHex(peak > 0.15 ? peakCol : config.primaryColor, baseAlpha));
+      rungGrad.addColorStop(0.5, rgbaFromHex(peak > 0.15 ? '#FFFFFF' : config.glowColor, baseAlpha * 0.9));
+      rungGrad.addColorStop(1, rgbaFromHex(peak > 0.15 ? peakCol : config.secondaryColor, baseAlpha));
+
+      ctx.strokeStyle = rungGrad;
+      ctx.lineWidth = Math.max(1, (1.3 + peak * 3.8) * scale);
+      ctx.beginPath();
+      ctx.moveTo(pA.x, pA.y);
+      ctx.lineTo(pB.x, pB.y);
+      ctx.stroke();
+
+      // Nucleotide nodes at rung anchors
+      const nodeR = Math.max(1.8 * scale, (2.2 + peak * 4.2) * scale);
+      ctx.fillStyle = peak > 0.2 ? '#FFFFFF' : rgbaFromHex(config.primaryColor, 0.35 + pA.depthScale * 0.35);
+      ctx.beginPath();
+      ctx.arc(pA.x, pA.y, nodeR * pA.depthScale, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = peak > 0.2 ? '#FFFFFF' : rgbaFromHex(config.secondaryColor, 0.35 + pB.depthScale * 0.35);
+      ctx.beginPath();
+      ctx.arc(pB.x, pB.y, nodeR * pB.depthScale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3. Twin 3D depth-shaded sinusoidal backbone strands
+    const strandSamples = 96;
+    const strands: { id: 0 | 1; color: string }[] = [
+      { id: 0, color: config.primaryColor },
+      { id: 1, color: config.secondaryColor },
+    ];
+
+    for (const sInfo of strands) {
+      for (let i = 0; i < strandSamples; i++) {
+        const u0 = i / strandSamples;
+        const u1 = (i + 1) / strandSamples;
+        const p0 = this.computeHelixPoint(u0, sInfo.id, timeSec, width, height);
+        const p1 = this.computeHelixPoint(u1, sInfo.id, timeSec, width, height);
+        const depth = (p0.depthScale + p1.depthScale) * 0.5;
+
+        ctx.strokeStyle = rgbaFromHex(sInfo.color, 0.28 + depth * 0.55);
+        ctx.lineWidth = Math.max(1.5, 4.2 * depth * scale);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+      }
+    }
+
+    // 4. Active glowing resonance orbs on struck pitch coordinates
+    ctx.globalCompositeOperation = 'lighter';
+    this.keyStates.forEach((state, midi) => {
+      if (state.intensity <= 0.08) return;
+      const u = Math.max(0, Math.min(1, (midi - minMidi) / spanMidi));
+      const pA = this.computeHelixPoint(u, 0, timeSec, width, height);
+      const pB = this.computeHelixPoint(u, 1, timeSec, width, height);
+      const col = state.color.startsWith('#') ? state.color : config.primaryColor;
+
+      // Glowing harmonic bridge pulse
+      if (config.noteGlowIntensity > 0.15) {
+        ctx.shadowColor = col;
+        ctx.shadowBlur = 18 * scale * config.noteGlowIntensity;
+      }
+      ctx.strokeStyle = rgbaFromHex(col, 0.75 * state.intensity);
+      ctx.lineWidth = Math.max(2, 4.5 * state.intensity * scale);
+      ctx.beginPath();
+      ctx.moveTo(pA.x, pA.y);
+      ctx.lineTo(pB.x, pB.y);
+      ctx.stroke();
+
+      for (const pt of [pA, pB]) {
+        const orbR = (8 + state.intensity * 16) * pt.depthScale * scale;
+        const g = ctx.createRadialGradient(pt.x, pt.y, 0, pt.x, pt.y, orbR);
+        g.addColorStop(0, rgbaFromHex('#FFFFFF', 0.92 * state.intensity));
+        g.addColorStop(0.35, rgbaFromHex(col, 0.65 * state.intensity));
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, orbR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+
+    ctx.restore();
+  }
+
+  private drawHelixNote(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    normPos: number,
+    strand: 0 | 1,
+    pHead: number,
+    pTail: number,
+    color: string,
+    isActive: boolean,
+    timeSec: number,
+    scale: number,
+    config: VisualizerConfig
+  ): void {
+    const anchor = this.computeHelixPoint(normPos, strand, timeSec, width, height);
+    const edgeY = strand === 0 ? 12 * scale : height - 12 * scale;
+    const headY = anchor.y + (edgeY - anchor.y) * pHead;
+    const tailY = anchor.y + (edgeY - anchor.y) * pTail;
+    const headX = anchor.x + Math.sin(pHead * Math.PI * 1.5 + normPos * 6) * 14 * scale * pHead;
+    const tailX = anchor.x + Math.sin(pTail * Math.PI * 1.5 + normPos * 6) * 14 * scale * pTail;
+
+    ctx.save();
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = (isActive ? 22 : 11) * scale * config.noteGlowIntensity;
+    }
+
+    const grad = ctx.createLinearGradient(tailX, tailY, headX, headY);
+    grad.addColorStop(0, rgbaFromHex(color, 0.08));
+    grad.addColorStop(0.7, rgbaFromHex(color, 0.85));
+    grad.addColorStop(1, isActive ? '#FFFFFF' : rgbaFromHex(config.glowColor, 0.98));
+
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = Math.max(2.6 * scale, (isActive ? 6.5 : 4.4) * anchor.depthScale * scale);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(tailX, tailY);
+    ctx.quadraticCurveTo((tailX + headX) * 0.5, (tailY + headY) * 0.5, headX, headY);
+    ctx.stroke();
+
+    // Luminous comet orb leading onto the helix strand
+    ctx.fillStyle = isActive ? '#FFFFFF' : color;
+    ctx.beginPath();
+    ctx.arc(headX, headY, (isActive ? 5.4 : 3.4) * anchor.depthScale * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   private drawLightBeams(
     ctx: CanvasRenderingContext2D,
     keyMap: Map<number, KeyGeometry>,
@@ -4281,7 +5101,8 @@ export class VisualizerEngine {
       config.layoutMode !== 'orbit' &&
       config.layoutMode !== 'tunnel' &&
       config.layoutMode !== 'kaleidoscope' &&
-      config.layoutMode !== 'vortex'
+      config.layoutMode !== 'vortex' &&
+      config.layoutMode !== 'helix'
         ? strikeY
         : undefined;
 
@@ -4346,7 +5167,8 @@ export class VisualizerEngine {
       config.layoutMode === 'radial' ||
       config.layoutMode === 'orbit' ||
       config.layoutMode === 'kaleidoscope' ||
-      config.layoutMode === 'vortex'
+      config.layoutMode === 'vortex' ||
+      config.layoutMode === 'helix'
     ) {
       vx = Math.cos(baseAngle) * 80 * config.particleSpeed * scale;
       vy = Math.sin(baseAngle) * 80 * config.particleSpeed * scale;

@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlignCenterHorizontal,
+  AlignEndHorizontal,
+  AlignStartHorizontal,
   Eye,
   EyeOff,
   GripVertical,
@@ -14,6 +17,7 @@ import { useI18n } from '../lib/i18n';
 import {
   cloneDefaultTeachingWidgets,
   ensureTeachingWidgets,
+  hasBottomPianoKeyboard,
 } from '../lib/presets';
 import {
   TeachingWidgetsConfig,
@@ -21,7 +25,16 @@ import {
 } from '../types/visualizer';
 
 type WidgetKey = 'chord' | 'staff' | 'jianpu';
-type InteractionKind = 'move' | 'resize-e' | 'resize-s' | 'resize-se';
+type InteractionKind =
+  | 'move'
+  | 'resize-n'
+  | 'resize-s'
+  | 'resize-e'
+  | 'resize-w'
+  | 'resize-ne'
+  | 'resize-nw'
+  | 'resize-se'
+  | 'resize-sw';
 
 const MIN_PIANO_RATIO = 0.08;
 const MAX_PIANO_RATIO = 0.38;
@@ -197,6 +210,8 @@ interface TeachingWidgetHandlesProps {
   editingEnabled?: boolean;
   onChangeWidgets: (next: TeachingWidgetsConfig) => void;
   onChangeKeyboardHeight?: (ratio: number) => void;
+  onInteractionStart?: () => void;
+  onInteractionEnd?: () => void;
 }
 
 export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
@@ -204,6 +219,8 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
   editingEnabled = true,
   onChangeWidgets,
   onChangeKeyboardHeight,
+  onInteractionStart,
+  onInteractionEnd,
 }) => {
   const { L } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -214,22 +231,15 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
   const widgets = ensureTeachingWidgets(config.teachingWidgets);
   const hasAnyVisible =
     widgets.chord.visible || widgets.staff.visible || widgets.jianpu.visible;
+  const hasBottomKeyboard = config.showKeyboard && hasBottomPianoKeyboard(config.layoutMode);
   const canResizePiano =
     Boolean(onChangeKeyboardHeight) &&
-    config.showKeyboard &&
-    config.layoutMode !== 'scroll' &&
-    config.layoutMode !== 'radial' &&
-    config.layoutMode !== 'mirror' &&
-    config.layoutMode !== 'orbit' &&
-    config.layoutMode !== 'tunnel' &&
-    config.layoutMode !== 'kaleidoscope' &&
-    config.layoutMode !== 'vortex' &&
+    hasBottomKeyboard &&
     (config.layoutMode === 'teaching' || hasAnyVisible);
 
-  const maxBottomY =
-    config.showKeyboard && config.layoutMode !== 'scroll'
-      ? Math.max(0.45, 1 - config.keyboardHeightRatio - 0.01)
-      : 0.98;
+  const maxBottomY = hasBottomKeyboard
+    ? Math.max(0.45, 1 - config.keyboardHeightRatio - 0.01)
+    : 0.99;
 
   const widgetsRef = useRef(widgets);
   widgetsRef.current = widgets;
@@ -237,6 +247,8 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
   onChangeRef.current = onChangeWidgets;
   const onChangePianoRef = useRef(onChangeKeyboardHeight);
   onChangePianoRef.current = onChangeKeyboardHeight;
+  const onInteractionEndRef = useRef(onInteractionEnd);
+  onInteractionEndRef.current = onInteractionEnd;
   const maxBottomYRef = useRef(maxBottomY);
   maxBottomYRef.current = maxBottomY;
 
@@ -339,7 +351,13 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
           }
         }
       } else {
-        if (dragState.kind === 'resize-e' || dragState.kind === 'resize-se') {
+        const kind = dragState.kind;
+        const affectsE = kind === 'resize-e' || kind === 'resize-ne' || kind === 'resize-se';
+        const affectsW = kind === 'resize-w' || kind === 'resize-nw' || kind === 'resize-sw';
+        const affectsS = kind === 'resize-s' || kind === 'resize-se' || kind === 'resize-sw';
+        const affectsN = kind === 'resize-n' || kind === 'resize-ne' || kind === 'resize-nw';
+
+        if (affectsE) {
           width = Math.max(meta.minW, Math.min(0.99 - orig.x, orig.width + dxNorm));
           if (!bypassSnap) {
             const rightEdge = orig.x + width;
@@ -352,7 +370,22 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
             }
           }
         }
-        if (dragState.kind === 'resize-s' || dragState.kind === 'resize-se') {
+        if (affectsW) {
+          const origRight = orig.x + orig.width;
+          let nextX = Math.max(0.01, Math.min(origRight - meta.minW, orig.x + dxNorm));
+          if (!bypassSnap) {
+            for (const target of xTargets) {
+              if (Math.abs(target - nextX) <= SNAP_THRESHOLD && origRight - target >= meta.minW) {
+                nextX = Math.max(0.01, target);
+                vGuides.push(target);
+                break;
+              }
+            }
+          }
+          x = nextX;
+          width = origRight - nextX;
+        }
+        if (affectsS) {
           height = Math.max(
             meta.minH,
             Math.min(Math.max(meta.minH, maxYLimit - orig.y), orig.height + dyNorm)
@@ -367,6 +400,21 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
               }
             }
           }
+        }
+        if (affectsN) {
+          const origBottom = orig.y + orig.height;
+          let nextY = Math.max(0.01, Math.min(origBottom - meta.minH, orig.y + dyNorm));
+          if (!bypassSnap) {
+            for (const target of yTargets) {
+              if (Math.abs(target - nextY) <= SNAP_THRESHOLD && origBottom - target >= meta.minH) {
+                nextY = Math.max(0.01, target);
+                hGuides.push(target);
+                break;
+              }
+            }
+          }
+          y = nextY;
+          height = origBottom - nextY;
         }
       }
 
@@ -386,6 +434,7 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
     const handleUp = () => {
       setDragState(null);
       setSnapGuides({ vertical: [], horizontal: [] });
+      onInteractionEndRef.current?.();
     };
 
     window.addEventListener('pointermove', handleMove);
@@ -414,6 +463,7 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
 
     const box = widgets[widget];
     setTopWidget(widget);
+    onInteractionStart?.();
     setDragState({
       mode: 'widget',
       widget,
@@ -436,6 +486,7 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
     e.stopPropagation();
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect || rect.height <= 0) return;
+    onInteractionStart?.();
     setDragState({
       mode: 'piano-height',
       startClientY: e.clientY,
@@ -468,6 +519,23 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
     });
   };
 
+  const alignOneWidget = (widget: WidgetKey, align: 'left' | 'center' | 'right') => {
+    const box = widgets[widget];
+    const nextX =
+      align === 'left'
+        ? 0.03
+        : align === 'center'
+        ? Math.max(0.01, Math.min(0.99 - box.width, (1 - box.width) * 0.5))
+        : Math.max(0.01, 0.97 - box.width);
+    onChangeWidgets({
+      ...widgets,
+      [widget]: {
+        ...box,
+        x: Number(nextX.toFixed(4)),
+      },
+    });
+  };
+
   const isDraggingPiano = dragState?.mode === 'piano-height';
   const clampedPianoRatio = Math.max(
     MIN_PIANO_RATIO,
@@ -477,7 +545,9 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
   return (
     <div
       ref={containerRef}
-      className="absolute inset-0 pointer-events-none overflow-hidden z-20"
+      className={`absolute inset-0 pointer-events-none overflow-hidden ${
+        dragState ? 'z-[35]' : 'z-20'
+      }`}
     >
       {/* Magnetic Snap Alignment Guide Lines */}
       {snapGuides.vertical.map((xPos, idx) => (
@@ -501,6 +571,7 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
         const isDragging = dragState?.mode === 'widget' && dragState.widget === key;
         const meta = WIDGET_META[key];
         const label = L(meta.cnLabel, meta.enLabel);
+        const stripInsideTop = box.y < 0.08;
 
         return (
           <div
@@ -513,23 +584,51 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
               top: `${box.y * 100}%`,
               width: `${box.width * 100}%`,
               height: `${box.height * 100}%`,
-              zIndex: topWidget === key ? 25 : 22,
+              zIndex: isDragging ? 38 : topWidget === key ? 25 : 22,
             }}
-            className={`absolute pointer-events-auto group rounded-xl cursor-grab active:cursor-grabbing select-none transition-colors ${
+            className={`absolute pointer-events-auto group rounded-xl cursor-grab active:cursor-grabbing select-none touch-none transition-colors ${
               isDragging
                 ? 'border-2 border-[#F2B705] bg-[#F2B705]/[0.05]'
                 : 'border border-dashed border-white/15 hover:border-[#F2B705]/75'
             }`}
           >
-            {/* Hover Control Strip */}
+            {/* Hover Control Strip (auto-flips inside when widget is near top edge so it never clips) */}
             <div
-              className={`absolute -top-7 left-0 flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#0B0D14]/92 border border-white/15 text-[10px] text-zinc-200 shadow-lg transition-opacity ${
+              className={`absolute ${
+                stripInsideTop ? 'top-1.5 left-1.5' : '-top-7 left-0'
+              } flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#0B0D14]/94 border border-white/15 text-[10px] text-zinc-200 shadow-lg transition-opacity z-20 ${
                 isDragging ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
               }`}
               onPointerDown={(e) => e.stopPropagation()}
             >
               <GripVertical className="w-3 h-3 text-[#F2B705]" />
               <span className="font-medium whitespace-nowrap">{label}</span>
+              <span className="h-3 w-px bg-white/15 mx-0.5" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => alignOneWidget(key, 'left')}
+                className="p-0.5 rounded text-zinc-400 hover:text-white"
+                title={L('贴靠左侧', 'Align left')}
+              >
+                <AlignStartHorizontal className="w-2.5 h-2.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => alignOneWidget(key, 'center')}
+                className="p-0.5 rounded text-zinc-400 hover:text-white"
+                title={L('水平居中', 'Align center')}
+              >
+                <AlignCenterHorizontal className="w-2.5 h-2.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => alignOneWidget(key, 'right')}
+                className="p-0.5 rounded text-zinc-400 hover:text-white"
+                title={L('贴靠右侧', 'Align right')}
+              >
+                <AlignEndHorizontal className="w-2.5 h-2.5" />
+              </button>
+              <span className="h-3 w-px bg-white/15 mx-0.5" aria-hidden="true" />
               <button
                 type="button"
                 onClick={() => resetOneWidget(key)}
@@ -548,19 +647,42 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
               </button>
             </div>
 
-            {/* Right Edge Resize */}
+            {/* 8-Way Edge & Corner Resize Handles */}
+            <div
+              onPointerDown={(e) => startInteraction(key, 'resize-n', e)}
+              className="absolute left-3 right-3 top-0 h-2.5 sm:h-2 cursor-ns-resize touch-none"
+              title={L('拖动调整上边缘高度', 'Drag top edge to resize')}
+            />
+            <div
+              onPointerDown={(e) => startInteraction(key, 'resize-w', e)}
+              className="absolute top-3 left-0 bottom-3 w-3 sm:w-2 cursor-ew-resize touch-none"
+              title={L('拖动调整左侧宽度', 'Drag left edge to resize')}
+            />
             <div
               onPointerDown={(e) => startInteraction(key, 'resize-e', e)}
-              className="absolute top-2 right-0 bottom-5 w-3 sm:w-2 cursor-ew-resize touch-none"
-              title={L('拖动调整宽度', 'Drag to resize width')}
+              className="absolute top-3 right-0 bottom-5 w-3 sm:w-2 cursor-ew-resize touch-none"
+              title={L('拖动调整右侧宽度', 'Drag right edge to resize')}
             />
-            {/* Bottom Edge Resize */}
             <div
               onPointerDown={(e) => startInteraction(key, 'resize-s', e)}
-              className="absolute left-2 right-5 bottom-0 h-3 sm:h-2 cursor-ns-resize touch-none"
-              title={L('拖动调整高度', 'Drag to resize height')}
+              className="absolute left-3 right-5 bottom-0 h-3 sm:h-2 cursor-ns-resize touch-none"
+              title={L('拖动调整高度', 'Drag bottom edge to resize')}
             />
-            {/* Corner SE Resize Grip */}
+            <div
+              onPointerDown={(e) => startInteraction(key, 'resize-nw', e)}
+              className="absolute left-0 top-0 w-4 h-4 cursor-nwse-resize touch-none"
+              title={L('拖动左上角缩放', 'Drag top-left corner to resize')}
+            />
+            <div
+              onPointerDown={(e) => startInteraction(key, 'resize-ne', e)}
+              className="absolute right-0 top-0 w-4 h-4 cursor-nesw-resize touch-none"
+              title={L('拖动右上角缩放', 'Drag top-right corner to resize')}
+            />
+            <div
+              onPointerDown={(e) => startInteraction(key, 'resize-sw', e)}
+              className="absolute left-0 bottom-0 w-4 h-4 cursor-nesw-resize touch-none"
+              title={L('拖动左下角缩放', 'Drag bottom-left corner to resize')}
+            />
             <div
               onPointerDown={(e) => startInteraction(key, 'resize-se', e)}
               className={`absolute right-0 bottom-0 w-7 h-7 sm:w-5 sm:h-5 cursor-nwse-resize touch-none flex items-end justify-end p-1.5 sm:p-1 transition-opacity ${
@@ -568,7 +690,7 @@ export const TeachingWidgetHandles: React.FC<TeachingWidgetHandlesProps> = ({
                   ? 'opacity-100 text-[#F2B705]'
                   : 'opacity-50 group-hover:opacity-100 text-zinc-400 hover:text-[#F2B705]'
               }`}
-              title={L('拖动等比例或自由缩放大小（按住 Alt 取消吸附）', 'Drag to resize (hold Alt to disable snap)')}
+              title={L('拖动调整大小（按住 Alt 取消吸附）', 'Drag to resize (hold Alt to disable snap)')}
             >
               <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
                 <path

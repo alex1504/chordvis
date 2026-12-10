@@ -946,7 +946,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     if (!qwertyEnabled) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat) return;
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -981,11 +981,19 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       }
     };
 
+    const onBlur = () => {
+      if (qwertyHeldMapRef.current.size === 0) return;
+      qwertyHeldMapRef.current.forEach((midi) => handleUserNoteOff(midi));
+      qwertyHeldMapRef.current.clear();
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [qwertyEnabled, qwertyOctaveOffset, handleUserNoteOn, handleUserNoteOff]);
@@ -994,6 +1002,19 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   useEffect(() => {
     let rafId = 0;
     let lastPerf = performance.now();
+    let lastUiTimeSyncPerf = 0;
+    let lastSyncedWaitingIdx = -2;
+    let lastSyncedStepsRef: PracticeStep[] | null = null;
+
+    const syncWaitingMidisIfChanged = (idx: number, steps: PracticeStep[], force = false) => {
+      if (!force && idx === lastSyncedWaitingIdx && steps === lastSyncedStepsRef) {
+        return;
+      }
+      lastSyncedWaitingIdx = idx;
+      lastSyncedStepsRef = steps;
+      const step = steps[idx];
+      setWaitingDisplayMidis(step ? step.targetDisplayMidis : []);
+    };
 
     const tick = (now: number) => {
       rafId = requestAnimationFrame(tick);
@@ -1009,6 +1030,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       const effectiveMode = mode === 'sheet' ? teachingSubModeRef.current : mode;
       const steps = stepsRef.current;
       const parsed = parsedMidiRef.current;
+      const uiThrottleMs = mode === 'sheet' ? 50 : 75;
 
       if (playing && !waiting) {
         let nextTime = songTimeRef.current + dt * speedRef.current;
@@ -1024,6 +1046,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           nextTime = loopARef.current;
           songTimeRef.current = nextTime;
           setSongTime(nextTime);
+          lastUiTimeSyncPerf = now;
           seekFlagRef.current = true;
           matchedInCurrentStepRef.current.clear();
           let loopIdx = 0;
@@ -1032,8 +1055,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           }
           nextStepIndexRef.current = loopIdx;
           setCompletedStepsCount(loopIdx);
-          const nextStep = steps[loopIdx];
-          setWaitingDisplayMidis(nextStep ? nextStep.targetDisplayMidis : []);
+          syncWaitingMidisIfChanged(loopIdx, steps, true);
           syncAccompanimentPlayback(true, false, nextTime);
         } else {
           // Wait Mode Trigger Check
@@ -1043,9 +1065,10 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               nextTime = curStep.time;
               songTimeRef.current = nextTime;
               setSongTime(nextTime);
+              lastUiTimeSyncPerf = now;
               setIsWaitingForKey(true);
               isWaitingRef.current = true;
-              setWaitingDisplayMidis(curStep.targetDisplayMidis);
+              syncWaitingMidisIfChanged(nextStepIndexRef.current, steps, true);
               setMatchedDisplayMidis(Array.from(matchedInCurrentStepRef.current));
               songAudioRef.current?.stop();
               setFeedbackTone('neutral');
@@ -1055,25 +1078,36 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               });
             } else {
               songTimeRef.current = nextTime;
-              setSongTime(nextTime);
+              if (now - lastUiTimeSyncPerf >= uiThrottleMs) {
+                lastUiTimeSyncPerf = now;
+                setSongTime(nextTime);
+              }
             }
           } else {
             // Flow / Watch Mode advance step pointer smoothly
+            let advanced = false;
             while (
               nextStepIndexRef.current < steps.length &&
               steps[nextStepIndexRef.current].time < nextTime - 0.3
             ) {
               nextStepIndexRef.current++;
+              advanced = true;
+            }
+            if (advanced) {
               setCompletedStepsCount(nextStepIndexRef.current);
             }
-            const nextStep = steps[nextStepIndexRef.current];
-            setWaitingDisplayMidis(nextStep ? nextStep.targetDisplayMidis : []);
+            syncWaitingMidisIfChanged(nextStepIndexRef.current, steps);
             songTimeRef.current = nextTime;
-            setSongTime(nextTime);
+            if (now - lastUiTimeSyncPerf >= uiThrottleMs) {
+              lastUiTimeSyncPerf = now;
+              setSongTime(nextTime);
+            }
           }
 
           // Check Song End
           if (nextTime >= parsed.duration + 0.8) {
+            setSongTime(nextTime);
+            lastUiTimeSyncPerf = now;
             setIsPlaying(false);
             isPlayingRef.current = false;
             setIsCompleted(true);

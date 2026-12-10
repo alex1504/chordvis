@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignCenterHorizontal,
+  AlignEndHorizontal,
+  AlignStartHorizontal,
   ArrowDown,
   ArrowUp,
   ChevronLeft,
@@ -17,7 +20,10 @@ import { KEY_SIGNATURE_OPTIONS, getVisualSemitoneShift } from '../lib/presets';
 import {
   AnalyzedMeasure,
   analyzeMidiMeasureScore,
-  midiToStaffNote,
+  findBarIndexAtTime,
+  formatAccidentalGlyph,
+  getKeySignatureSpec,
+  midiToKeySigStaffNote,
 } from '../lib/scoreNotation';
 import { VisualizerEngine } from '../lib/visualizerEngine';
 import {
@@ -48,7 +54,76 @@ interface TeachingScoreStageProps {
   onChangeKeyboardHeight?: (ratio: number) => void;
 }
 
-const FLAT_TONICS = new Set([1, 3, 5, 6, 8, 10]);
+type FreeInteractionKind =
+  | 'move'
+  | 'resize-n'
+  | 'resize-s'
+  | 'resize-e'
+  | 'resize-w'
+  | 'resize-ne'
+  | 'resize-nw'
+  | 'resize-se'
+  | 'resize-sw';
+
+const FREE_MIN_SIZES: Record<TeachingModuleId, { minW: number; minH: number }> = {
+  chord: { minW: 260, minH: 120 },
+  staff: { minW: 320, minH: 168 },
+  taiwan: { minW: 320, minH: 158 },
+};
+
+function computeDefaultFreeBoxes(
+  stageW: number,
+  stageH: number
+): Record<TeachingModuleId, { x: number; y: number; width: number; height: number }> {
+  const safeW = Math.max(480, stageW);
+  const safeH = Math.max(360, stageH);
+  const pad = 16;
+  const gap = 12;
+  const usableW = Math.max(360, safeW - pad * 2);
+  const chordW = Math.max(280, Math.min(440, Math.round(usableW * 0.36)));
+  const staffW = Math.max(340, Math.min(720, Math.round(usableW - chordW - gap)));
+  const topH = Math.max(150, Math.min(220, Math.round(safeH * 0.42)));
+  const jianpuW = Math.max(360, Math.min(usableW, Math.round(usableW * 0.86)));
+  const jianpuH = Math.max(168, Math.min(250, Math.round(safeH - topH - pad * 2 - gap)));
+
+  return {
+    chord: {
+      x: pad,
+      y: pad,
+      width: chordW,
+      height: Math.min(topH, 168),
+    },
+    staff: {
+      x: Math.min(safeW - staffW - pad, pad + chordW + gap),
+      y: pad,
+      width: staffW,
+      height: topH,
+    },
+    taiwan: {
+      x: Math.max(pad, Math.round((safeW - jianpuW) * 0.5)),
+      y: Math.max(pad + 60, Math.min(safeH - jianpuH - pad, pad + topH + gap)),
+      width: jianpuW,
+      height: jianpuH,
+    },
+  };
+}
+
+function clampFreeBox(
+  box: { x: number; y: number; width: number; height: number },
+  stageW: number,
+  stageH: number,
+  id: TeachingModuleId
+): { x: number; y: number; width: number; height: number } {
+  const { minW, minH } = FREE_MIN_SIZES[id];
+  const pad = 10;
+  const maxW = Math.max(minW, stageW - pad * 2);
+  const maxH = Math.max(minH, stageH - pad * 2);
+  const width = Math.max(minW, Math.min(maxW, Math.round(box.width)));
+  const height = Math.max(minH, Math.min(maxH, Math.round(box.height)));
+  const x = Math.max(pad, Math.min(Math.max(pad, stageW - width - pad), Math.round(box.x)));
+  const y = Math.max(pad, Math.min(Math.max(pad, stageH - height - pad), Math.round(box.y)));
+  return { x, y, width, height };
+}
 
 export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
   parsedMidi,
@@ -83,12 +158,16 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
   const [zOrder, setZOrder] = useState<TeachingModuleId[]>(['chord', 'staff', 'taiwan']);
   const [draggingId, setDraggingId] = useState<TeachingModuleId | null>(null);
   const [resizingKeyboard, setResizingKeyboard] = useState(false);
+  const [stageBounds, setStageBounds] = useState<{ width: number; height: number }>({
+    width: 1024,
+    height: 520,
+  });
   const dragStartRef = useRef<{
     id: TeachingModuleId;
+    kind: FreeInteractionKind;
     pointerX: number;
     pointerY: number;
-    origX: number;
-    origY: number;
+    origBox: { x: number; y: number; width: number; height: number };
   } | null>(null);
   const kbResizeStartRef = useRef<{
     startY: number;
@@ -97,6 +176,34 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
   } | null>(null);
   const onChangeKbRef = useRef(onChangeKeyboardHeight);
   onChangeKbRef.current = onChangeKeyboardHeight;
+
+  // Track real free-canvas stage dimensions (responds to window resize & right sidebar collapse/expand)
+  useEffect(() => {
+    const el = stageContainerRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const syncBounds = () => {
+      rafId = 0;
+      const rect = el.getBoundingClientRect();
+      const nextW = Math.round(rect.width);
+      const nextH = Math.round(rect.height);
+      if (nextW > 0 && nextH > 0) {
+        setStageBounds((prev) =>
+          prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }
+        );
+      }
+    };
+    syncBounds();
+    const ro = new ResizeObserver(() => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(syncBounds);
+    });
+    ro.observe(el);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     if (!resizingKeyboard) return;
@@ -122,8 +229,8 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
   }, [resizingKeyboard]);
 
   const tonicPc = config.fingeringDisplayKey ?? 0;
-  const preferFlat = FLAT_TONICS.has(tonicPc);
   const keySigInfo = KEY_SIGNATURE_OPTIONS[tonicPc] ?? KEY_SIGNATURE_OPTIONS[0];
+  const keySigSpec = useMemo(() => getKeySignatureSpec(tonicPc), [tonicPc]);
   const visualShift = getVisualSemitoneShift(config);
 
   const score = useMemo(
@@ -131,8 +238,9 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
       analyzeMidiMeasureScore(parsedMidi, tonicPc, {
         chordGranularity: teachingConfig.chordGranularity,
         taiwanVoice: teachingConfig.taiwanVoice,
+        semitoneShift: visualShift,
       }),
-    [parsedMidi, tonicPc, teachingConfig.chordGranularity, teachingConfig.taiwanVoice]
+    [parsedMidi, tonicPc, visualShift, teachingConfig.chordGranularity, teachingConfig.taiwanVoice]
   );
 
   // Reset manual bar page when song changes
@@ -141,9 +249,8 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
   }, [parsedMidi]);
 
   const currentBarIndex = useMemo(() => {
-    const idx = Math.floor(Math.max(0, songTime) / Math.max(0.25, score.barDuration));
-    return Math.max(0, Math.min(score.measures.length - 1, idx));
-  }, [songTime, score.barDuration, score.measures.length]);
+    return findBarIndexAtTime(score, songTime);
+  }, [songTime, score]);
 
   // Reset manual page override when playback moves bars cleanly or stays near current view
   const barsPerPage = teachingConfig.taiwanBarCount;
@@ -282,31 +389,129 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
     return engine.hitTestCleanKeyboard(normX, normY, config, parsedMidi);
   };
 
-  // Free drag handlers
+  // Resolve current absolute free box for a module (falls back to clean non-overlapping defaults if legacy {0,0})
+  const defaultFreeBoxes = useMemo(
+    () => computeDefaultFreeBoxes(stageBounds.width, stageBounds.height),
+    [stageBounds.width, stageBounds.height]
+  );
+
+  const getResolvedFreeBox = (id: TeachingModuleId) => {
+    const def = defaultFreeBoxes[id];
+    const savedPos = teachingConfig.freePositions?.[id];
+    const savedSize = teachingConfig.freeSizes?.[id];
+    const hasCustomPos =
+      savedPos &&
+      (savedPos.x > 0 || savedPos.y > 0) &&
+      Boolean(savedSize && savedSize.width > 0 && savedSize.height > 0);
+    const raw = hasCustomPos
+      ? {
+          x: savedPos.x,
+          y: savedPos.y,
+          width: savedSize!.width,
+          height: savedSize!.height,
+        }
+      : {
+          x: savedSize ? (savedPos?.x ?? def.x) : def.x,
+          y: savedSize ? (savedPos?.y ?? def.y) : def.y,
+          width: savedSize?.width ?? def.width,
+          height: savedSize?.height ?? def.height,
+        };
+    return clampFreeBox(raw, stageBounds.width, stageBounds.height, id);
+  };
+
+  const ensureInitializedFreeLayout = (prev: TeachingScoreConfig): TeachingScoreConfig => {
+    const hasSizes =
+      prev.freeSizes?.chord && prev.freeSizes?.staff && prev.freeSizes?.taiwan;
+    if (hasSizes) {
+      return { ...prev, moveMode: 'free' };
+    }
+    const rect = stageContainerRef.current?.getBoundingClientRect();
+    const w = rect && rect.width > 0 ? Math.round(rect.width) : stageBounds.width;
+    const h = rect && rect.height > 0 ? Math.round(rect.height) : stageBounds.height;
+    const defs = computeDefaultFreeBoxes(w, h);
+    return {
+      ...prev,
+      moveMode: 'free',
+      freePositions: {
+        chord: { x: defs.chord.x, y: defs.chord.y },
+        staff: { x: defs.staff.x, y: defs.staff.y },
+        taiwan: { x: defs.taiwan.x, y: defs.taiwan.y },
+      },
+      freeSizes: {
+        chord: { width: defs.chord.width, height: defs.chord.height },
+        staff: { width: defs.staff.width, height: defs.staff.height },
+        taiwan: { width: defs.taiwan.width, height: defs.taiwan.height },
+      },
+    };
+  };
+
+  // Free drag & 8-way resize handlers
   const bringToFront = (id: TeachingModuleId) => {
     setZOrder((prev) => [...prev.filter((x) => x !== id), id]);
   };
 
-  const handleDragStart = (id: TeachingModuleId, e: React.PointerEvent<HTMLElement>) => {
+  const handleFreeInteractionStart = (
+    id: TeachingModuleId,
+    kind: FreeInteractionKind,
+    e: React.PointerEvent<HTMLElement>
+  ) => {
     if (teachingConfig.lockPositions) return;
     e.preventDefault();
     e.stopPropagation();
     bringToFront(id);
 
-    // If user drags a card while in dock mode, automatically switch to free drag mode cleanly
-    if (teachingConfig.moveMode !== 'free') {
-      onUpdateTeachingConfig((prev) => ({ ...prev, moveMode: 'free' }));
+    const rect = stageContainerRef.current?.getBoundingClientRect();
+    const liveW = rect && rect.width > 0 ? Math.round(rect.width) : stageBounds.width;
+    const liveH = rect && rect.height > 0 ? Math.round(rect.height) : stageBounds.height;
+    const defs = computeDefaultFreeBoxes(liveW, liveH);
+    const hasSizes = Boolean(teachingConfig.freeSizes?.[id]);
+    const origBox =
+      teachingConfig.moveMode === 'free' && hasSizes
+        ? clampFreeBox(getResolvedFreeBox(id), liveW, liveH, id)
+        : defs[id];
+
+    if (teachingConfig.moveMode !== 'free' || !hasSizes) {
+      onUpdateTeachingConfig((prev) => ensureInitializedFreeLayout(prev));
     }
 
-    const pos = teachingConfig.freePositions[id] ?? { x: 0, y: 0 };
     dragStartRef.current = {
       id,
+      kind,
       pointerX: e.clientX,
       pointerY: e.clientY,
-      origX: pos.x,
-      origY: pos.y,
+      origBox,
     };
     setDraggingId(id);
+  };
+
+  const alignFreeModule = (id: TeachingModuleId, align: 'left' | 'center' | 'right') => {
+    if (teachingConfig.lockPositions) return;
+    const rect = stageContainerRef.current?.getBoundingClientRect();
+    const liveW = rect && rect.width > 0 ? Math.round(rect.width) : stageBounds.width;
+    const liveH = rect && rect.height > 0 ? Math.round(rect.height) : stageBounds.height;
+    const cur = getResolvedFreeBox(id);
+    const targetX =
+      align === 'left'
+        ? 14
+        : align === 'center'
+        ? Math.round((liveW - cur.width) / 2)
+        : Math.round(liveW - cur.width - 14);
+    const clamped = clampFreeBox({ ...cur, x: targetX }, liveW, liveH, id);
+
+    onUpdateTeachingConfig((prev) => {
+      const initialized = ensureInitializedFreeLayout(prev);
+      return {
+        ...initialized,
+        freePositions: {
+          ...initialized.freePositions,
+          [id]: { x: clamped.x, y: clamped.y },
+        },
+        freeSizes: {
+          ...initialized.freeSizes,
+          [id]: { width: clamped.width, height: clamped.height },
+        },
+      };
+    });
   };
 
   useEffect(() => {
@@ -319,17 +524,52 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
       const dy = e.clientY - start.pointerY;
 
       const stageRect = stageContainerRef.current?.getBoundingClientRect();
-      const maxOffsetX = stageRect ? Math.max(180, stageRect.width * 0.48) : 420;
-      const maxOffsetY = stageRect ? Math.max(120, stageRect.height * 0.55) : 320;
+      const boundW = stageRect && stageRect.width > 0 ? Math.round(stageRect.width) : stageBounds.width;
+      const boundH = stageRect && stageRect.height > 0 ? Math.round(stageRect.height) : stageBounds.height;
+      const { minW, minH } = FREE_MIN_SIZES[start.id];
+      const pad = 10;
 
-      const clampedX = Math.max(-maxOffsetX, Math.min(maxOffsetX, Math.round(start.origX + dx)));
-      const clampedY = Math.max(-maxOffsetY, Math.min(maxOffsetY, Math.round(start.origY + dy)));
+      const next = { ...start.origBox };
+      const kind = start.kind;
+      if (kind === 'move') {
+        next.x = start.origBox.x + dx;
+        next.y = start.origBox.y + dy;
+      } else {
+        const affectsE = kind === 'resize-e' || kind === 'resize-ne' || kind === 'resize-se';
+        const affectsW = kind === 'resize-w' || kind === 'resize-nw' || kind === 'resize-sw';
+        const affectsS = kind === 'resize-s' || kind === 'resize-se' || kind === 'resize-sw';
+        const affectsN = kind === 'resize-n' || kind === 'resize-ne' || kind === 'resize-nw';
 
+        if (affectsE) {
+          next.width = Math.max(minW, Math.min(boundW - start.origBox.x - pad, start.origBox.width + dx));
+        }
+        if (affectsW) {
+          const origRight = start.origBox.x + start.origBox.width;
+          const nextX = Math.max(pad, Math.min(origRight - minW, start.origBox.x + dx));
+          next.x = nextX;
+          next.width = origRight - nextX;
+        }
+        if (affectsS) {
+          next.height = Math.max(minH, Math.min(boundH - start.origBox.y - pad, start.origBox.height + dy));
+        }
+        if (affectsN) {
+          const origBottom = start.origBox.y + start.origBox.height;
+          const nextY = Math.max(pad, Math.min(origBottom - minH, start.origBox.y + dy));
+          next.y = nextY;
+          next.height = origBottom - nextY;
+        }
+      }
+
+      const clamped = clampFreeBox(next, boundW, boundH, start.id);
       onUpdateTeachingConfig((prev) => ({
         ...prev,
         freePositions: {
           ...prev.freePositions,
-          [start.id]: { x: clampedX, y: clampedY },
+          [start.id]: { x: clamped.x, y: clamped.y },
+        },
+        freeSizes: {
+          ...(prev.freeSizes ?? {}),
+          [start.id]: { width: clamped.width, height: clamped.height },
         },
       }));
     };
@@ -347,7 +587,7 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
-  }, [draggingId, onUpdateTeachingConfig]);
+  }, [draggingId, onUpdateTeachingConfig, stageBounds.width, stageBounds.height]);
 
   const moveModuleInOrder = (id: TeachingModuleId, dir: -1 | 1) => {
     onUpdateTeachingConfig((prev) => {
@@ -380,11 +620,12 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
     return parsedMidi.notes.filter((n) => {
       if (handMode === 'right' && n.hand !== 'right') return false;
       if (handMode === 'left' && n.hand !== 'left') return false;
-      return n.time + n.duration > staffWindowStart - 0.02 && n.time < staffWindowEnd - 0.02;
+      // Only plot notes starting in this window so ties from prior bar never overlap the clef
+      return n.time >= staffWindowStart - 0.02 && n.time < staffWindowEnd - 0.02;
     });
   }, [parsedMidi.notes, handMode, staffWindowStart, staffWindowEnd]);
 
-  // Helper to render movable card wrapper
+  // Helper to render movable card wrapper (docked flow vs true absolute-positioned resizable window)
   const renderMovableCard = (
     id: TeachingModuleId,
     title: string,
@@ -392,7 +633,7 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
     body: React.ReactNode
   ) => {
     const isFree = teachingConfig.moveMode === 'free';
-    const pos = teachingConfig.freePositions[id] ?? { x: 0, y: 0 };
+    const freeBox = isFree ? getResolvedFreeBox(id) : null;
     const orderIdx = teachingConfig.moduleOrder.indexOf(id);
     const zIndex = 10 + Math.max(0, zOrder.indexOf(id));
 
@@ -403,26 +644,41 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
           if (isFree) bringToFront(id);
         }}
         style={
-          isFree
+          isFree && freeBox
             ? {
-                transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
+                position: 'absolute',
+                left: `${freeBox.x}px`,
+                top: `${freeBox.y}px`,
+                width: `${freeBox.width}px`,
+                height: `${freeBox.height}px`,
                 zIndex,
               }
             : undefined
         }
         className={`rounded-xl border bg-[#0E1017]/95 backdrop-blur-sm transition-shadow flex flex-col ${
+          isFree ? 'overflow-hidden' : ''
+        } ${
           draggingId === id
             ? 'border-[#F2B705] shadow-2xl shadow-black/60'
             : 'border-white/[0.09] hover:border-white/[0.18]'
         }`}
       >
-        <div className="px-3.5 py-2 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-[#12151F]/80 rounded-t-xl select-none">
+        <div
+          onPointerDown={
+            isFree && !teachingConfig.lockPositions
+              ? (e) => handleFreeInteractionStart(id, 'move', e)
+              : undefined
+          }
+          className={`px-3.5 py-2 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-[#12151F]/80 rounded-t-xl select-none shrink-0 ${
+            isFree && !teachingConfig.lockPositions ? 'cursor-grab active:cursor-grabbing touch-none' : ''
+          }`}
+        >
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onPointerDown={(e) => handleDragStart(id, e)}
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'move', e)}
               disabled={teachingConfig.lockPositions}
-              className={`p-1 rounded text-zinc-400 hover:text-[#F2B705] hover:bg-white/[0.06] transition-colors shrink-0 ${
+              className={`p-1 rounded text-zinc-400 hover:text-[#F2B705] hover:bg-white/[0.06] transition-colors shrink-0 touch-none ${
                 teachingConfig.lockPositions
                   ? 'opacity-35 cursor-not-allowed'
                   : 'cursor-grab active:cursor-grabbing'
@@ -439,8 +695,40 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
             <span className="text-xs font-semibold text-zinc-200 truncate">{title}</span>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div
+            className="flex items-center gap-1.5 shrink-0"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             {headerExtra}
+
+            {isFree && !teachingConfig.lockPositions && (
+              <div className="hidden sm:flex items-center gap-0.5 rounded bg-[#08090D]/80 border border-white/[0.07] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => alignFreeModule(id, 'left')}
+                  className="p-0.5 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.07]"
+                  title={L('贴靠左侧', 'Align left')}
+                >
+                  <AlignStartHorizontal className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => alignFreeModule(id, 'center')}
+                  className="p-0.5 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.07]"
+                  title={L('水平居中', 'Align center')}
+                >
+                  <AlignCenterHorizontal className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => alignFreeModule(id, 'right')}
+                  className="p-0.5 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.07]"
+                  title={L('贴靠右侧', 'Align right')}
+                >
+                  <AlignEndHorizontal className="w-3 h-3" />
+                </button>
+              </div>
+            )}
 
             {!isFree && (
               <>
@@ -481,7 +769,51 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
           </div>
         </div>
 
-        <div className="p-3.5">{body}</div>
+        <div className={isFree ? 'p-3 flex-1 min-h-0 overflow-auto studio-scroll' : 'p-3.5'}>
+          {body}
+        </div>
+
+        {isFree && !teachingConfig.lockPositions && (
+          <>
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-n', e)}
+              className="absolute left-3 right-3 top-0 h-2 cursor-ns-resize touch-none"
+            />
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-w', e)}
+              className="absolute top-3 left-0 bottom-3 w-2.5 sm:w-2 cursor-ew-resize touch-none"
+            />
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-e', e)}
+              className="absolute top-3 right-0 bottom-5 w-3 sm:w-2 cursor-ew-resize touch-none"
+            />
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-s', e)}
+              className="absolute left-3 right-5 bottom-0 h-3 sm:h-2 cursor-ns-resize touch-none"
+            />
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-nw', e)}
+              className="absolute left-0 top-0 w-4 h-4 cursor-nwse-resize touch-none"
+            />
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-ne', e)}
+              className="absolute right-0 top-0 w-4 h-4 cursor-nesw-resize touch-none"
+            />
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-sw', e)}
+              className="absolute left-0 bottom-0 w-4 h-4 cursor-nesw-resize touch-none"
+            />
+            <div
+              onPointerDown={(e) => handleFreeInteractionStart(id, 'resize-se', e)}
+              className="absolute right-0 bottom-0 w-7 h-7 sm:w-5 sm:h-5 cursor-nwse-resize touch-none flex items-end justify-end p-1.5 sm:p-1 text-zinc-500 hover:text-[#F2B705]"
+              title={L('拖动调整面板大小', 'Drag to resize panel')}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
+                <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+              </svg>
+            </div>
+          </>
+        )}
       </section>
     );
   };
@@ -551,9 +883,10 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
 
     const svgW = 920;
     const svgH = showTreble && showBass ? 182 : 106;
-    const leftPad = 64;
+    const keySigWidth = keySigSpec.sigCount > 0 ? keySigSpec.sigCount * 9.5 + 10 : 0;
+    const leftPad = 64 + keySigWidth;
     const rightPad = 24;
-    const plotW = svgW - leftPad - rightPad;
+    const plotW = Math.max(240, svgW - leftPad - rightPad);
 
     // Staff coordinate helpers: 1 diatonic step = 5px (line spacing = 10px)
     const stepPx = 5;
@@ -572,14 +905,12 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
     const computeLedgerYs = (step: number, clef: 'treble' | 'bass'): number[] => {
       const ys: number[] = [];
       if (clef === 'treble') {
-        // Treble lines: steps 2, 4, 6, 8, 10
         if (step <= 0) {
           for (let s = 0; s >= step; s -= 2) ys.push(yForTrebleStep(s));
         } else if (step >= 12) {
           for (let s = 12; s <= step; s += 2) ys.push(yForTrebleStep(s));
         }
       } else {
-        // Bass lines: steps -10, -8, -6, -4, -2
         if (step >= 0) {
           for (let s = 0; s <= step; s += 2) ys.push(yForBassStep(s));
         } else if (step <= -12) {
@@ -588,6 +919,8 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
       }
       return ys;
     };
+
+    const keySigGlyph = keySigSpec.sigType === 'sharp' ? '♯' : '♭';
 
     return renderMovableCard(
       'staff',
@@ -689,6 +1022,40 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
               </text>
             )}
 
+            {/* Key signature accidentals */}
+            {keySigSpec.sigCount > 0 && (
+              <g>
+                {showTreble &&
+                  keySigSpec.trebleSigSteps.map((step, idx) => (
+                    <text
+                      key={`t-ks-${idx}`}
+                      x={56 + idx * 9.5}
+                      y={yForTrebleStep(step) + 4.5}
+                      fill="#CBD5E1"
+                      fontSize="13"
+                      fontWeight="600"
+                      textAnchor="middle"
+                    >
+                      {keySigGlyph}
+                    </text>
+                  ))}
+                {showBass &&
+                  keySigSpec.bassSigSteps.map((step, idx) => (
+                    <text
+                      key={`b-ks-${idx}`}
+                      x={56 + idx * 9.5}
+                      y={yForBassStep(step) + 4.5}
+                      fill="#CBD5E1"
+                      fontSize="13"
+                      fontWeight="600"
+                      textAnchor="middle"
+                    >
+                      {keySigGlyph}
+                    </text>
+                  ))}
+              </g>
+            )}
+
             {/* Measure dividers & bar numbers */}
             {staffMeasures.map((m, idx) => {
               const bx =
@@ -733,7 +1100,8 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
             {/* Song notes on staff */}
             {staffNotesInWindow.map((n) => {
               const displayMidi = Math.max(21, Math.min(108, n.midi + visualShift));
-              const staffInfo = midiToStaffNote(displayMidi, preferFlat);
+              const staffInfo = midiToKeySigStaffNote(displayMidi, tonicPc);
+              const accGlyph = formatAccidentalGlyph(staffInfo.inlineAccidental);
 
               const useTreble =
                 teachingConfig.staffClefs === 'treble' ||
@@ -746,8 +1114,10 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
                 clef === 'treble'
                   ? yForTrebleStep(staffInfo.diatonicStep)
                   : yForBassStep(staffInfo.diatonicStep);
-              const nx =
-                leftPad + ((n.time - staffWindowStart) / staffWindowDur) * plotW;
+              const nx = Math.max(
+                leftPad + 6,
+                leftPad + ((n.time - staffWindowStart) / staffWindowDur) * plotW
+              );
 
               const isActive =
                 songTime >= n.time - 0.04 && songTime <= n.time + n.duration + 0.04;
@@ -794,8 +1164,8 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
                     />
                   )}
 
-                  {/* Accidental */}
-                  {staffInfo.accidental && (
+                  {/* Key-signature-aware Accidental (♯ / ♭ / ♮) */}
+                  {accGlyph && (
                     <text
                       x={nx - 14}
                       y={ny + 4}
@@ -803,7 +1173,7 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
                       fontSize="12"
                       fontWeight="700"
                     >
-                      {staffInfo.accidental === '#' ? '♯' : '♭'}
+                      {accGlyph}
                     </text>
                   )}
 
@@ -824,7 +1194,8 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
 
             {/* Live user-played notes overlay at playhead */}
             {userHeldMidisList.map((rawMidi) => {
-              const staffInfo = midiToStaffNote(rawMidi, preferFlat);
+              const staffInfo = midiToKeySigStaffNote(rawMidi, tonicPc);
+              const accGlyph = formatAccidentalGlyph(staffInfo.inlineAccidental);
               const useTreble =
                 teachingConfig.staffClefs === 'treble' ||
                 (teachingConfig.staffClefs === 'grand' && rawMidi >= 60);
@@ -852,7 +1223,7 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
                       strokeWidth="1.3"
                     />
                   ))}
-                  {staffInfo.accidental && (
+                  {accGlyph && (
                     <text
                       x={playheadX - 15}
                       y={ny + 4}
@@ -860,7 +1231,7 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
                       fontSize="12"
                       fontWeight="700"
                     >
-                      {staffInfo.accidental === '#' ? '♯' : '♭'}
+                      {accGlyph}
                     </text>
                   )}
                   <ellipse
@@ -1200,7 +1571,7 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
             <button
               type="button"
               onClick={() =>
-                onUpdateTeachingConfig((prev) => ({ ...prev, moveMode: 'free' }))
+                onUpdateTeachingConfig((prev) => ensureInitializedFreeLayout(prev))
               }
               className={`px-2.5 py-1 rounded-md font-medium transition-colors flex items-center gap-1 ${
                 teachingConfig.moveMode === 'free'
@@ -1289,7 +1660,11 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
       {/* Movable Score Modules Area */}
       <div
         ref={stageContainerRef}
-        className="flex-1 min-h-0 overflow-y-auto studio-scroll p-3 sm:p-4 space-y-3 relative"
+        className={`flex-1 min-h-0 relative ${
+          teachingConfig.moveMode === 'free'
+            ? 'overflow-hidden'
+            : 'overflow-y-auto studio-scroll p-3 sm:p-4 space-y-3'
+        }`}
       >
         {orderedModules.length === 0 ? (
           <div className="h-full min-h-[160px] rounded-xl border border-dashed border-white/10 flex flex-col items-center justify-center gap-2 text-xs text-zinc-400">

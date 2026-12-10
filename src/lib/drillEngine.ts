@@ -2,6 +2,14 @@ import { LivePianoAudioEngine } from './audioEngine';
 import { Locale, getCurrentLocale, tl } from './i18n';
 import { midiToNoteName } from './midiInput';
 import {
+  getKeySignatureSpec,
+  midiToKeySigStaffNote,
+  KeySignatureSpec,
+  KeySigStaffNote,
+} from './scoreNotation';
+export { getKeySignatureSpec, midiToKeySigStaffNote };
+export type { KeySignatureSpec, KeySigStaffNote };
+import {
   DrillWeakStat,
   IntervalDirection,
   IntervalDrillConfig,
@@ -100,155 +108,6 @@ export function formatIntervalPromptText(
     : `Listen and play the target note on the keyboard (root ${rootName}, ${dirLabelEn})`;
 }
 
-export interface KeySignatureSpec {
-  tonicPc: number;
-  label: string;
-  preferFlat: boolean;
-  sigType: 'none' | 'sharp' | 'flat';
-  sigCount: number;
-  // Diatonic letters 0..6 (C=0..B=6) altered by key signature: +1 sharp, -1 flat, 0 natural
-  letterAlterations: number[];
-  // Staff diatonicStep positions for rendering key signature accidentals on staff
-  trebleSigSteps: number[];
-  bassSigSteps: number[];
-  scalePcs: number[];
-}
-
-const TREBLE_SHARP_STEPS = [10, 7, 11, 8, 5, 9, 6]; // F5, C5, G5, D5, A4, E5, B4
-const BASS_SHARP_STEPS = [-4, -7, -3, -6, -9, -5, -8]; // F3, C3, G3, D3, A2, E3, B2
-const SHARP_LETTER_ORDER = [3, 0, 4, 1, 5, 2, 6]; // F, C, G, D, A, E, B
-
-const TREBLE_FLAT_STEPS = [6, 9, 5, 8, 4, 7, 3]; // B4, E5, A4, D5, G4, C5, F4
-const BASS_FLAT_STEPS = [-8, -5, -9, -6, -10, -7, -11]; // B2, E3, A2, D3, G2, C3, F2
-const FLAT_LETTER_ORDER = [6, 2, 5, 1, 4, 0, 3]; // B, E, A, D, G, C, F
-
-const KEY_ACCIDENTAL_COUNTS: Record<number, { type: 'none' | 'sharp' | 'flat'; count: number }> = {
-  0: { type: 'none', count: 0 }, // C
-  1: { type: 'flat', count: 5 }, // Db
-  2: { type: 'sharp', count: 2 }, // D
-  3: { type: 'flat', count: 3 }, // Eb
-  4: { type: 'sharp', count: 4 }, // E
-  5: { type: 'flat', count: 1 }, // F
-  6: { type: 'flat', count: 6 }, // Gb
-  7: { type: 'sharp', count: 1 }, // G
-  8: { type: 'flat', count: 4 }, // Ab
-  9: { type: 'sharp', count: 3 }, // A
-  10: { type: 'flat', count: 2 }, // Bb
-  11: { type: 'sharp', count: 5 }, // B
-};
-
-const MAJOR_SCALE_INTERVALS = [0, 2, 4, 5, 7, 9, 11];
-const NATURAL_LETTER_PC = [0, 2, 4, 5, 7, 9, 11];
-
-export function getKeySignatureSpec(tonicPc: number): KeySignatureSpec {
-  const pc = ((tonicPc % 12) + 12) % 12;
-  const cfg = KEY_ACCIDENTAL_COUNTS[pc] ?? { type: 'none', count: 0 };
-  const letterAlterations = [0, 0, 0, 0, 0, 0, 0];
-
-  if (cfg.type === 'sharp') {
-    for (let i = 0; i < cfg.count; i++) {
-      letterAlterations[SHARP_LETTER_ORDER[i]] = 1;
-    }
-  } else if (cfg.type === 'flat') {
-    for (let i = 0; i < cfg.count; i++) {
-      letterAlterations[FLAT_LETTER_ORDER[i]] = -1;
-    }
-  }
-
-  const trebleSigSteps =
-    cfg.type === 'sharp'
-      ? TREBLE_SHARP_STEPS.slice(0, cfg.count)
-      : cfg.type === 'flat'
-      ? TREBLE_FLAT_STEPS.slice(0, cfg.count)
-      : [];
-  const bassSigSteps =
-    cfg.type === 'sharp'
-      ? BASS_SHARP_STEPS.slice(0, cfg.count)
-      : cfg.type === 'flat'
-      ? BASS_FLAT_STEPS.slice(0, cfg.count)
-      : [];
-
-  return {
-    tonicPc: pc,
-    label: `${pc}`,
-    preferFlat: cfg.type === 'flat',
-    sigType: cfg.type,
-    sigCount: cfg.count,
-    letterAlterations,
-    trebleSigSteps,
-    bassSigSteps,
-    scalePcs: MAJOR_SCALE_INTERVALS.map((iv) => (pc + iv) % 12),
-  };
-}
-
-export interface KeySigStaffNote {
-  midi: number;
-  diatonicStep: number; // 0 = C4
-  inlineAccidental: '' | '#' | 'b' | 'n'; // accidental drawn next to notehead relative to key sig
-  noteName: string;
-}
-
-const SHARP_STEP_IN_OCTAVE = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
-const FLAT_STEP_IN_OCTAVE = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6];
-
-export function midiToKeySigStaffNote(midi: number, keyTonicPc = 0): KeySigStaffNote {
-  const clamped = Math.max(21, Math.min(108, Math.round(midi)));
-  const pc = ((clamped % 12) + 12) % 12;
-  const spec = getKeySignatureSpec(keyTonicPc);
-  const preferFlat = spec.preferFlat;
-
-  // Check if pc matches any letter's altered pitch class in this key signature cleanly
-  let chosenLetter = -1;
-  let octaveAdjust = 0;
-  for (let letter = 0; letter < 7; letter++) {
-    const keyPc = (NATURAL_LETTER_PC[letter] + spec.letterAlterations[letter] + 12) % 12;
-    if (keyPc === pc) {
-      chosenLetter = letter;
-      // Handle Cb enharmonic wrap (Cb5 has pc 11, letter 0, midi 71 -> octave 5)
-      if (letter === 0 && spec.letterAlterations[letter] === -1 && pc === 11) {
-        octaveAdjust = 1;
-      } else if (letter === 6 && spec.letterAlterations[letter] === 1 && pc === 0) {
-        octaveAdjust = -1;
-      }
-      break;
-    }
-  }
-
-  let baseOctave = Math.floor(clamped / 12) - 1;
-
-  if (chosenLetter >= 0) {
-    const octave = baseOctave + octaveAdjust;
-    const diatonicStep = (octave - 4) * 7 + chosenLetter;
-    return {
-      midi: clamped,
-      diatonicStep,
-      inlineAccidental: '',
-      noteName: midiToNoteName(clamped),
-    };
-  }
-
-  // Non-diatonic note in this key: choose natural letter spelling, and check whether natural sign is needed
-  const stepOffset = preferFlat ? FLAT_STEP_IN_OCTAVE[pc] : SHARP_STEP_IN_OCTAVE[pc];
-  const naturalPc = NATURAL_LETTER_PC[stepOffset];
-  const targetAlt =
-    pc === naturalPc ? 0 : (pc - naturalPc + 12) % 12 === 1 ? 1 : -1;
-  const keySigAlt = spec.letterAlterations[stepOffset];
-
-  let inlineAccidental: '' | '#' | 'b' | 'n' = '';
-  if (targetAlt !== keySigAlt) {
-    if (targetAlt === 0) inlineAccidental = 'n';
-    else if (targetAlt === 1) inlineAccidental = '#';
-    else inlineAccidental = 'b';
-  }
-
-  const diatonicStep = (baseOctave - 4) * 7 + stepOffset;
-  return {
-    midi: clamped,
-    diatonicStep,
-    inlineAccidental,
-    noteName: midiToNoteName(clamped),
-  };
-}
 
 export interface IntervalQuestion {
   id: string;
