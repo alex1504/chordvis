@@ -166,7 +166,7 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
 
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.setNotes(activeParsedMidi.notes);
+      audioRef.current.setNotes(activeParsedMidi.notes, activeParsedMidi.sustainEvents);
       audioRef.current.setVolume(0.8, stageMuted);
       audioRef.current.setSpeed(stageSpeed);
       if (stagePlaying) {
@@ -218,7 +218,7 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
     setIsTheaterOpen(true);
     if (!stagePlaying) {
       setStagePlaying(true);
-      audioRef.current?.setNotes(activeParsedMidi.notes);
+      audioRef.current?.setNotes(activeParsedMidi.notes, activeParsedMidi.sustainEvents);
       audioRef.current?.setSpeed(stageSpeed);
       audioRef.current?.start(stageTime);
     }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronLeft,
   ChevronRight,
   Disc,
@@ -7,7 +8,9 @@ import {
   Headphones,
   Keyboard,
   Layers,
+  Maximize2,
   Mic,
+  Minimize2,
   Music2,
   PanelRightClose,
   PanelRightOpen,
@@ -59,6 +62,7 @@ import { VisualizerEngine } from '../lib/visualizerEngine';
 import { getStoredInstrumentId, saveStoredInstrumentId } from '../lib/instruments';
 import {
   AppView,
+  HandPipPosition,
   InstrumentId,
   KeyLabelMode,
   KeyRangeMode,
@@ -74,6 +78,7 @@ import {
   VisualizerPreset,
 } from '../types/visualizer';
 import { InstrumentSelector } from './InstrumentSelector';
+import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 import { StageTeachingToolbar, TeachingWidgetHandles } from './TeachingWidgetHandles';
 import { TopNavHeader } from './TopNavHeader';
 
@@ -148,6 +153,9 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
 
   // Recorded takes & notes
   const [recordedNotes, setRecordedNotes] = useState<RecordedMidiEvent[]>([]);
+  const [recordedSustainEvents, setRecordedSustainEvents] = useState<
+    Array<{ time: number; value: number; takeId: number }>
+  >([]);
   const [takeCounter, setTakeCounter] = useState(0);
   const [saveFeedback, setSaveFeedback] = useState<{ cn: string; en: string } | null>(null);
   const [hasSavedCurrentTake, setHasSavedCurrentTake] = useState(false);
@@ -167,6 +175,8 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   const [recordedWavDuration, setRecordedWavDuration] = useState(0);
   const [isAuditioningWav, setIsAuditioningWav] = useState(false);
   const [editingWidgetHandles, setEditingWidgetHandles] = useState(true);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const hasUnsavedRecording =
     !hasSavedCurrentTake && (recordedNotes.length > 0 || recordedWavBytes !== null);
@@ -219,7 +229,9 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   const activeBarsByMidiRef = useRef<Map<number, LiveNoteBar>>(new Map());
   const ascendingBarsRef = useRef<LiveNoteBar[]>([]);
   const barIdRef = useRef(1);
-  const pointerHeldRef = useRef<{ soundedMidi: number; visualMidi: number } | null>(null);
+  const pointerHeldMapRef = useRef<Map<number, { soundedMidi: number; visualMidi: number }>>(
+    new Map()
+  );
   const qwertyKeyToVoiceRef = useRef<Map<string, { soundedMidi: number; visualMidi: number }>>(new Map());
   const midiInputToVoiceRef = useRef<Map<number, { soundedMidi: number; visualMidi: number }>>(new Map());
 
@@ -246,6 +258,91 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   const loopPlayedThisCycleRef = useRef<Set<number>>(new Set());
   const recordedNotesRef = useRef<RecordedMidiEvent[]>([]);
   recordedNotesRef.current = recordedNotes;
+  const sustainPressedRef = useRef(false);
+  sustainPressedRef.current = sustainPressed;
+
+  // Live Webcam Hand PiP state & media stream
+  const livePipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const livePipStreamRef = useRef<MediaStream | null>(null);
+  const [liveWebcamOn, setLiveWebcamOn] = useState(false);
+  const [liveWebcamError, setLiveWebcamError] = useState<string | null>(null);
+
+  const stopLiveWebcam = useCallback(() => {
+    if (livePipStreamRef.current) {
+      livePipStreamRef.current.getTracks().forEach((t) => t.stop());
+      livePipStreamRef.current = null;
+    }
+    if (livePipVideoRef.current) {
+      livePipVideoRef.current.pause();
+      livePipVideoRef.current.srcObject = null;
+    }
+    setLiveWebcamOn(false);
+    setConfig((prev) => ({
+      ...prev,
+      handPip: prev.handPip ? { ...prev.handPip, enabled: false } : undefined,
+    }));
+  }, []);
+
+  const toggleLiveWebcam = async () => {
+    setLiveWebcamError(null);
+    if (liveWebcamOn) {
+      stopLiveWebcam();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setLiveWebcamError(
+        L(
+          '当前浏览器不支持摄像头访问（需 HTTPS 或本地安全上下文）。',
+          'Webcam access is unavailable in this browser context.'
+        )
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      livePipStreamRef.current = stream;
+      if (!livePipVideoRef.current) {
+        const vid = document.createElement('video');
+        vid.muted = true;
+        vid.playsInline = true;
+        livePipVideoRef.current = vid;
+      }
+      livePipVideoRef.current.srcObject = stream;
+      await livePipVideoRef.current.play();
+      setLiveWebcamOn(true);
+      setConfig((prev) => ({
+        ...prev,
+        handPip: {
+          enabled: true,
+          source: 'webcam',
+          position: prev.handPip?.position ?? 'top-right',
+          scale: prev.handPip?.scale ?? 0.3,
+          opacity: prev.handPip?.opacity ?? 0.96,
+          mirror: prev.handPip?.mirror ?? true,
+          videoOffsetSec: 0,
+        },
+      }));
+    } catch {
+      setLiveWebcamError(
+        L(
+          '无法访问摄像头，请检查权限设置。',
+          'Could not access webcam. Please check camera permissions.'
+        )
+      );
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (livePipStreamRef.current) {
+        livePipStreamRef.current.getTracks().forEach((t) => t.stop());
+        livePipStreamRef.current = null;
+      }
+    };
+  }, []);
 
   const loopDurationSec = useMemo(() => {
     if (loopBars === 0) {
@@ -276,18 +373,21 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
         hand: (ev.midi >= 60 ? 'right' : 'left') as 'left' | 'right',
       };
     });
+    const sustainEvents = [...recordedSustainEvents]
+      .sort((a, b) => a.time - b.time)
+      .map((s) => ({ time: s.time, type: 'sustain' as const, value: s.value }));
     return {
       name: 'Live Recording',
       duration: Math.max(loopDurationSec, maxEnd),
       bpm,
       timeSignature: [beatsPerBar, 4],
       notes,
-      sustainEvents: [],
+      sustainEvents,
       tracks: 1,
       minNote: minN,
       maxNote: maxN,
     };
-  }, [recordedNotes, loopDurationSec, bpm, beatsPerBar]);
+  }, [recordedNotes, recordedSustainEvents, loopDurationSec, bpm, beatsPerBar]);
 
   const loopParsedMidiRef = useRef<ParsedMidi | null>(null);
   loopParsedMidiRef.current = loopParsedMidi;
@@ -431,10 +531,22 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     [getCurrentLoopRelativeTime, syncHeldMidisState]
   );
 
-  const handleSustainChange = useCallback((pressed: boolean) => {
-    setSustainPressed(pressed);
-    audioRef.current?.setSustain(pressed);
-  }, []);
+  const handleSustainChange = useCallback(
+    (pressed: boolean) => {
+      const changed = sustainPressedRef.current !== pressed;
+      sustainPressedRef.current = pressed;
+      setSustainPressed(pressed);
+      audioRef.current?.setSustain(pressed);
+      if (changed && loopStateRef.current === 'recording') {
+        const recTime = getCurrentLoopRelativeTime();
+        setRecordedSustainEvents((prev) => [
+          ...prev,
+          { time: recTime, value: pressed ? 1 : 0, takeId: takeCounterRef.current },
+        ]);
+      }
+    },
+    [getCurrentLoopRelativeTime]
+  );
 
   // Init Audio & WebMIDI
   useEffect(() => {
@@ -685,6 +797,43 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     };
   }, [qwertyEnabled, qwertyOctaveOffset, qwertyVelocity, handleNoteOn, handleNoteOff, handleSustainChange]);
 
+  // Global workspace shortcuts (Shift+F / F when QWERTY off -> toggle right panel, ? -> shortcuts help) & fullscreen sync
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '?') {
+        e.preventDefault();
+        setIsShortcutsOpen((v) => !v);
+      } else if ((e.key === 'F' && e.shiftKey) || (!qwertyEnabled && e.key.toLowerCase() === 'f')) {
+        e.preventDefault();
+        setRightPanelCollapsed((v) => !v);
+      }
+    };
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKey);
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, [qwertyEnabled]);
+
+  const toggleFullscreen = useCallback(() => {
+    try {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen();
+      } else {
+        void document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial in restricted iframes
+    }
+  }, []);
+
   // Main Animation + Metronome + Loop Playback Loop
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -878,7 +1027,8 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           loopParsedMidiRef.current,
           loopPlayTime,
           isLoopAudioActive,
-          liveTeachingState
+          liveTeachingState,
+          livePipVideoRef.current
         );
       }
     };
@@ -907,30 +1057,32 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     if (clickedMidi !== null) {
       e.currentTarget.setPointerCapture(e.pointerId);
       const soundedMidi = clampMidi(clickedMidi + transposeSemitonesRef.current);
-      pointerHeldRef.current = { soundedMidi, visualMidi: clickedMidi };
+      pointerHeldMapRef.current.set(e.pointerId, { soundedMidi, visualMidi: clickedMidi });
       handleNoteOn(soundedMidi, qwertyVelocity, clickedMidi);
     }
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (pointerHeldRef.current === null) return;
+    const prevHeld = pointerHeldMapRef.current.get(e.pointerId);
+    if (!prevHeld) return;
     const clickedMidi = hitTestCanvasPointer(e);
-    if (clickedMidi !== pointerHeldRef.current.visualMidi) {
-      handleNoteOff(pointerHeldRef.current.soundedMidi, pointerHeldRef.current.visualMidi);
+    if (clickedMidi !== prevHeld.visualMidi) {
+      handleNoteOff(prevHeld.soundedMidi, prevHeld.visualMidi);
       if (clickedMidi !== null) {
         const soundedMidi = clampMidi(clickedMidi + transposeSemitonesRef.current);
-        pointerHeldRef.current = { soundedMidi, visualMidi: clickedMidi };
+        pointerHeldMapRef.current.set(e.pointerId, { soundedMidi, visualMidi: clickedMidi });
         handleNoteOn(soundedMidi, qwertyVelocity, clickedMidi);
       } else {
-        pointerHeldRef.current = null;
+        pointerHeldMapRef.current.delete(e.pointerId);
       }
     }
   };
 
-  const handleCanvasPointerUp = () => {
-    if (pointerHeldRef.current !== null) {
-      handleNoteOff(pointerHeldRef.current.soundedMidi, pointerHeldRef.current.visualMidi);
-      pointerHeldRef.current = null;
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const prevHeld = pointerHeldMapRef.current.get(e.pointerId);
+    if (prevHeld) {
+      handleNoteOff(prevHeld.soundedMidi, prevHeld.visualMidi);
+      pointerHeldMapRef.current.delete(e.pointerId);
     }
   };
 
@@ -955,6 +1107,12 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       if (hwAudioEnabledRef.current && hwCaptureRef.current?.isConnected()) {
         hwCaptureRef.current.startRecording();
       }
+      if (sustainPressedRef.current) {
+        setRecordedSustainEvents((prev) => [
+          ...prev,
+          { time: 0, value: 1, takeId: nextTake },
+        ]);
+      }
       setLoopState('recording');
     }
   };
@@ -963,7 +1121,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     wavPreviewPlayerRef.current?.stop();
     setIsAuditioningWav(false);
 
-    // Flush any active recorded notes
+    // Flush any active recorded notes & held sustain pedal
     if (loopState === 'recording') {
       const endT = getCurrentLoopRelativeTime();
       const flushed: RecordedMidiEvent[] = [];
@@ -979,6 +1137,12 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       activeRecordNotesRef.current.clear();
       if (flushed.length > 0) {
         setRecordedNotes((prev) => [...prev, ...flushed]);
+      }
+      if (sustainPressedRef.current) {
+        setRecordedSustainEvents((prev) => [
+          ...prev,
+          { time: endT, value: 0, takeId: takeCounterRef.current },
+        ]);
       }
 
       if (hwAudioEnabledRef.current && hwCaptureRef.current) {
@@ -1019,11 +1183,13 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     if (recordedNotes.length === 0) return;
     const latestTakeId = Math.max(...recordedNotes.map((n) => n.takeId));
     setRecordedNotes((prev) => prev.filter((n) => n.takeId !== latestTakeId));
+    setRecordedSustainEvents((prev) => prev.filter((s) => s.takeId !== latestTakeId));
   };
 
   const handleClearRecording = () => {
     handleStopTransport();
     setRecordedNotes([]);
+    setRecordedSustainEvents([]);
     setTakeCounter(0);
     setRecordedWavBytes(null);
     setRecordedWavDuration(0);
@@ -1045,12 +1211,13 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       recordedNotes,
       bpm,
       `Chordvis Live (${bpm} BPM)`,
-      [beatsPerBar === 6 ? 6 : beatsPerBar, beatsPerBar === 6 ? 8 : 4]
+      [beatsPerBar === 6 ? 6 : beatsPerBar, beatsPerBar === 6 ? 8 : 4],
+      recordedSustainEvents
     );
     downloadMidiBytes(bytes, `chordvis-live-${new Date().toISOString().slice(0, 10)}.mid`);
     setSaveFeedback({
-      cn: '已导出标准 .mid 文件',
-      en: 'Exported standard .mid file',
+      cn: '已导出标准 .mid 文件（含延音踏板数据）',
+      en: 'Exported standard .mid file (with sustain pedal)',
     });
     window.setTimeout(() => setSaveFeedback(null), 2800);
   };
@@ -1082,7 +1249,8 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       recordedNotes,
       bpm,
       title,
-      [beatsPerBar === 6 ? 6 : beatsPerBar, beatsPerBar === 6 ? 8 : 4]
+      [beatsPerBar === 6 ? 6 : beatsPerBar, beatsPerBar === 6 ? 8 : 4],
+      recordedSustainEvents
     );
     const parsedMidi = parseMidiFile(bytes, title);
     if (recordedWavBytes && parsedMidi.duration < recordedWavDuration) {
@@ -1147,6 +1315,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
         showNoteBars: switchingToTeaching ? false : (p.config.showNoteBars ?? true),
         particlesEnabled: !switchingToTeaching,
         teachingWidgets: nextTeachingWidgets,
+        handPip: prev.handPip,
       };
     });
   };
@@ -1433,6 +1602,30 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                 {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
 
+              <button
+                type="button"
+                onClick={() => setIsShortcutsOpen(true)}
+                className="flex items-center justify-center w-8 h-8 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
+                title={L('快捷键指南 (?)', 'Keyboard Shortcuts (?)')}
+                aria-label={L('快捷键指南', 'Keyboard Shortcuts')}
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors shrink-0 ${
+                  isFullscreen
+                    ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
+                    : 'border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06]'
+                }`}
+                title={isFullscreen ? L('退出全屏舞台', 'Exit fullscreen stage') : L('沉浸全屏弹奏', 'Fullscreen live stage')}
+                aria-label={isFullscreen ? L('退出全屏', 'Exit fullscreen') : L('全屏', 'Fullscreen')}
+              >
+                {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              </button>
+
               {/* Right Panel Collapse / Expand Toggle */}
               <button
                 type="button"
@@ -1444,8 +1637,8 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                 }`}
                 title={
                   rightPanelCollapsed
-                    ? L('展开右侧操作面板', 'Expand right control panel')
-                    : L('向右折叠操作面板', 'Collapse right control panel')
+                    ? L('展开右侧操作面板 (Shift+F)', 'Expand right control panel (Shift+F)')
+                    : L('向右折叠操作面板 (Shift+F)', 'Collapse right control panel (Shift+F)')
                 }
                 aria-label={
                   rightPanelCollapsed
@@ -2452,6 +2645,127 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                   />
                 </div>
 
+                {/* Live Webcam Hand PiP */}
+                <div className="pt-3 border-t border-white/[0.08] space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5 text-[#F2B705]" />
+                      {L('实拍手部摄像头 (PiP)', 'Live Hand Webcam (PiP)')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void toggleLiveWebcam()}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                        liveWebcamOn
+                          ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25'
+                          : 'bg-[#F2B705]/15 border-[#F2B705]/45 text-[#F2B705] hover:bg-[#F2B705]/25'
+                      }`}
+                    >
+                      {liveWebcamOn ? L('关闭画面', 'Turn Off') : L('开启摄像头', 'Enable')}
+                    </button>
+                  </div>
+                  {liveWebcamError && (
+                    <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300">
+                      {liveWebcamError}
+                    </div>
+                  )}
+                  {liveWebcamOn && (
+                    <div className="p-2.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'top-band', label: L('顶部横幅', 'Top Strip') },
+                            { id: 'top-right', label: L('右上角', 'Top Right') },
+                            { id: 'top-left', label: L('左上角', 'Top Left') },
+                            { id: 'bottom-right', label: L('右下角', 'Bottom Right') },
+                          ] as Array<{ id: HandPipPosition; label: string }>
+                        ).map((pos) => {
+                          const active = (config.handPip?.position ?? 'top-right') === pos.id;
+                          return (
+                            <button
+                              key={pos.id}
+                              type="button"
+                              onClick={() =>
+                                setConfig((prev) => ({
+                                  ...prev,
+                                  handPip: {
+                                    enabled: true,
+                                    source: 'webcam',
+                                    position: pos.id,
+                                    scale: prev.handPip?.scale ?? 0.3,
+                                    opacity: prev.handPip?.opacity ?? 0.96,
+                                    mirror: prev.handPip?.mirror ?? true,
+                                    videoOffsetSec: 0,
+                                  },
+                                }))
+                              }
+                              className={`py-1 px-2 rounded-md border text-[11px] transition-colors ${
+                                active
+                                  ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                  : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              {pos.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>{L('画面大小', 'Size')}</span>
+                        <span className="font-mono text-[#F2B705]">
+                          {Math.round((config.handPip?.scale ?? 0.3) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={18}
+                        max={52}
+                        step={1}
+                        value={Math.round((config.handPip?.scale ?? 0.3) * 100)}
+                        onChange={(e) => {
+                          const nextScale = Number(e.target.value) / 100;
+                          setConfig((prev) => ({
+                            ...prev,
+                            handPip: {
+                              enabled: true,
+                              source: 'webcam',
+                              position: prev.handPip?.position ?? 'top-right',
+                              scale: nextScale,
+                              opacity: prev.handPip?.opacity ?? 0.96,
+                              mirror: prev.handPip?.mirror ?? true,
+                              videoOffsetSec: 0,
+                            },
+                          }));
+                        }}
+                        className="studio-slider w-full"
+                      />
+                      <label className="flex items-center justify-between text-[11px] text-zinc-300 cursor-pointer">
+                        <span>{L('水平镜像翻转', 'Mirror Horizontally')}</span>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(config.handPip?.mirror ?? true)}
+                          onChange={(e) => {
+                            const nextMirror = e.target.checked;
+                            setConfig((prev) => ({
+                              ...prev,
+                              handPip: {
+                                enabled: true,
+                                source: 'webcam',
+                                position: prev.handPip?.position ?? 'top-right',
+                                scale: prev.handPip?.scale ?? 0.3,
+                                opacity: prev.handPip?.opacity ?? 0.96,
+                                mirror: nextMirror,
+                                videoOffsetSec: 0,
+                              },
+                            }));
+                          }}
+                          className="accent-[#F2B705]"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
                 {/* Live Performance Transposition */}
                 <div className="pt-3 border-t border-white/[0.08] space-y-3">
                   <div className="flex items-center justify-between">
@@ -2777,7 +3091,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                       activeBarsByMidiRef.current.clear();
                       qwertyKeyToVoiceRef.current.clear();
                       midiInputToVoiceRef.current.clear();
-                      pointerHeldRef.current = null;
+                      pointerHeldMapRef.current.clear();
                       syncHeldMidisState();
                     }}
                     className="w-full py-2 rounded-lg text-xs font-medium text-zinc-300 hover:text-white border border-white/[0.1] hover:bg-white/[0.04] flex items-center justify-center gap-1.5"
@@ -2854,6 +3168,11 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           </div>
         </div>
       )}
+      <ShortcutsHelpModal
+        isOpen={isShortcutsOpen}
+        context="live"
+        onClose={() => setIsShortcutsOpen(false)}
+      />
     </div>
   );
 };

@@ -14,7 +14,7 @@ import { renderMidiToAudioBuffer } from './audioEngine';
 import { decodeCustomAudioTo48kStereoBuffer } from './hardwareAudioRecorder';
 import { tl } from './i18n';
 import { getInstrumentName, normalizeInstrumentId } from './instruments';
-import { VisualizerEngine } from './visualizerEngine';
+import { VisualizerEngine, preloadPackagingAssets } from './visualizerEngine';
 
 export interface ResolutionSpec {
   id: ExportResolution;
@@ -239,6 +239,33 @@ async function isAacSupported(sampleRate: number): Promise<boolean> {
   }
 }
 
+async function seekVideoFrame(video: HTMLVideoElement, targetSec: number): Promise<void> {
+  if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+  const clamped = Math.max(0, Math.min(Math.max(0, video.duration - 0.015), targetSec));
+  if (Math.abs(video.currentTime - clamped) < 0.008 && video.readyState >= 2) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      video.removeEventListener('seeked', finish);
+      video.removeEventListener('error', finish);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    video.addEventListener('seeked', finish, { once: true });
+    video.addEventListener('error', finish, { once: true });
+    const timer = window.setTimeout(finish, 260);
+    try {
+      video.currentTime = clamped;
+    } catch {
+      finish();
+    }
+  });
+}
+
 export interface ExportCapabilityReport {
   webCodecsVideoSupported: boolean;
   aacAudioSupported: boolean;
@@ -319,6 +346,7 @@ export async function exportMidiToMp4(options: {
   instrumentId?: InstrumentId;
   customAudioBytes?: Uint8Array;
   customAudioOffsetSec?: number;
+  pipVideo?: HTMLVideoElement | null;
   signal: AbortSignal;
   onProgress: (p: ExportProgress) => void;
 }): Promise<ExportResult> {
@@ -335,6 +363,7 @@ export async function exportMidiToMp4(options: {
     instrumentId: explicitInstrumentId,
     customAudioBytes,
     customAudioOffsetSec = 0,
+    pipVideo = null,
     signal,
     onProgress,
   } = options;
@@ -579,6 +608,7 @@ export async function exportMidiToMp4(options: {
       throw new Error(tl('无法创建 2D 渲染画布上下文', 'Failed to create 2D rendering canvas context'));
     }
 
+    await preloadPackagingAssets(config);
     const engine = new VisualizerEngine();
     engine.reset(clipStartSec - leadInSeconds);
 
@@ -586,6 +616,18 @@ export async function exportMidiToMp4(options: {
     const frameDurationUs = Math.round(1_000_000 / fps);
     const startPerf = performance.now();
     let lastUiUpdateMs = 0;
+
+    const shouldSyncPipVideo = Boolean(
+      pipVideo &&
+        config.handPip?.enabled &&
+        config.handPip.source === 'video' &&
+        Number.isFinite(pipVideo.duration) &&
+        pipVideo.duration > 0
+    );
+    const pipOffsetSec = config.handPip?.videoOffsetSec ?? 0;
+    if (shouldSyncPipVideo && pipVideo) {
+      pipVideo.pause();
+    }
 
     try {
       for (let frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
@@ -597,6 +639,9 @@ export async function exportMidiToMp4(options: {
         }
 
         const songTime = clipStartSec - leadInSeconds + frameIdx * frameDurationSec;
+        if (shouldSyncPipVideo && pipVideo) {
+          await seekVideoFrame(pipVideo, songTime + pipOffsetSec);
+        }
         engine.renderFrame(
           ctx,
           spec.width,
@@ -605,7 +650,9 @@ export async function exportMidiToMp4(options: {
           config,
           songTime,
           frameDurationSec,
-          false
+          false,
+          undefined,
+          pipVideo
         );
 
         const timestamp = frameIdx * frameDurationUs;
@@ -698,6 +745,7 @@ export async function exportMidiToMp4(options: {
     instrumentId: activeInstrumentId,
     customAudioBytes,
     customAudioOffsetSec,
+    pipVideo,
     clipStartSec,
     clipEndSec,
     leadInSeconds,
@@ -723,6 +771,7 @@ async function exportViaMediaRecorderFallback(params: {
   instrumentId: InstrumentId;
   customAudioBytes?: Uint8Array;
   customAudioOffsetSec: number;
+  pipVideo?: HTMLVideoElement | null;
   clipStartSec: number;
   clipEndSec: number;
   leadInSeconds: number;
@@ -746,6 +795,7 @@ async function exportViaMediaRecorderFallback(params: {
     instrumentId,
     customAudioBytes,
     customAudioOffsetSec,
+    pipVideo = null,
     clipStartSec,
     clipEndSec,
     leadInSeconds,
@@ -841,6 +891,7 @@ async function exportViaMediaRecorderFallback(params: {
     audioSourceNode.start();
   }
 
+  await preloadPackagingAssets(config);
   const engine = new VisualizerEngine();
   engine.reset(clipStartSec - leadInSeconds);
 
@@ -859,7 +910,18 @@ async function exportViaMediaRecorderFallback(params: {
       const dt = Math.max(0.001, songTime - lastSec);
       lastSec = songTime;
 
-      engine.renderFrame(ctx, spec.width, spec.height, parsedMidi, config, songTime, dt, false);
+      engine.renderFrame(
+        ctx,
+        spec.width,
+        spec.height,
+        parsedMidi,
+        config,
+        songTime,
+        dt,
+        false,
+        undefined,
+        pipVideo
+      );
 
       const frameEst = Math.min(totalFrames, Math.round(elapsedSec * fps));
       onProgress({

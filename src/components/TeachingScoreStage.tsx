@@ -7,16 +7,19 @@ import {
   ArrowUp,
   ChevronLeft,
   ChevronRight,
+  Download,
   EyeOff,
   GripVertical,
   Lock,
   Move,
+  Printer,
   RotateCcw,
   Unlock,
 } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import { detectChordName, midiToNoteName } from '../lib/midiInput';
 import { KEY_SIGNATURE_OPTIONS, getVisualSemitoneShift } from '../lib/presets';
+import { downloadScorePng, printScorePdf } from '../lib/sheetExporter';
 import {
   AnalyzedMeasure,
   analyzeMidiMeasureScore,
@@ -48,9 +51,9 @@ interface TeachingScoreStageProps {
   onSeekTime: (time: number) => void;
   onUpdateTeachingConfig: (updater: (prev: TeachingScoreConfig) => TeachingScoreConfig) => void;
   onResetTeachingLayout: () => void;
-  onKeyboardPointerDown: (midi: number) => void;
-  onKeyboardPointerMove: (midi: number | null) => void;
-  onKeyboardPointerUp: () => void;
+  onKeyboardPointerDown: (midi: number, pointerId?: number) => void;
+  onKeyboardPointerMove: (midi: number | null, pointerId?: number) => void;
+  onKeyboardPointerUp: (pointerId?: number) => void;
   onChangeKeyboardHeight?: (ratio: number) => void;
 }
 
@@ -1647,6 +1650,26 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
 
           <button
             type="button"
+            onClick={() => downloadScorePng(parsedMidi, config, parsedMidi.name, 'paper')}
+            className="px-2 py-1 rounded border border-white/[0.08] text-zinc-300 hover:text-[#F2B705] hover:border-[#F2B705]/40 hover:bg-white/[0.05] flex items-center gap-1"
+            title={L('导出高清五线谱+简谱+和弦对照长图 (PNG)', 'Export HD Staff + Jianpu + Chords sheet (PNG)')}
+          >
+            <Download className="w-3 h-3" />
+            <span className="hidden sm:inline">{L('导出谱图', 'PNG')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => printScorePdf(parsedMidi, config, parsedMidi.name, 'paper')}
+            className="px-2 py-1 rounded border border-white/[0.08] text-zinc-300 hover:text-[#F2B705] hover:border-[#F2B705]/40 hover:bg-white/[0.05] flex items-center gap-1"
+            title={L('打印或另存为高清 A4 乐谱 PDF', 'Print or save printable A4 score PDF')}
+          >
+            <Printer className="w-3 h-3" />
+            <span className="hidden sm:inline">PDF</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onResetTeachingLayout}
             className="px-2 py-1 rounded border border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.05] flex items-center gap-1"
             title={L('恢复默认版块位置与显示', 'Reset default panel layout')}
@@ -1745,14 +1768,14 @@ export const TeachingScoreStage: React.FC<TeachingScoreStageProps> = ({
               const midi = hitTestCleanKb(e);
               if (midi !== null) {
                 e.currentTarget.setPointerCapture(e.pointerId);
-                onKeyboardPointerDown(midi);
+                onKeyboardPointerDown(midi, e.pointerId);
               }
             }}
             onPointerMove={(e) => {
-              onKeyboardPointerMove(hitTestCleanKb(e));
+              onKeyboardPointerMove(hitTestCleanKb(e), e.pointerId);
             }}
-            onPointerUp={onKeyboardPointerUp}
-            onPointerCancel={onKeyboardPointerUp}
+            onPointerUp={(e) => onKeyboardPointerUp(e.pointerId)}
+            onPointerCancel={(e) => onKeyboardPointerUp(e.pointerId)}
             className="block w-full h-full cursor-pointer touch-none"
             aria-label={L('教学模式无粒子交互钢琴键盘', 'Clean interactive teaching piano keyboard')}
           />

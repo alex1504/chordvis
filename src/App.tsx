@@ -4,7 +4,12 @@ import { StudioLoadingScreen } from './components/StudioLoadingScreen';
 import { DEMO_MIDI_TRACKS } from './lib/demoMidis';
 import { useI18n } from './lib/i18n';
 import { parseMidiFile } from './lib/midiParser';
-import { getPresetById, VISUALIZER_PRESETS } from './lib/presets';
+import {
+  SharedPresetRecipe,
+  clearRecipeParamFromUrl,
+  parseSharedPresetRecipeFromUrl,
+} from './lib/presetShare';
+import { buildPresetStyleLabel, getPresetById, VISUALIZER_PRESETS } from './lib/presets';
 import { syncRouteSeo } from './lib/seo';
 import { buildAppHref, parseAppLocation } from './lib/seoData';
 import {
@@ -47,6 +52,9 @@ export default function App() {
     Boolean(parseAppLocation(window.location.pathname, window.location.hash).scrollToProjects)
   );
   const [isLoaded, setIsLoaded] = useState(false);
+  const [sharedRecipe, setSharedRecipe] = useState<SharedPresetRecipe | null>(() =>
+    parseSharedPresetRecipeFromUrl()
+  );
 
   const lastTrackedPathRef = useRef<string | null>(null);
 
@@ -335,6 +343,28 @@ export default function App() {
     await handleCreateProject(project);
   };
 
+  const handleQuickStartDemo = async (presetId: string, demoId: string) => {
+    const demo = DEMO_MIDI_TRACKS.find((d) => d.id === demoId) ?? DEMO_MIDI_TRACKS[0];
+    const bytes = demo.getBytes();
+    const parsedMidi = parseMidiFile(bytes, demo.title);
+    const preset = getPresetById(presetId, customPresets);
+    const now = Date.now();
+    const project: SavedProject = {
+      id: `proj-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      name: demo.title,
+      midiFileName: `${demo.id}.mid`,
+      midiSourceType: 'builtin',
+      builtinMidiId: demo.id,
+      midiBytes: bytes,
+      parsedMidi,
+      presetId: preset.id,
+      config: structuredClone(preset.config),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await handleCreateProject(project);
+  };
+
   const handleDeleteProject = async (projectId: string) => {
     await deleteProject(projectId);
     setProjects((prev) => prev.filter((p) => p.id !== projectId));
@@ -371,6 +401,55 @@ export default function App() {
   const handleDeleteCustomPreset = async (presetId: string) => {
     await deleteCustomPreset(presetId);
     setCustomPresets((prev) => prev.filter((p) => p.id !== presetId));
+  };
+
+  const handleLibraryRestored = async () => {
+    const [reloadedProjects, reloadedPresets] = await Promise.all([
+      getAllProjects(),
+      getAllCustomPresets(),
+    ]);
+    setProjects(reloadedProjects);
+    setCustomPresets(reloadedPresets);
+  };
+
+  const handleAcceptSharedRecipe = async () => {
+    if (!sharedRecipe) return;
+    const now = Date.now();
+    const savedPreset: VisualizerPreset = {
+      id: `shared_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      name: sharedRecipe.name,
+      subtitle: 'Shared Recipe',
+      description: L(
+        '通过分享链接导入的本地视觉配方预设。',
+        'Visual preset recipe imported via shareable link.'
+      ),
+      styleLabel: buildPresetStyleLabel(sharedRecipe.config),
+      config: structuredClone(sharedRecipe.config),
+      isCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await handleSaveCustomPreset(savedPreset);
+    clearRecipeParamFromUrl();
+    setSharedRecipe(null);
+
+    const demo = DEMO_MIDI_TRACKS[0];
+    const bytes = demo.getBytes();
+    const parsedMidi = parseMidiFile(bytes, demo.title);
+    const proj: SavedProject = {
+      id: `proj-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      name: `${sharedRecipe.name} · ${demo.title}`,
+      midiFileName: `${demo.id}.mid`,
+      midiSourceType: 'builtin',
+      builtinMidiId: demo.id,
+      midiBytes: bytes,
+      parsedMidi,
+      presetId: savedPreset.id,
+      config: structuredClone(savedPreset.config),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await handleCreateProject(proj);
   };
 
   const handleNavigate = (
@@ -463,6 +542,7 @@ export default function App() {
             onSelectPresetToCreate={(presetId, demoId) =>
               handleOpenCreateModal(presetId, demoId, 'builtin')
             }
+            onQuickStartDemo={handleQuickStartDemo}
             onOpenProject={(proj) => handleOpenProjectInEditor(proj, 'gallery')}
             onOpenProjectInPractice={(proj) => {
               setActiveProject(proj);
@@ -474,6 +554,7 @@ export default function App() {
             onQuickDropMidi={handleQuickDropMidi}
             onDeleteProject={handleDeleteProject}
             onBatchDeleteProjects={handleBatchDeleteProjects}
+            onLibraryRestored={handleLibraryRestored}
           />
         )}
 
@@ -490,6 +571,44 @@ export default function App() {
           />
         )}
       </Suspense>
+
+      {sharedRecipe && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,540px)] rounded-2xl border border-[#F2B705]/45 bg-[#12131C]/95 backdrop-blur-xl shadow-[0_24px_60px_rgba(0,0,0,0.65)] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#F2B705]">
+              {L('收到分享的视觉预设配方', 'Shared Visual Preset Recipe')}
+            </div>
+            <div className="text-sm font-semibold text-white truncate mt-0.5">
+              {sharedRecipe.name}
+            </div>
+            <div className="text-[11px] text-white/55 mt-0.5">
+              {L(
+                '将保存到本地自定义预设库，并用示范曲立即预览效果。',
+                'Saves to your local custom presets and opens a live preview project.'
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                clearRecipeParamFromUrl();
+                setSharedRecipe(null);
+              }}
+              className="px-3 py-2 rounded-xl border border-white/12 bg-white/[0.04] hover:bg-white/[0.1] text-xs font-medium text-white/75 transition-colors cursor-pointer"
+            >
+              {L('忽略', 'Dismiss')}
+            </button>
+            <button
+              type="button"
+              onClick={handleAcceptSharedRecipe}
+              className="px-3.5 py-2 rounded-xl bg-[#F2B705] hover:bg-[#F5C536] text-[#111218] text-xs font-bold shadow-[0_6px_20px_rgba(242,183,5,0.28)] transition-all cursor-pointer"
+            >
+              {L('保存并立即试玩', 'Save & Preview')}
+            </button>
+          </div>
+        </div>
+      )}
     </>
   );
 }

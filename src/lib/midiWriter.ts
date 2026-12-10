@@ -13,7 +13,8 @@ export function encodeRecordedNotesToMidiBytes(
   notes: RecordedMidiEvent[],
   bpm: number,
   trackName = 'Chordvis Live Performance',
-  timeSignature: [number, number] = [4, 4]
+  timeSignature: [number, number] = [4, 4],
+  sustainEvents: Array<{ time: number; value: number }> = []
 ): Uint8Array {
   const ticksPerQuarter = 480;
   const safeBpm = Math.max(30, Math.min(300, Math.round(bpm)));
@@ -57,6 +58,16 @@ export function encodeRecordedNotesToMidiBytes(
     order: 2,
     bytes: [0xff, 0x58, 0x04, timeSignature[0] || 4, denPow, 24, 8],
   });
+
+  for (const s of sustainEvents) {
+    const tick = secToTick(Math.max(0, s.time));
+    const ccVal = Math.max(0, Math.min(127, Math.round(s.value * 127)));
+    events.push({
+      tick,
+      order: 8,
+      bytes: [0xb0, 0x40, ccVal],
+    });
+  }
 
   for (const n of notes) {
     const startTick = secToTick(n.time);

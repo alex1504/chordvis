@@ -25,6 +25,8 @@ interface VisualizerCanvasProps {
   onEnded?: () => void;
   /** Optional callback exposing underlying canvas element (e.g. for thumbnail capture) */
   onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
+  /** Optional webcam or local real-hand video element composited on the canvas */
+  pipVideo?: HTMLVideoElement | null;
 }
 
 export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
@@ -45,6 +47,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
   onTimeUpdate,
   onEnded,
   onCanvasReady,
+  pipVideo = null,
 }) => {
   const { L } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -65,6 +68,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     onAudioSync,
     onTimeUpdate,
     onEnded,
+    pipVideo,
   });
   propsRef.current = {
     parsedMidi,
@@ -79,6 +83,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     onAudioSync,
     onTimeUpdate,
     onEnded,
+    pipVideo,
   };
 
   const simTimeRef = useRef<number>(currentTime);
@@ -101,11 +106,11 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     }
   }, [currentTime, isPlaying]);
 
-  // Trigger single static redraw or resume active loop when config/MIDI/playback changes
+  // Trigger single static redraw or resume active loop when config/MIDI/playback/PiP changes
   useEffect(() => {
     needsRenderRef.current = true;
     wakeLoopRef.current?.();
-  }, [parsedMidi, config, speed, isPlaying, loopPreview, previewStartTime, previewDuration]);
+  }, [parsedMidi, config, speed, isPlaying, loopPreview, previewStartTime, previewDuration, pipVideo]);
 
   useEffect(() => {
     if (!engineRef.current) {
@@ -126,7 +131,12 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     const shouldKeepRunning = (): boolean => {
       if (disposed) return false;
       if (pauseWhenOffscreen && hasRenderedOnce && !isVisible) return false;
-      return propsRef.current.isPlaying || !hasRenderedOnce || needsRenderRef.current;
+      const livePipActive = Boolean(
+        propsRef.current.pipVideo &&
+          propsRef.current.config.handPip?.enabled &&
+          propsRef.current.config.handPip?.source === 'webcam'
+      );
+      return propsRef.current.isPlaying || livePipActive || !hasRenderedOnce || needsRenderRef.current;
     };
 
     const scheduleNextFrame = () => {
@@ -201,9 +211,14 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
         onAudioSync: syncAudio,
         onTimeUpdate: notifyTime,
         onEnded: notifyEnd,
+        pipVideo: activePipVideo,
       } = propsRef.current;
 
-      if (!playing && hasRenderedOnce && !needsRenderRef.current) {
+      const livePipActive = Boolean(
+        activePipVideo && cfg.handPip?.enabled && cfg.handPip?.source === 'webcam'
+      );
+
+      if (!playing && !livePipActive && hasRenderedOnce && !needsRenderRef.current) {
         lastPerf = now;
         return;
       }
@@ -259,7 +274,9 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
           cfg,
           simTimeRef.current,
           playing ? rawDt * spd : 0.016,
-          isSeek
+          isSeek,
+          undefined,
+          activePipVideo
         );
         hasRenderedOnce = true;
       }

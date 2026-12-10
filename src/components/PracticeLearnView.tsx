@@ -6,7 +6,10 @@ import {
   ChevronLeft,
   ChevronRight,
   FileUp,
+  Flame,
   Keyboard,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -18,6 +21,8 @@ import {
   Sliders,
   Sparkles,
   Target,
+  Trash2,
+  TrendingUp,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -40,6 +45,12 @@ import {
 import { VisualizerEngine } from '../lib/visualizerEngine';
 import { getStoredInstrumentId, saveStoredInstrumentId } from '../lib/instruments';
 import {
+  clearAllPracticeRecords,
+  computePracticeDayStreak,
+  getAllPracticeRecords,
+  savePracticeSessionRecord,
+} from '../lib/storage';
+import {
   AppView,
   InstrumentId,
   IntervalDirection,
@@ -61,6 +72,7 @@ import {
   SightReadingDrillConfig,
   SightSubMode,
   SightTextureMode,
+  SongPracticeRecord,
   TeachingScoreConfig,
   TeachingStaffClefMode,
   TeachingTaiwanVoice,
@@ -78,6 +90,7 @@ import {
 } from '../lib/presetI18n';
 import { DrillPracticeStage } from './DrillPracticeStage';
 import { InstrumentSelector } from './InstrumentSelector';
+import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 import { StageOverlayToolbar, StageScoreOverlays } from './StageScoreOverlays';
 import { TeachingScoreStage } from './TeachingScoreStage';
 import { TopNavHeader } from './TopNavHeader';
@@ -323,10 +336,18 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   const [isWaitingForKey, setIsWaitingForKey] = useState(false);
   const [songTime, setSongTime] = useState(0);
 
-  // A-B Loop state
+  // A-B Loop & Progressive Auto-Tempo state
   const [loopA, setLoopA] = useState<number | null>(null);
   const [loopB, setLoopB] = useState<number | null>(null);
   const [abLoopEnabled, setAbLoopEnabled] = useState(false);
+  const [autoTempoEnabled, setAutoTempoEnabled] = useState(false);
+  const [autoTempoTarget, setAutoTempoTarget] = useState(1.0);
+  const [autoTempoCleanPasses, setAutoTempoCleanPasses] = useState(0);
+
+  // Per-bar Mistake Heatmap & Local Practice History Archive
+  const [barMistakes, setBarMistakes] = useState<Record<number, number>>({});
+  const [practiceRecords, setPracticeRecords] = useState<SongPracticeRecord[]>([]);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
   // Scoring & Feedback
   const [completedStepsCount, setCompletedStepsCount] = useState(0);
@@ -340,6 +361,25 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   });
   const [feedbackTone, setFeedbackTone] = useState<'neutral' | 'good' | 'warn'>('neutral');
   const [isCompleted, setIsCompleted] = useState(false);
+
+  const autoTempoEnabledRef = useRef(autoTempoEnabled);
+  autoTempoEnabledRef.current = autoTempoEnabled;
+  const autoTempoTargetRef = useRef(autoTempoTarget);
+  autoTempoTargetRef.current = autoTempoTarget;
+  const autoTempoCleanPassesRef = useRef(autoTempoCleanPasses);
+  autoTempoCleanPassesRef.current = autoTempoCleanPasses;
+  const loopPassHitsRef = useRef(0);
+  const loopPassMistakesRef = useRef(0);
+  const sessionStartMsRef = useRef<number | null>(null);
+  const sessionSavedRef = useRef(false);
+  const hitNotesRef = useRef(hitNotesCount);
+  hitNotesRef.current = hitNotesCount;
+  const mistakeCountRef = useRef(mistakeCount);
+  mistakeCountRef.current = mistakeCount;
+  const bestStreakRef = useRef(bestStreak);
+  bestStreakRef.current = bestStreak;
+  const sourceKeyRef = useRef(sourceKey);
+  sourceKeyRef.current = sourceKey;
 
   // Wait target UI state
   const [waitingDisplayMidis, setWaitingDisplayMidis] = useState<number[]>([]);
@@ -509,7 +549,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   const matchedInCurrentStepRef = useRef<Set<number>>(new Set());
   const scoredFlowStepIdsRef = useRef<Set<number>>(new Set());
   const userHeldCorrectMapRef = useRef<Map<number, boolean>>(new Map());
-  const pointerHeldMidiRef = useRef<number | null>(null);
+  const pointerHeldMapRef = useRef<Map<number, number>>(new Map());
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const qwertyHeldMapRef = useRef<Map<string, number>>(new Map());
   const seekFlagRef = useRef(false);
 
@@ -597,25 +639,116 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     [syncAccompanimentPlayback]
   );
 
+  // Load persisted song practice history on mount
+  useEffect(() => {
+    void getAllPracticeRecords().then(setPracticeRecords);
+  }, []);
+
+  const barDurationSec = useMemo(() => {
+    const bpm = Math.max(30, activeParsedMidi.bpm || 120);
+    const beatsPerBar = Math.max(1, activeParsedMidi.timeSignature?.[0] || 4);
+    return (60 / bpm) * beatsPerBar;
+  }, [activeParsedMidi.bpm, activeParsedMidi.timeSignature]);
+  const barDurationSecRef = useRef(barDurationSec);
+  barDurationSecRef.current = barDurationSec;
+
+  const persistCurrentPracticeSession = useCallback(async (force = false) => {
+    if (sessionSavedRef.current) return;
+    const hits = hitNotesRef.current;
+    const mistakes = mistakeCountRef.current;
+    if (!force && hits < 10) return;
+    if (hits + mistakes === 0) return;
+    sessionSavedRef.current = true;
+    const acc = Math.round((hits / Math.max(1, hits + mistakes)) * 100);
+    const elapsedSec = sessionStartMsRef.current
+      ? Math.max(5, Math.round((Date.now() - sessionStartMsRef.current) / 1000))
+      : Math.max(5, Math.round(songTimeRef.current));
+    const nextRecords = await savePracticeSessionRecord({
+      songKey: sourceKeyRef.current,
+      songName: parsedMidiRef.current.name || 'MIDI Track',
+      accuracy: acc,
+      bestStreak: bestStreakRef.current,
+      durationSec: elapsedSec,
+    });
+    setPracticeRecords(nextRecords);
+  }, []);
+
+  // Auto-save practice record when song completes
+  useEffect(() => {
+    if (isCompleted) {
+      void persistCurrentPracticeSession(true);
+    }
+  }, [isCompleted, persistCurrentPracticeSession]);
+
+  const recordBarMistake = useCallback((atSec: number) => {
+    const bDur = Math.max(0.5, barDurationSecRef.current);
+    const barIdx = Math.max(0, Math.floor(atSec / bDur));
+    setBarMistakes((prev) => ({
+      ...prev,
+      [barIdx]: (prev[barIdx] ?? 0) + 1,
+    }));
+  }, []);
+
+  const handleFocusWeakBar = useCallback(
+    (barIdx: number) => {
+      const bDur = Math.max(0.5, barDurationSecRef.current);
+      const startSec = Math.max(0, Number((barIdx * bDur - 0.35).toFixed(2)));
+      const endSec = Math.min(
+        parsedMidiRef.current.duration,
+        Number(((barIdx + 1) * bDur + 0.35).toFixed(2))
+      );
+      if (endSec <= startSec + 0.3) return;
+      setLoopA(startSec);
+      setLoopB(endSec);
+      setAbLoopEnabled(true);
+      setAutoTempoCleanPasses(0);
+      autoTempoCleanPassesRef.current = 0;
+      loopPassHitsRef.current = 0;
+      loopPassMistakesRef.current = 0;
+      resetPracticeToTime(startSec, true);
+      setFeedbackTone('neutral');
+      setFeedbackMsg({
+        cn: `已定位第 ${barIdx + 1} 小节薄弱段，开启 A–B 循环重点攻克`,
+        en: `Focused weak measure #${barIdx + 1} with A–B loop enabled`,
+      });
+    },
+    [resetPracticeToTime]
+  );
+
   const handleRestartPractice = useCallback(() => {
+    void persistCurrentPracticeSession(false);
     const startAt = abLoopEnabledRef.current && loopARef.current !== null ? loopARef.current : 0;
     setHitNotesCount(0);
     setMistakeCount(0);
     setStreak(0);
+    setBarMistakes({});
+    setAutoTempoCleanPasses(0);
+    autoTempoCleanPassesRef.current = 0;
+    loopPassHitsRef.current = 0;
+    loopPassMistakesRef.current = 0;
+    sessionStartMsRef.current = Date.now();
+    sessionSavedRef.current = false;
     setFeedbackTone('neutral');
     setFeedbackMsg({
       cn: '已重置进度，准备开始弹奏',
       en: 'Progress reset — ready to play',
     });
     resetPracticeToTime(startAt, false);
-  }, [resetPracticeToTime]);
+  }, [persistCurrentPracticeSession, resetPracticeToTime]);
 
   // Trigger song reload cleanly when activeParsedMidi changes
   useEffect(() => {
-    songAudioRef.current?.setNotes(activeParsedMidi.notes);
+    songAudioRef.current?.setNotes(activeParsedMidi.notes, activeParsedMidi.sustainEvents);
     setLoopA(null);
     setLoopB(null);
     setAbLoopEnabled(false);
+    setAutoTempoCleanPasses(0);
+    autoTempoCleanPassesRef.current = 0;
+    loopPassHitsRef.current = 0;
+    loopPassMistakesRef.current = 0;
+    setBarMistakes({});
+    sessionStartMsRef.current = Date.now();
+    sessionSavedRef.current = false;
     setHitNotesCount(0);
     setMistakeCount(0);
     setStreak(0);
@@ -708,6 +841,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             if (!matchedInCurrentStepRef.current.has(midi)) {
               matchedInCurrentStepRef.current.add(midi);
               setMatchedDisplayMidis(Array.from(matchedInCurrentStepRef.current));
+              if (!sessionStartMsRef.current) sessionStartMsRef.current = Date.now();
+              if (abLoopEnabledRef.current) loopPassHitsRef.current += 1;
               setHitNotesCount((c) => c + 1);
               setStreak((s) => {
                 const nextS = s + 1;
@@ -766,6 +901,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             // Wrong note while waiting
             userHeldCorrectMapRef.current.set(midi, false);
             syncHeldReactSnapshot();
+            if (abLoopEnabledRef.current) loopPassMistakesRef.current += 1;
+            recordBarMistake(currentStep.time);
             setMistakeCount((m) => m + 1);
             setStreak(0);
             setFeedbackTone('warn');
@@ -807,6 +944,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         const keySig = matchedStep.index * 200 + midi;
         if (!scoredFlowStepIdsRef.current.has(keySig)) {
           scoredFlowStepIdsRef.current.add(keySig);
+          if (!sessionStartMsRef.current) sessionStartMsRef.current = Date.now();
+          if (abLoopEnabledRef.current) loopPassHitsRef.current += 1;
           setHitNotesCount((c) => c + 1);
           setStreak((s) => {
             const nextS = s + 1;
@@ -822,6 +961,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       } else {
         userHeldCorrectMapRef.current.set(midi, false);
         syncHeldReactSnapshot();
+        if (abLoopEnabledRef.current) loopPassMistakesRef.current += 1;
+        recordBarMistake(t);
         setMistakeCount((m) => m + 1);
         setStreak(0);
         setFeedbackTone('warn');
@@ -831,7 +972,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         });
       }
     },
-    [syncAccompanimentPlayback, syncHeldReactSnapshot]
+    [recordBarMistake, syncAccompanimentPlayback, syncHeldReactSnapshot]
   );
 
   const handleUserNoteOff = useCallback(
@@ -848,7 +989,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   useEffect(() => {
     const songAudio = new MidiAudioEngine();
     const liveAudio = new LivePianoAudioEngine();
-    songAudio.setNotes(activeParsedMidi.notes);
+    songAudio.setNotes(activeParsedMidi.notes, activeParsedMidi.sustainEvents);
     songAudio.setInstrument(instrumentId);
     liveAudio.setInstrument(instrumentId);
     songAudio.setVolume(volume, muted);
@@ -998,6 +1139,43 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [qwertyEnabled, qwertyOctaveOffset, handleUserNoteOn, handleUserNoteOff]);
 
+  // Cross-view workspace shortcuts (Shift+F / F when QWERTY off -> toggle right panel, ? -> shortcuts help) & fullscreen sync
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '?') {
+        e.preventDefault();
+        setIsShortcutsOpen((v) => !v);
+      } else if ((e.key === 'F' && e.shiftKey) || (!qwertyEnabled && e.key.toLowerCase() === 'f')) {
+        e.preventDefault();
+        setRightPanelCollapsed((v) => !v);
+      }
+    };
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKey);
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, [qwertyEnabled]);
+
+  const toggleFullscreen = useCallback(() => {
+    try {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen();
+      } else {
+        void document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial in restricted iframes
+    }
+  }, []);
+
   // Main Animation & Practice Simulation RAF
   useEffect(() => {
     let rafId = 0;
@@ -1035,7 +1213,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       if (playing && !waiting) {
         let nextTime = songTimeRef.current + dt * speedRef.current;
 
-        // Check A-B Loop boundary
+        // Check A-B Loop boundary (+ Progressive Auto-Tempo evaluation)
         if (
           abLoopEnabledRef.current &&
           loopARef.current !== null &&
@@ -1043,6 +1221,45 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           loopBRef.current > loopARef.current + 0.3 &&
           nextTime >= loopBRef.current
         ) {
+          // Evaluate Progressive Auto-Tempo on clean passes
+          if (autoTempoEnabledRef.current && speedRef.current < autoTempoTargetRef.current - 0.005) {
+            const passHits = loopPassHitsRef.current;
+            const passMistakes = loopPassMistakesRef.current;
+            const passTotal = passHits + passMistakes;
+            const passAcc = passTotal > 0 ? passHits / passTotal : 0;
+            if (passHits >= 3 && passAcc >= 0.95) {
+              const nextClean = autoTempoCleanPassesRef.current + 1;
+              if (nextClean >= 2) {
+                const nextSpd = Math.min(
+                  autoTempoTargetRef.current,
+                  Number((speedRef.current + 0.05).toFixed(2))
+                );
+                speedRef.current = nextSpd;
+                setSpeed(nextSpd);
+                autoTempoCleanPassesRef.current = 0;
+                setAutoTempoCleanPasses(0);
+                setFeedbackTone('good');
+                setFeedbackMsg({
+                  cn: `连续 2 遍高准确率！已自动提速至 ${Math.round(nextSpd * 100)}%`,
+                  en: `2 clean passes in a row! Auto-tempo bumped to ${Math.round(nextSpd * 100)}%`,
+                });
+              } else {
+                autoTempoCleanPassesRef.current = nextClean;
+                setAutoTempoCleanPasses(nextClean);
+                setFeedbackTone('good');
+                setFeedbackMsg({
+                  cn: `本遍过关 (1/2)！再来 1 遍稳过将自动提速 +5%`,
+                  en: `Clean pass (1/2)! 1 more clean pass to bump speed +5%`,
+                });
+              }
+            } else {
+              autoTempoCleanPassesRef.current = 0;
+              setAutoTempoCleanPasses(0);
+            }
+          }
+          loopPassHitsRef.current = 0;
+          loopPassMistakesRef.current = 0;
+
           nextTime = loopARef.current;
           songTimeRef.current = nextTime;
           setSongTime(nextTime);
@@ -1225,34 +1442,61 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     return engine.hitTestKeyboard(normX, normY, configRef.current, parsedMidiRef.current);
   };
 
+  const handleMultiTouchDown = useCallback(
+    (midi: number, pointerId = 0) => {
+      const prev = pointerHeldMapRef.current.get(pointerId);
+      if (prev !== undefined && prev !== midi) {
+        handleUserNoteOff(prev);
+      }
+      pointerHeldMapRef.current.set(pointerId, midi);
+      handleUserNoteOn(midi, 0.85);
+    },
+    [handleUserNoteOn, handleUserNoteOff]
+  );
+
+  const handleMultiTouchMove = useCallback(
+    (midi: number | null, pointerId = 0) => {
+      const prev = pointerHeldMapRef.current.get(pointerId);
+      if (prev === undefined) return;
+      if (midi !== prev) {
+        handleUserNoteOff(prev);
+        if (midi !== null) {
+          pointerHeldMapRef.current.set(pointerId, midi);
+          handleUserNoteOn(midi, 0.85);
+        } else {
+          pointerHeldMapRef.current.delete(pointerId);
+        }
+      }
+    },
+    [handleUserNoteOn, handleUserNoteOff]
+  );
+
+  const handleMultiTouchUp = useCallback(
+    (pointerId = 0) => {
+      const prev = pointerHeldMapRef.current.get(pointerId);
+      if (prev !== undefined) {
+        handleUserNoteOff(prev);
+        pointerHeldMapRef.current.delete(pointerId);
+      }
+    },
+    [handleUserNoteOff]
+  );
+
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const midi = hitTestPracticePointer(e);
     if (midi !== null) {
       e.currentTarget.setPointerCapture(e.pointerId);
-      pointerHeldMidiRef.current = midi;
-      handleUserNoteOn(midi, 0.85);
+      handleMultiTouchDown(midi, e.pointerId);
     }
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (pointerHeldMidiRef.current === null) return;
-    const midi = hitTestPracticePointer(e);
-    if (midi !== pointerHeldMidiRef.current) {
-      handleUserNoteOff(pointerHeldMidiRef.current);
-      if (midi !== null) {
-        pointerHeldMidiRef.current = midi;
-        handleUserNoteOn(midi, 0.85);
-      } else {
-        pointerHeldMidiRef.current = null;
-      }
-    }
+    if (!pointerHeldMapRef.current.has(e.pointerId)) return;
+    handleMultiTouchMove(hitTestPracticePointer(e), e.pointerId);
   };
 
-  const handleCanvasPointerUp = () => {
-    if (pointerHeldMidiRef.current !== null) {
-      handleUserNoteOff(pointerHeldMidiRef.current);
-      pointerHeldMidiRef.current = null;
-    }
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    handleMultiTouchUp(e.pointerId);
   };
 
   // Load local MIDI file directly into Practice
@@ -1361,33 +1605,35 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         }}
         className="hidden"
       />
-      <TopNavHeader
-        currentView="practice"
-        projectCount={projects.length}
-        activeProject={activeProjectIfAny ?? initialProject}
-        onNavigate={(view, options) => {
-          songAudioRef.current?.stop();
-          onNavigate(view, options);
-        }}
-        onReturnToProject={
-          onOpenInEditor
-            ? (proj) => {
-                songAudioRef.current?.stop();
-                onOpenInEditor(proj);
-              }
-            : undefined
-        }
-        rightSlot={
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <FileUp className="w-3.5 h-3.5" />
-            {L('导入本地 MIDI', 'Import Local MIDI')}
-          </button>
-        }
-      />
+      {!isFullscreen && (
+        <TopNavHeader
+          currentView="practice"
+          projectCount={projects.length}
+          activeProject={activeProjectIfAny ?? initialProject}
+          onNavigate={(view, options) => {
+            songAudioRef.current?.stop();
+            onNavigate(view, options);
+          }}
+          onReturnToProject={
+            onOpenInEditor
+              ? (proj) => {
+                  songAudioRef.current?.stop();
+                  onOpenInEditor(proj);
+                }
+              : undefined
+          }
+          rightSlot={
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              {L('导入本地 MIDI', 'Import Local MIDI')}
+            </button>
+          }
+        />
+      )}
 
       {/* Top-level 3-Pillar Practice Workspace Bar */}
       <div className="px-4 py-2 bg-[#0B0D14] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 shrink-0">
@@ -1506,6 +1752,34 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             }}
           />
 
+          <button
+            type="button"
+            onClick={() => setIsShortcutsOpen(true)}
+            className="flex items-center justify-center w-8 h-8 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
+            title={L('快捷键指南 (?)', 'Keyboard Shortcuts (?)')}
+            aria-label={L('快捷键指南', 'Keyboard Shortcuts')}
+          >
+            <Keyboard className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors shrink-0 ${
+              isFullscreen
+                ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
+                : 'border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06]'
+            }`}
+            title={
+              isFullscreen
+                ? L('退出沉浸全屏练琴', 'Exit fullscreen practice')
+                : L('沉浸全屏练琴（隐藏顶栏释放舞台视野）', 'Fullscreen practice (hides top nav for larger stage)')
+            }
+            aria-label={isFullscreen ? L('退出全屏', 'Exit fullscreen') : L('沉浸全屏', 'Fullscreen')}
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+
           {/* Right Panel Collapse / Expand Toggle */}
           <button
             type="button"
@@ -1517,8 +1791,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             }`}
             title={
               rightPanelCollapsed
-                ? L('展开右侧操作面板', 'Expand right control panel')
-                : L('向右折叠操作面板', 'Collapse right control panel')
+                ? L('展开右侧操作面板 (Shift+F)', 'Expand right control panel (Shift+F)')
+                : L('向右折叠操作面板 (Shift+F)', 'Collapse right control panel (Shift+F)')
             }
             aria-label={
               rightPanelCollapsed
@@ -1553,28 +1827,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               userHeldMidisList={userHeldList}
               drillInputHandlerRef={drillInputHandlerRef}
               drillSpaceActionRef={drillSpaceActionRef}
-              onKeyboardPointerDown={(midi) => {
-                pointerHeldMidiRef.current = midi;
-                handleUserNoteOn(midi, 0.85);
-              }}
-              onKeyboardPointerMove={(midi) => {
-                if (pointerHeldMidiRef.current === null) return;
-                if (midi !== pointerHeldMidiRef.current) {
-                  handleUserNoteOff(pointerHeldMidiRef.current);
-                  if (midi !== null) {
-                    pointerHeldMidiRef.current = midi;
-                    handleUserNoteOn(midi, 0.85);
-                  } else {
-                    pointerHeldMidiRef.current = null;
-                  }
-                }
-              }}
-              onKeyboardPointerUp={() => {
-                if (pointerHeldMidiRef.current !== null) {
-                  handleUserNoteOff(pointerHeldMidiRef.current);
-                  pointerHeldMidiRef.current = null;
-                }
-              }}
+              onKeyboardPointerDown={handleMultiTouchDown}
+              onKeyboardPointerMove={handleMultiTouchMove}
+              onKeyboardPointerUp={handleMultiTouchUp}
             />
           ) : (
             <>
@@ -1688,28 +1943,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                     onSeekTime={(t) => resetPracticeToTime(t, isPlaying)}
                     onUpdateTeachingConfig={setTeachingConfig}
                     onResetTeachingLayout={() => setTeachingConfig(structuredClone(DEFAULT_TEACHING_CONFIG))}
-                    onKeyboardPointerDown={(midi) => {
-                      pointerHeldMidiRef.current = midi;
-                      handleUserNoteOn(midi, 0.85);
-                    }}
-                    onKeyboardPointerMove={(midi) => {
-                      if (pointerHeldMidiRef.current === null) return;
-                      if (midi !== pointerHeldMidiRef.current) {
-                        handleUserNoteOff(pointerHeldMidiRef.current);
-                        if (midi !== null) {
-                          pointerHeldMidiRef.current = midi;
-                          handleUserNoteOn(midi, 0.85);
-                        } else {
-                          pointerHeldMidiRef.current = null;
-                        }
-                      }
-                    }}
-                    onKeyboardPointerUp={() => {
-                      if (pointerHeldMidiRef.current !== null) {
-                        handleUserNoteOff(pointerHeldMidiRef.current);
-                        pointerHeldMidiRef.current = null;
-                      }
-                    }}
+                    onKeyboardPointerDown={handleMultiTouchDown}
+                    onKeyboardPointerMove={handleMultiTouchMove}
+                    onKeyboardPointerUp={handleMultiTouchUp}
                     onChangeKeyboardHeight={(ratio) =>
                       setConfig((prev) => ({
                         ...prev,
@@ -1887,7 +2123,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                   {formatSec(songTime)} / {formatSec(activeParsedMidi.duration)}
                 </span>
 
-                {/* Scrubbing Bar with A-B Loop Highlight */}
+                {/* Scrubbing Bar with A-B Loop Highlight & Per-Bar Mistake Heatmap */}
                 <div className="flex-1 relative flex items-center">
                   {loopA !== null && loopB !== null && loopB > loopA && (
                     <div
@@ -1898,6 +2134,30 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                       }}
                     />
                   )}
+                  {/* Mistake Heatmap markers (click any hot bar to loop it) */}
+                  {Object.entries(barMistakes).map(([barStr, count]) => {
+                    const barIdx = Number(barStr);
+                    const totalDur = Math.max(1, activeParsedMidi.duration);
+                    const leftPct = Math.min(99, (barIdx * barDurationSec / totalDur) * 100);
+                    const widthPct = Math.max(1.2, Math.min(100 - leftPct, (barDurationSec / totalDur) * 100));
+                    const isHot = count >= 3;
+                    return (
+                      <button
+                        key={barIdx}
+                        type="button"
+                        onClick={() => handleFocusWeakBar(barIdx)}
+                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        className={`absolute -top-2 h-2 rounded-sm z-20 transition-transform hover:scale-y-150 ${
+                          isHot ? 'bg-rose-500/90' : 'bg-amber-400/80'
+                        }`}
+                        title={L(
+                          `第 ${barIdx + 1} 小节 · 错音 ${count} 次（点击一键 A-B 循环）`,
+                          `Bar ${barIdx + 1} · ${count} mistakes (click to A-B loop)`
+                        )}
+                        aria-label={L(`循环薄弱第 ${barIdx + 1} 小节`, `Loop weak bar ${barIdx + 1}`)}
+                      />
+                    );
+                  })}
                   <input
                     type="range"
                     min={0}
@@ -3036,6 +3296,193 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                           {L('清除', 'Clear')}
                         </button>
                       </div>
+
+                      {/* Progressive Auto-Tempo Step-Up */}
+                      <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-zinc-300 flex items-center gap-1.5">
+                            <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+                            {L('渐进自动提速 (+5%)', 'Progressive Auto-Tempo (+5%)')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAutoTempoEnabled((v) => !v);
+                              setAutoTempoCleanPasses(0);
+                              autoTempoCleanPassesRef.current = 0;
+                            }}
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                              autoTempoEnabled
+                                ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                                : 'border-white/[0.1] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {autoTempoEnabled ? L('已开启', 'On') : L('关闭', 'Off')}
+                          </button>
+                        </div>
+                        {autoTempoEnabled && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                              <span>{L('目标速度', 'Target Speed')}</span>
+                              <span className="font-mono text-emerald-300">
+                                {L(`稳过进度 ${autoTempoCleanPasses}/2 遍`, `Clean pass ${autoTempoCleanPasses}/2`)}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-4 gap-1">
+                              {[0.9, 1.0, 1.15, 1.25].map((tgt) => (
+                                <button
+                                  key={tgt}
+                                  type="button"
+                                  onClick={() => setAutoTempoTarget(tgt)}
+                                  className={`py-1 rounded border text-[10px] font-mono transition-colors ${
+                                    Math.abs(autoTempoTarget - tgt) < 0.01
+                                      ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-300'
+                                      : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                                  }`}
+                                >
+                                  {Math.round(tgt * 100)}%
+                                </button>
+                              ))}
+                            </div>
+                            <p className="text-[10px] text-zinc-500 leading-relaxed">
+                              {L(
+                                '在 A–B 循环中连续 2 遍正确率 ≥95% 时，自动提速 +5% 直至目标速度。',
+                                'Bumps speed +5% toward target after 2 consecutive A–B loop passes at ≥95% accuracy.'
+                              )}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Mistake Heatmap Weak Measures Quick-Focus */}
+                    {Object.keys(barMistakes).length > 0 && (
+                      <div className="p-3.5 rounded-xl bg-[#08090D] border border-rose-500/25 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-rose-200 flex items-center gap-1.5">
+                            <Flame className="w-3.5 h-3.5 text-rose-400" />
+                            {L('错音热力图 · 薄弱小节', 'Mistake Heatmap · Weak Bars')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setBarMistakes({})}
+                            className="text-[10px] text-zinc-500 hover:text-zinc-200"
+                          >
+                            {L('清空', 'Clear')}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {Object.entries(barMistakes)
+                            .sort((a, b) => b[1] - a[1])
+                            .slice(0, 6)
+                            .map(([barStr, count]) => {
+                              const barIdx = Number(barStr);
+                              return (
+                                <button
+                                  key={barIdx}
+                                  type="button"
+                                  onClick={() => handleFocusWeakBar(barIdx)}
+                                  className="px-2 py-1 rounded-lg bg-rose-500/12 border border-rose-500/30 hover:border-rose-400 text-[11px] font-mono text-rose-200 transition-colors"
+                                  title={L('点击一键设为 A–B 循环攻克此小节', 'Click to set A–B loop on this bar')}
+                                >
+                                  {L(`第${barIdx + 1}小节`, `Bar ${barIdx + 1}`)} · {count}×
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Local Song Practice History & Daily Streak Archive */}
+                    <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                          <Award className="w-3.5 h-3.5 text-[#F2B705]" />
+                          {L('本地练琴档案与打卡', 'Practice History & Streak')}
+                        </span>
+                        <span className="text-[11px] font-mono text-[#F2B705]">
+                          {L(
+                            `连续 ${computePracticeDayStreak(practiceRecords)} 天`,
+                            `${computePracticeDayStreak(practiceRecords)}d streak`
+                          )}
+                        </span>
+                      </div>
+
+                      {(() => {
+                        const curRec = practiceRecords.find((r) => r.songKey === sourceKey);
+                        if (!curRec && practiceRecords.length === 0) {
+                          return (
+                            <p className="text-[11px] text-zinc-500 leading-relaxed">
+                              {L(
+                                '完成一轮练习或命中 10 音以上后，将自动在本地记录曲目最高正确率、连击与每日打卡天数。',
+                                'Complete a run or hit 10+ notes to automatically track per-song best accuracy, streak, and daily check-ins locally.'
+                              )}
+                            </p>
+                          );
+                        }
+                        return (
+                          <div className="space-y-2">
+                            {curRec && (
+                              <div className="p-2 rounded-lg bg-[#0E1017] border border-[#F2B705]/25 flex items-center justify-between text-[11px]">
+                                <span className="text-zinc-300 truncate pr-2">
+                                  {L('本曲历史最佳', 'Current Song Best')}
+                                </span>
+                                <span className="font-mono text-[#F2B705] shrink-0">
+                                  {curRec.bestAccuracy}% · {curRec.bestStreak}x · {curRec.sessionsCount}
+                                  {L('次', ' runs')}
+                                </span>
+                              </div>
+                            )}
+                            <div className="space-y-1 max-h-32 overflow-y-auto pr-0.5">
+                              {practiceRecords.slice(0, 5).map((rec) => (
+                                <div
+                                  key={rec.songKey}
+                                  className="flex items-center justify-between gap-2 text-[11px] text-zinc-400"
+                                >
+                                  <span className="truncate">{rec.songName}</span>
+                                  <span className="font-mono text-zinc-300 shrink-0">
+                                    {rec.bestAccuracy}% · {rec.sessionsCount}
+                                    {L('遍', '×')}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                            <div className="flex justify-end pt-1 border-t border-white/[0.06]">
+                              {confirmClearHistory ? (
+                                <div className="flex items-center gap-2 text-[10px]">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await clearAllPracticeRecords();
+                                      setPracticeRecords([]);
+                                      setConfirmClearHistory(false);
+                                    }}
+                                    className="text-rose-400 hover:underline font-medium"
+                                  >
+                                    {L('确认清空档案', 'Confirm Clear')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmClearHistory(false)}
+                                    className="text-zinc-500 hover:text-zinc-200"
+                                  >
+                                    {L('取消', 'Cancel')}
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmClearHistory(true)}
+                                  className="text-[10px] text-zinc-500 hover:text-rose-300 flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  {L('清空练习档案', 'Clear Archive')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <button
@@ -3466,6 +3913,11 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         </aside>
         </div>
       </div>
+      <ShortcutsHelpModal
+        isOpen={isShortcutsOpen}
+        context="practice"
+        onClose={() => setIsShortcutsOpen(false)}
+      />
     </div>
   );
 };

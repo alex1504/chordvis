@@ -1,14 +1,21 @@
-import { DrillWeakStat, SavedProject, VisualizerPreset } from '../types/visualizer';
+import {
+  DrillWeakStat,
+  SavedProject,
+  SongPracticeRecord,
+  VisualizerPreset,
+} from '../types/visualizer';
 
 const DB_NAME = 'lumiere-midi-studio-db';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const STORE_NAME = 'projects';
 const AUDIO_STORE_NAME = 'project_audio';
 const PRESETS_STORE_NAME = 'custom_presets';
 const DRILL_STATS_STORE_NAME = 'drill_stats';
+const PRACTICE_HISTORY_STORE_NAME = 'practice_history';
 const FALLBACK_KEY = 'lumiere_midi_projects_fallback';
 const PRESETS_FALLBACK_KEY = 'lumiere_midi_custom_presets_fallback';
 const DRILL_STATS_FALLBACK_KEY = 'chordvis_drill_stats_fallback_v1';
+const PRACTICE_HISTORY_FALLBACK_KEY = 'chordvis_practice_history_fallback_v1';
 
 interface StoredAudioBlob {
   projectId: string;
@@ -41,6 +48,10 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(DRILL_STATS_STORE_NAME)) {
         const dStore = db.createObjectStore(DRILL_STATS_STORE_NAME, { keyPath: 'key' });
         dStore.createIndex('lastSeenAt', 'lastSeenAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(PRACTICE_HISTORY_STORE_NAME)) {
+        const hStore = db.createObjectStore(PRACTICE_HISTORY_STORE_NAME, { keyPath: 'songKey' });
+        hStore.createIndex('lastPracticedAt', 'lastPracticedAt', { unique: false });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -473,4 +484,297 @@ export async function clearAllDrillStats(): Promise<void> {
   }
   writeDrillStatsFallback([]);
 }
+
+function getLocalDateKey(ts = Date.now()): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function readPracticeHistoryFallback(): SongPracticeRecord[] {
+  try {
+    const raw = localStorage.getItem(PRACTICE_HISTORY_FALLBACK_KEY);
+    if (!raw) return [];
+    return JSON.parse(raw) as SongPracticeRecord[];
+  } catch {
+    return [];
+  }
+}
+
+function writePracticeHistoryFallback(records: SongPracticeRecord[]): void {
+  try {
+    localStorage.setItem(PRACTICE_HISTORY_FALLBACK_KEY, JSON.stringify(records));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export async function getAllPracticeRecords(): Promise<SongPracticeRecord[]> {
+  try {
+    const db = await openDatabase();
+    return await new Promise<SongPracticeRecord[]>((resolve, reject) => {
+      const tx = db.transaction(PRACTICE_HISTORY_STORE_NAME, 'readonly');
+      const store = tx.objectStore(PRACTICE_HISTORY_STORE_NAME);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const list = ((req.result as SongPracticeRecord[]) || []).sort(
+          (a, b) => b.lastPracticedAt - a.lastPracticedAt
+        );
+        resolve(list);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return readPracticeHistoryFallback().sort((a, b) => b.lastPracticedAt - a.lastPracticedAt);
+  }
+}
+
+export async function savePracticeSessionRecord(session: {
+  songKey: string;
+  songName: string;
+  accuracy: number;
+  bestStreak: number;
+  durationSec: number;
+}): Promise<SongPracticeRecord[]> {
+  const now = Date.now();
+  const today = getLocalDateKey(now);
+  const clampedAcc = Math.max(0, Math.min(100, Math.round(session.accuracy)));
+  const addSec = Math.max(1, Math.min(7200, Math.round(session.durationSec)));
+
+  const mergeRecord = (prev: SongPracticeRecord | undefined): SongPracticeRecord => {
+    const dates = new Set(prev?.dailyDates ?? []);
+    dates.add(today);
+    return {
+      songKey: session.songKey,
+      songName: session.songName,
+      bestAccuracy: Math.max(prev?.bestAccuracy ?? 0, clampedAcc),
+      bestStreak: Math.max(prev?.bestStreak ?? 0, session.bestStreak),
+      sessionsCount: (prev?.sessionsCount ?? 0) + 1,
+      totalPracticeSec: (prev?.totalPracticeSec ?? 0) + addSec,
+      lastPracticedAt: now,
+      dailyDates: Array.from(dates).sort().slice(-120),
+    };
+  };
+
+  try {
+    const db = await openDatabase();
+    const existing = await getAllPracticeRecords();
+    const prev = existing.find((r) => r.songKey === session.songKey);
+    const updated = mergeRecord(prev);
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(PRACTICE_HISTORY_STORE_NAME, 'readwrite');
+      tx.objectStore(PRACTICE_HISTORY_STORE_NAME).put(updated);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    const nextList = [updated, ...existing.filter((r) => r.songKey !== session.songKey)].sort(
+      (a, b) => b.lastPracticedAt - a.lastPracticedAt
+    );
+    return nextList;
+  } catch {
+    const existing = readPracticeHistoryFallback();
+    const prev = existing.find((r) => r.songKey === session.songKey);
+    const updated = mergeRecord(prev);
+    const nextList = [updated, ...existing.filter((r) => r.songKey !== session.songKey)].sort(
+      (a, b) => b.lastPracticedAt - a.lastPracticedAt
+    );
+    writePracticeHistoryFallback(nextList);
+    return nextList;
+  }
+}
+
+export async function clearAllPracticeRecords(): Promise<void> {
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(PRACTICE_HISTORY_STORE_NAME, 'readwrite');
+      const req = tx.objectStore(PRACTICE_HISTORY_STORE_NAME).clear();
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    // ignore
+  }
+  writePracticeHistoryFallback([]);
+}
+
+export function computePracticeDayStreak(records: SongPracticeRecord[]): number {
+  const allDates = new Set<string>();
+  for (const rec of records) {
+    for (const d of rec.dailyDates ?? []) {
+      allDates.add(d);
+    }
+  }
+  if (allDates.size === 0) return 0;
+
+  const cursor = new Date();
+  cursor.setHours(12, 0, 0, 0);
+  const todayKey = getLocalDateKey(cursor.getTime());
+  if (!allDates.has(todayKey)) {
+    // Allow streak to continue if user practiced yesterday
+    cursor.setDate(cursor.getDate() - 1);
+    if (!allDates.has(getLocalDateKey(cursor.getTime()))) {
+      return 0;
+    }
+  }
+
+  let streak = 0;
+  while (allDates.has(getLocalDateKey(cursor.getTime()))) {
+    streak++;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
+export interface StorageUsageEstimate {
+  usageBytes: number;
+  quotaBytes: number;
+  percent: number;
+}
+
+export async function estimateLocalStorageUsage(): Promise<StorageUsageEstimate | null> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.estimate) {
+      return null;
+    }
+    const est = await navigator.storage.estimate();
+    const usage = est.usage ?? 0;
+    const quota = est.quota ?? 0;
+    const percent = quota > 0 ? Math.min(100, (usage / quota) * 100) : 0;
+    return { usageBytes: usage, quotaBytes: quota, percent };
+  } catch {
+    return null;
+  }
+}
+
+interface ChordvisBackupBundle {
+  format: 'chordvis-library-backup';
+  version: 1;
+  exportedAt: number;
+  projects: SerializedProject[];
+  customPresets: VisualizerPreset[];
+  drillStats: DrillWeakStat[];
+  practiceRecords: SongPracticeRecord[];
+}
+
+export async function exportFullLibraryBackup(): Promise<string> {
+  const [projects, customPresets, drillStats, practiceRecords] = await Promise.all([
+    getAllProjects(),
+    getAllCustomPresets(),
+    getAllDrillStats(),
+    getAllPracticeRecords(),
+  ]);
+
+  const serializedProjects: SerializedProject[] = projects.map(
+    ({ midiBytes, customAudioBytes: _drop, ...rest }) => ({
+      ...rest,
+      // Omit multi-megabyte raw audio blobs from portable JSON backup while keeping MIDI & full config intact
+      hasCustomAudio: false,
+      midiBytesBase64: uint8ToBase64(midiBytes),
+    })
+  );
+
+  const bundle: ChordvisBackupBundle = {
+    format: 'chordvis-library-backup',
+    version: 1,
+    exportedAt: Date.now(),
+    projects: serializedProjects,
+    customPresets,
+    drillStats,
+    practiceRecords,
+  };
+
+  return JSON.stringify(bundle);
+}
+
+export async function importFullLibraryBackup(jsonText: string): Promise<{
+  projects: number;
+  presets: number;
+  drillStats: number;
+  practiceRecords: number;
+}> {
+  const parsed = JSON.parse(jsonText) as Partial<ChordvisBackupBundle>;
+  if (!parsed || parsed.format !== 'chordvis-library-backup') {
+    throw new Error('Invalid Chordvis backup file format');
+  }
+
+  let projectCount = 0;
+  let presetCount = 0;
+  let drillCount = 0;
+  let practiceCount = 0;
+
+  if (Array.isArray(parsed.projects)) {
+    for (const raw of parsed.projects) {
+      if (!raw || !raw.id || !raw.midiBytesBase64 || !raw.parsedMidi || !raw.config) continue;
+      const { midiBytesBase64, customAudioBytesBase64: _a, ...rest } = raw;
+      const proj: SavedProject = {
+        ...rest,
+        midiBytes: base64ToUint8(midiBytesBase64),
+        hasCustomAudio: false,
+      };
+      await saveProject(proj);
+      projectCount++;
+    }
+  }
+
+  if (Array.isArray(parsed.customPresets)) {
+    for (const preset of parsed.customPresets) {
+      if (!preset || !preset.id || !preset.config) continue;
+      await saveCustomPreset(preset);
+      presetCount++;
+    }
+  }
+
+  if (Array.isArray(parsed.drillStats) && parsed.drillStats.length > 0) {
+    try {
+      const db = await openDatabase();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(DRILL_STATS_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(DRILL_STATS_STORE_NAME);
+        for (const stat of parsed.drillStats!) {
+          if (stat && stat.key) {
+            store.put(stat);
+            drillCount++;
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      writeDrillStatsFallback(parsed.drillStats);
+      drillCount = parsed.drillStats.length;
+    }
+  }
+
+  if (Array.isArray(parsed.practiceRecords) && parsed.practiceRecords.length > 0) {
+    try {
+      const db = await openDatabase();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(PRACTICE_HISTORY_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(PRACTICE_HISTORY_STORE_NAME);
+        for (const rec of parsed.practiceRecords!) {
+          if (rec && rec.songKey) {
+            store.put(rec);
+            practiceCount++;
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      writePracticeHistoryFallback(parsed.practiceRecords);
+      practiceCount = parsed.practiceRecords.length;
+    }
+  }
+
+  return {
+    projects: projectCount,
+    presets: presetCount,
+    drillStats: drillCount,
+    practiceRecords: practiceCount,
+  };
+}
+
+
 

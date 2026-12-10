@@ -55,6 +55,16 @@ export interface MidiTempoSegment {
   usPerQuarter: number;
 }
 
+export interface MidiTrackInfo {
+  track: number;
+  name: string;
+  program?: number;
+  channel: number;
+  noteCount: number;
+  avgPitch: number;
+  defaultHand: 'left' | 'right';
+}
+
 export interface ParsedMidi {
   name: string;
   duration: number;
@@ -67,6 +77,7 @@ export interface ParsedMidi {
   maxNote: number;
   ticksPerQuarter?: number;
   tempoMap?: MidiTempoSegment[];
+  trackInfos?: MidiTrackInfo[];
 }
 
 export interface StageWidgetBox {
@@ -97,6 +108,37 @@ export interface TeachingWidgetsConfig {
 }
 
 export type BackgroundStyle = 'smooth-glow' | 'horizon-wash' | 'pure-solid';
+
+export type PackagingBackgroundMode = 'default' | 'image' | 'chroma-green' | 'chroma-blue';
+export type TitleCardPosition = 'top-left' | 'top-center' | 'bottom-left';
+
+export interface CreatorPackagingConfig {
+  backgroundMode?: PackagingBackgroundMode;
+  backgroundImageDataUrl?: string;
+  backgroundBlur?: number; // 0..24 px
+  backgroundDim?: number; // 0..0.92
+  titleCard?: {
+    enabled: boolean;
+    title: string;
+    subtitle: string;
+    position: TitleCardPosition;
+    opacity: number; // 0.3..1
+    fadeAfterSec?: number; // 0 = always visible, >0 fades out smoothly
+  };
+  showBrandBadge?: boolean; // optional subtle Chordvis badge (default false)
+}
+
+export type HandPipPosition = 'top-band' | 'top-left' | 'top-right' | 'bottom-right';
+
+export interface HandPipConfig {
+  enabled: boolean;
+  source: 'webcam' | 'video';
+  position: HandPipPosition;
+  scale: number; // 0.18..0.55 (height fraction for top-band, width fraction for corner PiP)
+  opacity: number; // 0.3..1
+  mirror: boolean; // horizontal flip
+  videoOffsetSec: number; // -5..+5 sec A/V sync offset for local hand video
+}
 
 export type StageAspectRatio = '16:9' | '9:16' | '1:1' | 'auto';
 export type ExportAspectRatio = '16:9' | '9:16' | '1:1';
@@ -159,6 +201,11 @@ export interface VisualizerConfig {
   keyLabelMode?: 'fixed' | 'jianpu'; // default 'fixed'
   keyLabelScale?: number; // default 1.0 (0.6..2.2) - scale factor for key label badge & font
   teachingWidgets?: TeachingWidgetsConfig;
+  hiddenTracks?: number[]; // MIDI track indices muted/hidden from stage, audio & export
+  trackHandOverrides?: Record<number, 'left' | 'right'>; // per-track L/R hand override
+  handSplitMidi?: number; // custom pitch split point (e.g. 60 = C4) for notes without track hand override
+  creatorPackaging?: CreatorPackagingConfig; // custom background image, chroma key, title card & optional badge
+  handPip?: HandPipConfig; // webcam or real-hand video PiP overlay settings
 }
 
 export type KeyLabelMode = 'fixed' | 'jianpu';
@@ -320,6 +367,17 @@ export interface DrillWeakStat {
   mistakes: number;
   totalReactionMs: number;
   lastSeenAt: number;
+}
+
+export interface SongPracticeRecord {
+  songKey: string;
+  songName: string;
+  bestAccuracy: number; // 0..100
+  bestStreak: number;
+  sessionsCount: number;
+  totalPracticeSec: number;
+  lastPracticedAt: number;
+  dailyDates: string[]; // 'YYYY-MM-DD' local dates
 }
 
 export type TeachingModuleId = 'chord' | 'staff' | 'taiwan';

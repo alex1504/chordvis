@@ -79,9 +79,9 @@ interface DrillPracticeStageProps {
   userHeldMidisList: number[];
   drillInputHandlerRef: React.MutableRefObject<((midi: number, velocity: number) => boolean) | null>;
   drillSpaceActionRef: React.MutableRefObject<(() => void) | null>;
-  onKeyboardPointerDown: (midi: number) => void;
-  onKeyboardPointerMove: (midi: number | null) => void;
-  onKeyboardPointerUp: () => void;
+  onKeyboardPointerDown: (midi: number, pointerId?: number) => void;
+  onKeyboardPointerMove: (midi: number | null, pointerId?: number) => void;
+  onKeyboardPointerUp: (pointerId?: number) => void;
 }
 
 interface StaffDrawableNote {
@@ -2416,14 +2416,14 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
             const midi = hitTestKb(e);
             if (midi !== null) {
               e.currentTarget.setPointerCapture(e.pointerId);
-              onKeyboardPointerDown(midi);
+              onKeyboardPointerDown(midi, e.pointerId);
             }
           }}
           onPointerMove={(e) => {
-            onKeyboardPointerMove(hitTestKb(e));
+            onKeyboardPointerMove(hitTestKb(e), e.pointerId);
           }}
-          onPointerUp={onKeyboardPointerUp}
-          onPointerCancel={onKeyboardPointerUp}
+          onPointerUp={(e) => onKeyboardPointerUp(e.pointerId)}
+          onPointerCancel={(e) => onKeyboardPointerUp(e.pointerId)}
           className="block w-full h-full cursor-pointer touch-none"
           aria-label={L('专项训练交互钢琴键盘', 'Interactive drill piano keyboard')}
         />

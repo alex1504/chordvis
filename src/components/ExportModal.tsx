@@ -36,6 +36,7 @@ import {
   getExportDimensions,
   probeExportCapabilities,
 } from '../lib/mp4Exporter';
+import { VisualizerEngine } from '../lib/visualizerEngine';
 import { InstrumentSelector } from './InstrumentSelector';
 
 export type ExportAudioChoice = 'synth' | 'custom' | 'none';
@@ -59,6 +60,7 @@ interface ExportModalProps {
     name: string;
     offsetSec: number;
   } | null) => void;
+  pipVideo?: HTMLVideoElement | null;
   onClose: () => void;
 }
 
@@ -83,6 +85,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onInstrumentChange,
   onOffsetChange,
   onAttachCustomAudio,
+  pipVideo = null,
   onClose,
 }) => {
   const { locale, L } = useI18n();
@@ -113,6 +116,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const abortRef = useRef<AbortController | null>(null);
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewEngineRef = useRef<VisualizerEngine | null>(null);
 
   useEffect(() => {
     return () => {
@@ -190,6 +195,38 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, isExporting, onClose]);
 
+  // Render an accurate static framing preview matching the chosen export aspectRatio (16:9 / 9:16 / 1:1)
+  useEffect(() => {
+    if (!isOpen) return;
+    const canvas = previewCanvasRef.current;
+    if (!canvas) return;
+    if (!previewEngineRef.current) {
+      previewEngineRef.current = new VisualizerEngine();
+    }
+    const w = aspectRatio === '9:16' ? 270 : aspectRatio === '1:1' ? 320 : 480;
+    const h = aspectRatio === '9:16' ? 480 : aspectRatio === '1:1' ? 320 : 270;
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    const sampleTime =
+      rangeMode === 'clip' && clipEndSec > clipStartSec + 0.25
+        ? clipStartSec + Math.min(2.4, (clipEndSec - clipStartSec) * 0.35)
+        : Math.min(Math.max(0.8, parsedMidi.duration * 0.22), Math.max(0.8, parsedMidi.duration - 0.5));
+    previewEngineRef.current.renderFrame(
+      ctx,
+      w,
+      h,
+      parsedMidi,
+      config,
+      sampleTime,
+      0.016,
+      true,
+      undefined,
+      pipVideo
+    );
+  }, [isOpen, aspectRatio, parsedMidi, config, rangeMode, clipStartSec, clipEndSec, pipVideo]);
+
   if (!isOpen) return null;
 
   const activeClipValid =
@@ -263,6 +300,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         instrumentId: selectedInstrument,
         customAudioBytes: audioChoice === 'custom' ? localAudioBytes : undefined,
         customAudioOffsetSec: audioChoice === 'custom' ? offsetMs / 1000 : 0,
+        pipVideo,
         signal: controller.signal,
         onProgress: (p) => setProgress(p),
       });
@@ -397,6 +435,35 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Live WYSIWYG Framing Preview */}
+            <div className="mt-3 rounded-xl bg-[#07080C] border border-white/[0.08] p-2.5 flex flex-col items-center gap-2">
+              <div className="w-full flex items-center justify-between text-[11px] text-zinc-400">
+                <span>
+                  {L('成片画幅构图预览', 'Export Framing Preview')} ·{' '}
+                  <span className="font-mono text-[#F2B705]">{aspectRatio}</span>
+                  {pipVideo && config.handPip?.enabled && (
+                    <span className="ml-2 text-[10px] text-emerald-300">
+                      · {L('含实拍手部画中画', 'Includes Hand PiP')}
+                    </span>
+                  )}
+                </span>
+                {(config.aspectRatio ?? 'auto') === 'auto' && (
+                  <span className="text-[10px] text-amber-300/90">
+                    {L('工作室当前为自适应画幅，导出将按此比例排版', 'Studio is in Auto mode; export uses this ratio')}
+                  </span>
+                )}
+              </div>
+              <div className="w-full flex items-center justify-center bg-[#040508] rounded-lg py-2 px-3 overflow-hidden">
+                <canvas
+                  ref={previewCanvasRef}
+                  className="max-h-[168px] max-w-full rounded border border-white/[0.12] shadow-lg object-contain"
+                  style={{
+                    aspectRatio: aspectRatio === '9:16' ? '9 / 16' : aspectRatio === '1:1' ? '1 / 1' : '16 / 9',
+                  }}
+                />
+              </div>
             </div>
           </div>
 
@@ -774,6 +841,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   )}
                 </p>
               )}
+              <video
+                src={result.url}
+                controls
+                playsInline
+                className="w-full max-h-48 rounded-lg bg-black border border-white/[0.08] mt-1"
+              />
             </div>
           )}
 

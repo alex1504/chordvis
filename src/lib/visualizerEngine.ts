@@ -143,6 +143,42 @@ for (let i = 0; i < BG_EXP_LUT_SIZE; i++) {
   BG_EXP_LUT[i] = Math.exp(-(i / BG_EXP_LUT_SCALE));
 }
 
+const packagingImageCache = new Map<string, HTMLImageElement>();
+
+function getPackagingBackgroundImage(dataUrl?: string): HTMLImageElement | null {
+  if (!dataUrl || typeof Image === 'undefined') return null;
+  let img = packagingImageCache.get(dataUrl);
+  if (!img) {
+    img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.src = dataUrl;
+    if (packagingImageCache.size > 16) {
+      packagingImageCache.clear();
+    }
+    packagingImageCache.set(dataUrl, img);
+  }
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+export async function preloadPackagingAssets(config: VisualizerConfig): Promise<void> {
+  const pkg = config.creatorPackaging;
+  if (!pkg || pkg.backgroundMode !== 'image' || !pkg.backgroundImageDataUrl) return;
+  if (typeof Image === 'undefined') return;
+  const dataUrl = pkg.backgroundImageDataUrl;
+  let img = packagingImageCache.get(dataUrl);
+  if (img && img.complete && img.naturalWidth > 0) return;
+  await new Promise<void>((resolve) => {
+    const el = new Image();
+    el.crossOrigin = 'anonymous';
+    el.onload = () => {
+      packagingImageCache.set(dataUrl, el);
+      resolve();
+    };
+    el.onerror = () => resolve();
+    el.src = dataUrl;
+  });
+}
+
 export class VisualizerEngine {
   private particles: Particle[] = [];
   private shockwaves: Shockwave[] = [];
@@ -339,6 +375,52 @@ export class VisualizerEngine {
     timeSec: number
   ): void {
     ctx.globalCompositeOperation = 'source-over';
+    const pkg = config.creatorPackaging;
+    const bgMode = pkg?.backgroundMode ?? 'default';
+
+    if (bgMode === 'chroma-green') {
+      ctx.fillStyle = '#00FF00';
+      ctx.fillRect(0, 0, width, height);
+      return;
+    }
+    if (bgMode === 'chroma-blue') {
+      ctx.fillStyle = '#0000FF';
+      ctx.fillRect(0, 0, width, height);
+      return;
+    }
+    if (bgMode === 'image' && pkg?.backgroundImageDataUrl) {
+      const img = getPackagingBackgroundImage(pkg.backgroundImageDataUrl);
+      if (img) {
+        const blurPx = Math.max(0, Math.min(24, pkg.backgroundBlur ?? 6));
+        const dim = Math.max(0, Math.min(0.92, pkg.backgroundDim ?? 0.55));
+        const scaleOverscan = blurPx > 0 ? 1 + (blurPx * 2.5) / Math.max(300, Math.min(width, height)) : 1;
+        const imgAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
+        const canvasAspect = width / Math.max(1, height);
+        let drawW = width * scaleOverscan;
+        let drawH = height * scaleOverscan;
+        if (imgAspect > canvasAspect) {
+          drawW = drawH * imgAspect;
+        } else {
+          drawH = drawW / imgAspect;
+        }
+        const drawX = (width - drawW) * 0.5;
+        const drawY = (height - drawH) * 0.5;
+
+        ctx.save();
+        if (blurPx > 0) {
+          ctx.filter = `blur(${(blurPx * (width / 1920)).toFixed(1)}px)`;
+        }
+        ctx.drawImage(img, drawX, drawY, drawW, drawH);
+        ctx.restore();
+
+        if (dim > 0.005) {
+          ctx.fillStyle = `rgba(5, 6, 10, ${dim.toFixed(3)})`;
+          ctx.fillRect(0, 0, width, height);
+        }
+        return;
+      }
+    }
+
     const style = config.backgroundStyle ?? 'pure-solid';
 
     if (!particlesEnabled || style === 'pure-solid') {
@@ -1096,7 +1178,8 @@ export class VisualizerEngine {
     loopParsedMidi?: ParsedMidi | null,
     loopTime = 0,
     isLoopPlaying = false,
-    liveTeachingState?: LiveTeachingCanvasState | null
+    liveTeachingState?: LiveTeachingCanvasState | null,
+    pipVideo?: HTMLVideoElement | null
   ): void {
     const scale = width / 1920;
     const clampedDt = Math.min(0.05, Math.max(0.001, dt));
@@ -1718,6 +1801,24 @@ export class VisualizerEngine {
         this.drawVerticalActiveKeyLabels(ctx, keys, keyMap, width, height, strikeX, scale, config);
       }
     }
+
+    this.drawHandPipOverlay(
+      ctx,
+      width,
+      height,
+      pipVideo,
+      config.handPip,
+      usesBottomKeyboard ? keyboardHeight : 0
+    );
+
+    this.drawCreatorPackagingOverlays(
+      ctx,
+      width,
+      height,
+      config,
+      loopTime,
+      usesBottomKeyboard ? keyboardHeight : 0
+    );
   }
 
   public renderFrame(
@@ -1729,7 +1830,8 @@ export class VisualizerEngine {
     songTime: number,
     dt: number,
     isSeeking = false,
-    practiceOverlay?: PracticeRenderOverlay
+    practiceOverlay?: PracticeRenderOverlay,
+    pipVideo?: HTMLVideoElement | null
   ): void {
     const scale = width / 1920; // Normalized so 720p, 1080p, 2K, 4K have identical composition
     const clampedDt = Math.min(0.05, Math.max(0.001, dt));
@@ -2533,6 +2635,300 @@ export class VisualizerEngine {
       if (config.showKeyLabels ?? true) {
         this.drawVerticalActiveKeyLabels(ctx, keys, keyMap, width, height, strikeX, scale, config);
       }
+    }
+
+    // 8. Real-Hand Video / Webcam PiP Overlay
+    this.drawHandPipOverlay(
+      ctx,
+      width,
+      height,
+      pipVideo,
+      config.handPip,
+      usesBottomKeyboard ? keyboardHeight : 0
+    );
+
+    // 9. Creator Packaging Overlays (Title/Credits Card & optional Brand Badge)
+    this.drawCreatorPackagingOverlays(
+      ctx,
+      width,
+      height,
+      config,
+      songTime,
+      usesBottomKeyboard ? keyboardHeight : 0
+    );
+  }
+
+  private drawHandPipOverlay(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    pipVideo: HTMLVideoElement | null | undefined,
+    pipConfig: VisualizerConfig['handPip'],
+    bottomKeyboardHeight: number
+  ): void {
+    if (!pipConfig?.enabled || !pipVideo) return;
+    if (pipVideo.readyState < 2 || pipVideo.videoWidth <= 0 || pipVideo.videoHeight <= 0) return;
+
+    const vw = pipVideo.videoWidth;
+    const vh = pipVideo.videoHeight;
+    const availH = Math.max(80, height - bottomKeyboardHeight);
+    const scaleVal = Math.max(0.18, Math.min(0.55, pipConfig.scale ?? 0.3));
+    const opacity = Math.max(0.25, Math.min(1, pipConfig.opacity ?? 0.96));
+    const position = pipConfig.position ?? 'top-right';
+    const unit = Math.min(width, height);
+    const s = Math.max(0.45, unit / 1080);
+
+    let boxX = 0;
+    let boxY = 0;
+    let boxW = 0;
+    let boxH = 0;
+    let radius = 0;
+
+    if (position === 'top-band') {
+      boxX = 0;
+      boxY = 0;
+      boxW = width;
+      boxH = Math.round(Math.max(72, Math.min(availH * 0.62, height * scaleVal)));
+      radius = 0;
+    } else {
+      const videoAspect = Math.max(0.55, Math.min(2.35, vw / vh));
+      boxW = Math.round(width * Math.min(0.48, scaleVal));
+      boxH = Math.round(boxW / videoAspect);
+      const maxCornerH = Math.round(availH * 0.56);
+      if (boxH > maxCornerH) {
+        boxH = maxCornerH;
+        boxW = Math.round(boxH * videoAspect);
+      }
+      const margin = Math.round(Math.max(12, 24 * s));
+      radius = Math.round(Math.max(8, 16 * s));
+      if (position === 'top-left') {
+        boxX = margin;
+        boxY = margin;
+      } else if (position === 'top-right') {
+        boxX = width - boxW - margin;
+        boxY = margin;
+      } else {
+        boxX = width - boxW - margin;
+        boxY = Math.max(margin, height - bottomKeyboardHeight - boxH - margin);
+      }
+    }
+
+    if (boxW <= 4 || boxH <= 4) return;
+
+    // Cover-fit source crop so video fills target box cleanly without distortion
+    const srcAspect = vw / vh;
+    const dstAspect = boxW / boxH;
+    let sx = 0;
+    let sy = 0;
+    let sw = vw;
+    let sh = vh;
+    if (srcAspect > dstAspect) {
+      sw = vh * dstAspect;
+      sx = (vw - sw) * 0.5;
+    } else {
+      sh = vw / dstAspect;
+      sy = (vh - sh) * 0.5;
+    }
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+
+    // Subtle elevation shadow for floating corner PiP
+    if (position !== 'top-band') {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+      ctx.shadowBlur = Math.round(24 * s);
+      ctx.shadowOffsetY = Math.round(8 * s);
+      roundRectPath(ctx, boxX, boxY, boxW, boxH, radius);
+      ctx.fillStyle = 'rgba(6, 7, 12, 0.9)';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Clip frame
+    ctx.beginPath();
+    if (radius > 0) {
+      roundRectPath(ctx, boxX, boxY, boxW, boxH, radius);
+    } else {
+      ctx.rect(boxX, boxY, boxW, boxH);
+    }
+    ctx.clip();
+
+    ctx.globalAlpha = opacity;
+    if (pipConfig.mirror) {
+      ctx.translate(boxX + boxW, boxY);
+      ctx.scale(-1, 1);
+      ctx.drawImage(pipVideo, sx, sy, sw, sh, 0, 0, boxW, boxH);
+    } else {
+      ctx.drawImage(pipVideo, sx, sy, sw, sh, boxX, boxY, boxW, boxH);
+    }
+
+    // Top-band subtle bottom vignette into stage
+    if (position === 'top-band') {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      const gradH = Math.round(Math.min(36 * s, boxH * 0.25));
+      const fadeGrad = ctx.createLinearGradient(0, boxY + boxH - gradH, 0, boxY + boxH);
+      fadeGrad.addColorStop(0, 'rgba(8, 9, 13, 0)');
+      fadeGrad.addColorStop(1, 'rgba(8, 9, 13, 0.72)');
+      ctx.fillStyle = fadeGrad;
+      ctx.fillRect(0, boxY + boxH - gradH, boxW, gradH);
+    }
+
+    ctx.restore();
+
+    // Crisp border / bottom separator
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    if (position === 'top-band') {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = Math.max(1, 1.5 * s);
+      ctx.beginPath();
+      ctx.moveTo(0, boxY + boxH);
+      ctx.lineTo(width, boxY + boxH);
+      ctx.stroke();
+    } else {
+      roundRectPath(ctx, boxX, boxY, boxW, boxH, radius);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+      ctx.lineWidth = Math.max(1.2, 1.8 * s);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawCreatorPackagingOverlays(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    config: VisualizerConfig,
+    songTime: number,
+    bottomKeyboardHeight: number
+  ): void {
+    const pkg = config.creatorPackaging;
+    if (!pkg) return;
+
+    const unit = Math.min(width, height);
+    const s = Math.max(0.42, unit / 1080);
+
+    // 1. Title / Credits Card
+    const card = pkg.titleCard;
+    if (card?.enabled && (card.title.trim() || card.subtitle.trim())) {
+      let fadeAlpha = Math.max(0.25, Math.min(1, card.opacity ?? 0.92));
+      const fadeAfter = card.fadeAfterSec ?? 0;
+      if (fadeAfter > 0 && songTime > fadeAfter) {
+        const fadeDur = 1.6;
+        const p = Math.min(1, (songTime - fadeAfter) / fadeDur);
+        fadeAlpha *= Math.pow(1 - p, 2);
+      }
+      if (fadeAlpha > 0.015) {
+        const titleText = card.title.trim();
+        const subText = card.subtitle.trim();
+        const titleSize = Math.round(34 * s);
+        const subSize = Math.round(18 * s);
+        const padX = Math.round(24 * s);
+        const padY = Math.round(16 * s);
+        const accentW = Math.max(3, Math.round(4 * s));
+        const gapY = titleText && subText ? Math.round(8 * s) : 0;
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = fadeAlpha;
+
+        ctx.font = `700 ${titleSize}px "Outfit", "Plus Jakarta Sans", system-ui, sans-serif`;
+        const titleW = titleText ? ctx.measureText(titleText).width : 0;
+        ctx.font = `500 ${subSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+        const subW = subText ? ctx.measureText(subText).width : 0;
+
+        const maxBoxW = Math.min(width * 0.78, Math.max(titleW, subW) + padX * 2 + accentW + 14 * s);
+        const boxH =
+          padY * 2 + (titleText ? titleSize * 1.15 : 0) + gapY + (subText ? subSize * 1.2 : 0);
+        const margin = Math.round(28 * s);
+
+        let boxX = margin;
+        let boxY = margin;
+        if (card.position === 'top-center') {
+          boxX = (width - maxBoxW) * 0.5;
+          boxY = margin;
+        } else if (card.position === 'bottom-left') {
+          boxX = margin;
+          boxY = Math.max(margin, height - bottomKeyboardHeight - boxH - Math.round(24 * s));
+        }
+
+        // Translucent dark-glass plaque
+        roundRectPath(ctx, boxX, boxY, maxBoxW, boxH, Math.round(14 * s));
+        ctx.fillStyle = 'rgba(8, 10, 16, 0.72)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.lineWidth = Math.max(1, 1.4 * s);
+        ctx.stroke();
+
+        // Warm accent bar on left edge
+        roundRectPath(
+          ctx,
+          boxX + Math.round(12 * s),
+          boxY + padY * 0.75,
+          accentW,
+          boxH - padY * 1.5,
+          accentW * 0.5
+        );
+        ctx.fillStyle = config.primaryColor || '#F2B705';
+        ctx.fill();
+
+        const textX = boxX + Math.round(12 * s) + accentW + Math.round(14 * s);
+        let curY = boxY + padY;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+
+        if (titleText) {
+          ctx.font = `700 ${titleSize}px "Outfit", "Plus Jakarta Sans", system-ui, sans-serif`;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText(titleText, textX, curY, maxBoxW - (textX - boxX) - padX * 0.6);
+          curY += titleSize * 1.15 + gapY;
+        }
+        if (subText) {
+          ctx.font = `500 ${subSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+          ctx.fillStyle = 'rgba(228, 228, 231, 0.78)';
+          ctx.fillText(subText, textX, curY, maxBoxW - (textX - boxX) - padX * 0.6);
+        }
+
+        ctx.restore();
+      }
+    }
+
+    // 2. Optional subtle Brand Badge (disabled by default)
+    if (pkg.showBrandBadge) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      const fontSize = Math.max(11, Math.round(15 * s));
+      const padX = Math.round(12 * s);
+      const padY = Math.round(7 * s);
+      const label = 'CHORDVIS';
+      ctx.font = `700 ${fontSize}px "JetBrains Mono", monospace`;
+      const textW = ctx.measureText(label).width;
+      const dotR = Math.max(2.5, 3.5 * s);
+      const badgeW = padX * 2 + textW + dotR * 2 + Math.round(8 * s);
+      const badgeH = padY * 2 + fontSize;
+      const margin = Math.round(20 * s);
+      const bx = width - badgeW - margin;
+      const by = Math.max(margin, height - bottomKeyboardHeight - badgeH - margin);
+
+      roundRectPath(ctx, bx, by, badgeW, badgeH, Math.round(8 * s));
+      ctx.fillStyle = 'rgba(8, 10, 16, 0.58)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = Math.max(1, s);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(bx + padX + dotR, by + badgeH * 0.5, dotR, 0, Math.PI * 2);
+      ctx.fillStyle = '#F2B705';
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, bx + padX + dotR * 2 + Math.round(7 * s), by + badgeH * 0.5 + 0.5);
+      ctx.restore();
     }
   }
 

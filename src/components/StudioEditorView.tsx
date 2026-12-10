@@ -1,14 +1,18 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
+  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Eye,
+  EyeOff,
   FileMusic,
   Film,
   GraduationCap,
+  Image as ImageIcon,
   Keyboard,
   LayoutGrid,
   MoreHorizontal,
@@ -16,8 +20,10 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Play,
+  Printer,
   Redo2,
   RotateCcw,
+  Share2,
   Sliders,
   Sparkles,
   BookmarkPlus,
@@ -25,11 +31,21 @@ import {
   Trash2,
   Undo2,
   Upload,
+  Video,
   X,
+  Zap,
 } from 'lucide-react';
 import { CustomAudioTrackPlayer, MidiAudioEngine } from '../lib/audioEngine';
 import { downloadAudioBytes } from '../lib/hardwareAudioRecorder';
-import { parseMidiFile } from '../lib/midiParser';
+import {
+  getGmProgramLabel,
+  getTrackInfosFromParsedMidi,
+  midiToNoteLabel,
+  parseMidiFile,
+  resolveEffectiveParsedMidi,
+} from '../lib/midiParser';
+import { encodePresetRecipeToUrl } from '../lib/presetShare';
+import { downloadScorePng, printScorePdf } from '../lib/sheetExporter';
 import {
   KEY_SIGNATURE_OPTIONS,
   NOTE_STYLE_NAMES,
@@ -58,11 +74,15 @@ import { normalizeInstrumentId, saveStoredInstrumentId } from '../lib/instrument
 import {
   AppView,
   ColorMode,
+  CreatorPackagingConfig,
   ExportAspectRatio,
+  HandPipConfig,
+  HandPipPosition,
   InstrumentId,
   KeyLabelMode,
   KeyRangeMode,
   NoteStyle,
+  PackagingBackgroundMode,
   ParticleShape,
   ProjectAudioSource,
   SavedProject,
@@ -70,6 +90,7 @@ import {
   TeachingStaffClefMode,
   TeachingTaiwanVoice,
   TeachingWidgetsConfig,
+  TitleCardPosition,
   VisualizerConfig,
   VisualizerLayoutMode,
   VisualizerPreset,
@@ -140,6 +161,35 @@ function captureStageThumbnail(sourceCanvas: HTMLCanvasElement | null): string |
   }
 }
 
+async function downscaleBackgroundImage(file: File): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = objectUrl;
+    });
+    const maxEdge = 1600;
+    let w = img.naturalWidth;
+    let h = img.naturalHeight;
+    if (w > maxEdge || h > maxEdge) {
+      const ratio = Math.min(maxEdge / w, maxEdge / h);
+      w = Math.max(1, Math.round(w * ratio));
+      h = Math.max(1, Math.round(h * ratio));
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas context unavailable');
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   project,
   customPresets,
@@ -207,6 +257,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const customAudioPlayerRef = useRef<CustomAudioTrackPlayer | null>(null);
   const customAudioInputRef = useRef<HTMLInputElement | null>(null);
   const replaceMidiInputRef = useRef<HTMLInputElement | null>(null);
+  const bgImageInputRef = useRef<HTMLInputElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const stageOuterRef = useRef<HTMLDivElement | null>(null);
   const [stageOuterBounds, setStageOuterBounds] = useState<{ w: number; h: number }>({
@@ -244,6 +295,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     showNoteBars: boolean;
   } | null>(null);
 
+  // Real-Hand Video / Webcam PiP runtime media state (transient, never stored in IndexedDB)
+  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pipStreamRef = useRef<MediaStream | null>(null);
+  const pipObjectUrlRef = useRef<string | null>(null);
+  const pipVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const [pipActiveSource, setPipActiveSource] = useState<'none' | 'webcam' | 'video'>('none');
+  const [pipFileName, setPipFileName] = useState<string | null>(null);
+  const [pipError, setPipError] = useState<string | null>(null);
+  const [pipReadyTick, setPipReadyTick] = useState(0);
+
   const hasCustomAudio = Boolean(
     (loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0) || project.hasCustomAudio
   );
@@ -251,10 +312,27 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     audioSourceMode === 'custom' &&
     Boolean(loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0);
 
+  const trackInfos = useMemo(
+    () => getTrackInfosFromParsedMidi(project.parsedMidi),
+    [project.parsedMidi]
+  );
+
+  const effectiveParsedMidi = useMemo(
+    () => resolveEffectiveParsedMidi(project.parsedMidi, config),
+    [project.parsedMidi, config.hiddenTracks, config.trackHandOverrides, config.handSplitMidi]
+  );
+
+  const hasTrackOverrides = Boolean(
+    (config.hiddenTracks && config.hiddenTracks.length > 0) ||
+      (config.trackHandOverrides && Object.keys(config.trackHandOverrides).length > 0) ||
+      typeof config.handSplitMidi === 'number'
+  );
+
   // Initialize audio engines & reset when project changes
   useEffect(() => {
+    const initialEffective = resolveEffectiveParsedMidi(project.parsedMidi, project.config);
     const audio = new MidiAudioEngine();
-    audio.setNotes(project.parsedMidi.notes);
+    audio.setNotes(initialEffective.notes, initialEffective.sustainEvents);
     audio.setInstrument(normalizeInstrumentId(project.config.instrumentId));
     audio.setSpeed(speed);
     audio.setVolume(volume, muted);
@@ -324,10 +402,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id]);
 
-  // Keep MIDI audio engine in sync if user replaces the MIDI file on the same project
+  // Keep MIDI audio engine in sync when MIDI file or track mute/hand filters change
   useEffect(() => {
-    audioRef.current?.setNotes(project.parsedMidi.notes);
-  }, [project.parsedMidi]);
+    audioRef.current?.setNotes(effectiveParsedMidi.notes, effectiveParsedMidi.sustainEvents);
+  }, [effectiveParsedMidi]);
 
   // Keep MIDI audio engine instrument in sync with project config
   useEffect(() => {
@@ -544,6 +622,315 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     scheduleSave(val, config);
   };
 
+  const updatePackaging = (
+    updater: (prev: CreatorPackagingConfig) => CreatorPackagingConfig,
+    coalesceKey?: string
+  ) => {
+    commitConfigChange(
+      (prev) => ({
+        ...prev,
+        creatorPackaging: updater(prev.creatorPackaging ?? {}),
+      }),
+      coalesceKey ?? 'creatorPackaging'
+    );
+  };
+
+  const updateHandPip = (
+    updater: (prev: HandPipConfig) => HandPipConfig,
+    coalesceKey?: string
+  ) => {
+    const defaultPip: HandPipConfig = {
+      enabled: false,
+      source: 'webcam',
+      position: 'top-right',
+      scale: 0.3,
+      opacity: 0.96,
+      mirror: true,
+      videoOffsetSec: 0,
+    };
+    commitConfigChange(
+      (prev) => ({
+        ...prev,
+        handPip: updater(prev.handPip ?? defaultPip),
+      }),
+      coalesceKey ?? 'handPip'
+    );
+  };
+
+  const stopPipMedia = useCallback((disableConfig = false) => {
+    if (pipStreamRef.current) {
+      pipStreamRef.current.getTracks().forEach((t) => t.stop());
+      pipStreamRef.current = null;
+    }
+    if (pipVideoRef.current) {
+      pipVideoRef.current.pause();
+      pipVideoRef.current.srcObject = null;
+      pipVideoRef.current.removeAttribute('src');
+      pipVideoRef.current.load();
+    }
+    if (pipObjectUrlRef.current) {
+      URL.revokeObjectURL(pipObjectUrlRef.current);
+      pipObjectUrlRef.current = null;
+    }
+    setPipActiveSource('none');
+    setPipFileName(null);
+    setPipError(null);
+    setPipReadyTick((t) => t + 1);
+    if (disableConfig) {
+      commitConfigChange(
+        (prev) => ({
+          ...prev,
+          handPip: prev.handPip ? { ...prev.handPip, enabled: false } : undefined,
+        }),
+        'handPip'
+      );
+    }
+  }, [commitConfigChange]);
+
+  useEffect(() => {
+    return () => {
+      if (pipStreamRef.current) {
+        pipStreamRef.current.getTracks().forEach((t) => t.stop());
+        pipStreamRef.current = null;
+      }
+      if (pipObjectUrlRef.current) {
+        URL.revokeObjectURL(pipObjectUrlRef.current);
+        pipObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const ensurePipVideoEl = (): HTMLVideoElement => {
+    if (!pipVideoRef.current) {
+      const vid = document.createElement('video');
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'auto';
+      pipVideoRef.current = vid;
+    }
+    return pipVideoRef.current;
+  };
+
+  const handleStartWebcamPip = async () => {
+    setPipError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setPipError(
+        L(
+          '当前浏览器环境不支持摄像头采集（需 HTTPS 或本地安全上下文）。',
+          'Webcam capture is unavailable in this browser context (requires HTTPS or localhost).'
+        )
+      );
+      return;
+    }
+    try {
+      stopPipMedia(false);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      pipStreamRef.current = stream;
+      const vid = ensurePipVideoEl();
+      vid.srcObject = stream;
+      await vid.play();
+      setPipActiveSource('webcam');
+      setPipReadyTick((t) => t + 1);
+      updateHandPip((prev) => ({
+        ...prev,
+        enabled: true,
+        source: 'webcam',
+      }));
+      showNotice('已开启实拍手部摄像头画中画', 'Webcam hand PiP enabled');
+    } catch {
+      setPipError(
+        L(
+          '无法访问摄像头：请检查浏览器权限或确认未在沙箱中禁用摄像头。',
+          'Could not access webcam: check camera permissions or iframe camera policy.'
+        )
+      );
+    }
+  };
+
+  const handleImportHandVideoPip = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPipError(null);
+    try {
+      stopPipMedia(false);
+      const url = URL.createObjectURL(file);
+      pipObjectUrlRef.current = url;
+      const vid = ensurePipVideoEl();
+      vid.srcObject = null;
+      vid.src = url;
+      vid.muted = true;
+      vid.playsInline = true;
+      await new Promise<void>((resolve, reject) => {
+        const onLoaded = () => {
+          cleanup();
+          resolve();
+        };
+        const onErr = () => {
+          cleanup();
+          reject(new Error('video load failed'));
+        };
+        const cleanup = () => {
+          vid.removeEventListener('loadeddata', onLoaded);
+          vid.removeEventListener('error', onErr);
+        };
+        vid.addEventListener('loadeddata', onLoaded, { once: true });
+        vid.addEventListener('error', onErr, { once: true });
+        vid.load();
+      });
+      const offset = configRef.current.handPip?.videoOffsetSec ?? 0;
+      const targetSec = Math.max(0, Math.min(Math.max(0, vid.duration - 0.02), currentTimeRef.current + offset));
+      vid.currentTime = targetSec;
+      setPipActiveSource('video');
+      setPipFileName(file.name);
+      setPipReadyTick((t) => t + 1);
+      updateHandPip((prev) => ({
+        ...prev,
+        enabled: true,
+        source: 'video',
+      }));
+      showNotice('已导入实拍手部视频，支持同步预览与 MP4 合成导出', 'Imported hand video — ready for live preview & MP4 export');
+    } catch {
+      stopPipMedia(false);
+      setPipError(
+        L(
+          '视频解码失败，请使用标准 MP4 (H.264) / WebM / MOV 视频文件。',
+          'Failed to decode video. Please use standard MP4 (H.264), WebM, or MOV.'
+        )
+      );
+    }
+  };
+
+  // Sync imported real-hand video file with Studio playback state, speed, and scrub time
+  useEffect(() => {
+    if (pipActiveSource !== 'video' || !pipVideoRef.current) return;
+    const vid = pipVideoRef.current;
+    if (!Number.isFinite(vid.duration) || vid.duration <= 0) return;
+    const offset = config.handPip?.videoOffsetSec ?? 0;
+    const targetSec = Math.max(0, Math.min(Math.max(0, vid.duration - 0.02), currentTime + offset));
+    vid.playbackRate = Math.max(0.25, Math.min(2, speed));
+    if (isPlaying) {
+      if (Math.abs(vid.currentTime - targetSec) > 0.25) {
+        vid.currentTime = targetSec;
+      }
+      if (vid.paused) {
+        void vid.play().catch(() => {});
+      }
+    } else {
+      if (!vid.paused) vid.pause();
+      if (Math.abs(vid.currentTime - targetSec) > 0.03) {
+        const onSeeked = () => setPipReadyTick((t) => t + 1);
+        vid.addEventListener('seeked', onSeeked, { once: true });
+        vid.currentTime = targetSec;
+      }
+    }
+  }, [pipActiveSource, isPlaying, speed, currentTime, config.handPip?.videoOffsetSec]);
+
+  const handleUploadBgImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await downscaleBackgroundImage(file);
+      updatePackaging((prev) => ({
+        ...prev,
+        backgroundMode: 'image',
+        backgroundImageDataUrl: dataUrl,
+        backgroundBlur: prev.backgroundBlur ?? 6,
+        backgroundDim: prev.backgroundDim ?? 0.55,
+      }));
+      showNotice('已应用自定义舞台背景图', 'Applied custom stage background image');
+    } catch {
+      showNotice('图片读取失败，请更换 JPG/PNG/WebP 图片', 'Failed to load image file');
+    }
+  };
+
+  const applySceneRecipe = (recipeId: 'bilibili-4k' | 'douyin-teach' | 'chroma-obs' | 'minimal-stage') => {
+    commitConfigChange((prev) => {
+      if (recipeId === 'bilibili-4k') {
+        return {
+          ...prev,
+          aspectRatio: '16:9',
+          layoutMode: prev.layoutMode === 'teaching' ? 'waterfall' : prev.layoutMode,
+          showNoteBars: true,
+          particlesEnabled: true,
+          showKeyboard: true,
+          creatorPackaging: {
+            ...(prev.creatorPackaging ?? {}),
+            backgroundMode: prev.creatorPackaging?.backgroundMode === 'image' ? 'image' : 'default',
+            titleCard: {
+              enabled: true,
+              title: localNameRef.current.trim() || projectRef.current.name,
+              subtitle: `Piano · ${projectRef.current.parsedMidi.bpm} BPM`,
+              position: 'top-left',
+              opacity: 0.92,
+              fadeAfterSec: 8,
+            },
+          },
+        };
+      }
+      if (recipeId === 'douyin-teach') {
+        const nextWidgets = applyTeachingLayoutTemplate(prev.teachingWidgets, 'vertical-short');
+        return {
+          ...prev,
+          aspectRatio: '9:16',
+          layoutMode: 'teaching',
+          showKeyboard: true,
+          showKeyLabels: true,
+          showNoteBars: false,
+          particlesEnabled: false,
+          teachingWidgets: nextWidgets,
+        };
+      }
+      if (recipeId === 'chroma-obs') {
+        return {
+          ...prev,
+          aspectRatio: prev.aspectRatio ?? '16:9',
+          layoutMode: prev.layoutMode === 'teaching' ? 'waterfall' : prev.layoutMode,
+          showNoteBars: true,
+          ambientDustEnabled: false,
+          lightBeamEnabled: false,
+          creatorPackaging: {
+            ...(prev.creatorPackaging ?? {}),
+            backgroundMode: 'chroma-green',
+          },
+        };
+      }
+      // minimal-stage
+      const curW = ensureTeachingWidgets(prev.teachingWidgets);
+      return {
+        ...prev,
+        layoutMode: prev.layoutMode === 'teaching' ? 'waterfall' : prev.layoutMode,
+        showNoteBars: true,
+        particlesEnabled: true,
+        backgroundStyle: 'pure-solid',
+        teachingWidgets: {
+          chord: { ...curW.chord, visible: false },
+          staff: { ...curW.staff, visible: false },
+          jianpu: { ...curW.jianpu, visible: false },
+        },
+        creatorPackaging: {
+          ...(prev.creatorPackaging ?? {}),
+          backgroundMode: 'default',
+          titleCard: prev.creatorPackaging?.titleCard
+            ? { ...prev.creatorPackaging.titleCard, enabled: false }
+            : undefined,
+          showBrandBadge: false,
+        },
+      };
+    });
+    const labels: Record<typeof recipeId, [string, string]> = {
+      'bilibili-4k': ['已套用「B站 4K 横屏成片」场景配方', 'Applied Bilibili / YouTube 16:9 recipe'],
+      'douyin-teach': ['已套用「抖音/小红书竖屏教学」场景配方', 'Applied 9:16 Vertical Teaching recipe'],
+      'chroma-obs': ['已切换至「绿幕抠像通道 (#00FF00)」', 'Switched to Chroma Key Green Screen (#00FF00)'],
+      'minimal-stage': ['已套用「极简纯享舞台」配方', 'Applied Minimal Clean Stage recipe'],
+    };
+    showNotice(labels[recipeId][0], labels[recipeId][1], true);
+  };
+
   const handleResetPreset = () => {
     const basePreset = getPresetById(project.presetId, customPresets);
     const cloned = structuredClone(basePreset.config);
@@ -581,12 +968,21 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       setClipEndSec(null);
       setLoopClip(false);
       setSaveStatus('saving');
+      const cleanedConfig: VisualizerConfig = {
+        ...configRef.current,
+        hiddenTracks: undefined,
+        trackHandOverrides: undefined,
+        handSplitMidi: undefined,
+      };
+      setConfig(cleanedConfig);
+      configRef.current = cleanedConfig;
       await onUpdateProject({
         ...projectRef.current,
         midiFileName: file.name,
         midiSourceType: 'upload',
         midiBytes: bytes,
         parsedMidi: parsed,
+        config: cleanedConfig,
         updatedAt: Date.now(),
       });
       setSaveStatus('saved');
@@ -721,6 +1117,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           ? (template.config.keyLabelScale ?? 1)
           : (prev.keyLabelScale ?? 1),
         teachingWidgets: nextTeachingWidgets,
+        hiddenTracks: prev.hiddenTracks,
+        trackHandOverrides: prev.trackHandOverrides,
+        handSplitMidi: prev.handSplitMidi,
+        creatorPackaging: prev.creatorPackaging,
+        handPip: prev.handPip,
       };
     });
   };
@@ -1386,6 +1787,48 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={async () => {
+                    setIsMoreMenuOpen(false);
+                    try {
+                      const shareUrl = encodePresetRecipeToUrl(localName || project.name, config);
+                      await navigator.clipboard?.writeText(shareUrl);
+                      showNotice('已复制风格配方分享链接', 'Copied shareable preset recipe link');
+                    } catch {
+                      showNotice('复制失败，请检查浏览器剪贴板权限', 'Clipboard copy failed');
+                    }
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-[#F2B705]" />
+                  {L('复制风格配方分享链接', 'Copy Shareable Style Link')}
+                </button>
+                <div className="my-1 border-t border-white/[0.07]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    downloadScorePng(effectiveParsedMidi, config, localName || project.name, 'paper');
+                    showNotice('已导出高清对照乐谱 PNG', 'Exported HD printable sheet PNG');
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <FileMusic className="w-3.5 h-3.5 text-emerald-400" />
+                  {L('导出高清乐谱长图 (PNG)', 'Export HD Sheet Image (PNG)')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    printScorePdf(effectiveParsedMidi, config, localName || project.name, 'paper');
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <Printer className="w-3.5 h-3.5 text-zinc-400" />
+                  {L('打印 / 存为乐谱 PDF', 'Print / Save Sheet PDF')}
+                </button>
+                <div className="my-1 border-t border-white/[0.07]" />
+                <button
+                  type="button"
                   onClick={() => {
                     setIsMoreMenuOpen(false);
                     handleResetPreset();
@@ -1460,12 +1903,13 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 }`}
               >
                 <VisualizerCanvas
-                  parsedMidi={project.parsedMidi}
+                  parsedMidi={effectiveParsedMidi}
                   config={config}
                   currentTime={currentTime}
                   isPlaying={isPlaying}
                   speed={speed}
                   uiTimeThrottleMs={80}
+                  pipVideo={pipActiveSource !== 'none' ? pipVideoRef.current : null}
                   onAudioSync={handleAudioSync}
                   onTimeUpdate={handleTimeUpdate}
                   onCanvasReady={(el) => {
@@ -1515,7 +1959,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
           {/* Upgraded Transport Bar with Note-Density Minimap & A-B Clip Loop */}
           <StudioTimelineBar
-            parsedMidi={project.parsedMidi}
+            parsedMidi={effectiveParsedMidi}
             config={config}
             currentTime={currentTime}
             isPlaying={isPlaying}
@@ -1667,6 +2111,36 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           <div className="flex-1 lg:overflow-y-auto studio-scroll p-5 space-y-5">
             {activeTab === 'visual' && (
               <>
+                {/* One-Click Creator Scene Recipes */}
+                <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-zinc-200 flex items-center gap-1.5">
+                      <Zap className="w-3.5 h-3.5 text-[#F2B705]" />
+                      {L('一键成片场景配方', 'Quick Scene Recipes')}
+                    </span>
+                    <span className="text-[10px] text-zinc-500">{L('可撤销', 'Undoable')}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: 'bilibili-4k', label: L('16:9 横屏成片', '16:9 YouTube') },
+                        { id: 'douyin-teach', label: L('9:16 竖屏教学', '9:16 Vertical') },
+                        { id: 'chroma-obs', label: L('绿幕抠像通道', 'Chroma Green') },
+                        { id: 'minimal-stage', label: L('极简纯享舞台', 'Clean Stage') },
+                      ] as const
+                    ).map((recipe) => (
+                      <button
+                        key={recipe.id}
+                        type="button"
+                        onClick={() => applySceneRecipe(recipe.id)}
+                        className="px-2.5 py-1.5 rounded-lg border border-white/[0.08] bg-[#0E1017] hover:border-[#F2B705]/60 hover:text-[#F2B705] text-[11px] font-medium text-zinc-200 text-left truncate transition-colors"
+                      >
+                        {recipe.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* 21 Visual Engine Layouts */}
                 <div>
                   <span className="block text-xs font-medium text-zinc-300 mb-2">
@@ -2052,6 +2526,482 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       </button>
                     ))}
                   </div>
+                </div>
+
+                {/* Creator Packaging Suite: Custom BG Image, Chroma Key, Title Card & Optional Brand Badge */}
+                <div className="pt-4 border-t border-white/[0.08] space-y-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <ImageIcon className="w-3.5 h-3.5 text-[#F2B705]" />
+                      {L('成片包装（背景图 / 绿幕 / 字幕牌）', 'Creator Packaging')}
+                    </span>
+                  </div>
+
+                  {/* Background Source Mode */}
+                  <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
+                    <span className="block text-[11px] font-medium text-zinc-300">
+                      {L('舞台背景模式', 'Stage Background Source')}
+                    </span>
+                    <input
+                      ref={bgImageInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleUploadBgImage}
+                      className="hidden"
+                    />
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { id: 'default', label: L('默认暗夜底色', 'Default Dark') },
+                          { id: 'image', label: L('自定义背景图', 'Custom Image') },
+                          { id: 'chroma-green', label: L('绿幕 #00FF00', 'Chroma Green') },
+                          { id: 'chroma-blue', label: L('蓝幕 #0000FF', 'Chroma Blue') },
+                        ] as { id: PackagingBackgroundMode; label: string }[]
+                      ).map((mode) => {
+                        const active = (config.creatorPackaging?.backgroundMode ?? 'default') === mode.id;
+                        return (
+                          <button
+                            key={mode.id}
+                            type="button"
+                            onClick={() => {
+                              if (mode.id === 'image' && !config.creatorPackaging?.backgroundImageDataUrl) {
+                                bgImageInputRef.current?.click();
+                              } else {
+                                updatePackaging((prev) => ({ ...prev, backgroundMode: mode.id }));
+                              }
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium text-left truncate transition-colors ${
+                              active
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'bg-[#0E1017] border-white/[0.08] text-zinc-300 hover:border-white/20'
+                            }`}
+                          >
+                            {mode.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(config.creatorPackaging?.backgroundMode === 'image' ||
+                      config.creatorPackaging?.backgroundImageDataUrl) && (
+                      <div className="space-y-2.5 pt-2 border-t border-white/[0.06]">
+                        <div className="flex items-center gap-2">
+                          {config.creatorPackaging?.backgroundImageDataUrl && (
+                            <img
+                              src={config.creatorPackaging.backgroundImageDataUrl}
+                              alt=""
+                              className="w-12 h-8 rounded object-cover border border-white/15 shrink-0"
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => bgImageInputRef.current?.click()}
+                            className="flex-1 py-1.5 px-2.5 rounded-lg border border-white/[0.1] bg-[#0E1017] hover:border-[#F2B705]/60 text-[11px] text-zinc-200 flex items-center justify-center gap-1.5"
+                          >
+                            <Upload className="w-3 h-3 text-[#F2B705]" />
+                            {config.creatorPackaging?.backgroundImageDataUrl
+                              ? L('更换图片', 'Replace')
+                              : L('上传背景图', 'Upload Image')}
+                          </button>
+                          {config.creatorPackaging?.backgroundImageDataUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updatePackaging((prev) => ({
+                                  ...prev,
+                                  backgroundMode: 'default',
+                                  backgroundImageDataUrl: undefined,
+                                }))
+                              }
+                              className="p-1.5 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-rose-300"
+                              title={L('移除背景图', 'Remove image')}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        {config.creatorPackaging?.backgroundMode === 'image' && (
+                          <>
+                            <SliderControl
+                              label={L('背景高斯模糊', 'Background Blur')}
+                              value={config.creatorPackaging?.backgroundBlur ?? 6}
+                              min={0}
+                              max={24}
+                              step={1}
+                              display={`${config.creatorPackaging?.backgroundBlur ?? 6} px`}
+                              onChange={(v) =>
+                                updatePackaging((prev) => ({ ...prev, backgroundBlur: v }), 'bgBlur')
+                              }
+                            />
+                            <SliderControl
+                              label={L('暗幕压暗强度', 'Backdrop Dimming')}
+                              value={Math.round((config.creatorPackaging?.backgroundDim ?? 0.55) * 100)}
+                              min={0}
+                              max={90}
+                              step={5}
+                              display={`${Math.round((config.creatorPackaging?.backgroundDim ?? 0.55) * 100)}%`}
+                              onChange={(v) =>
+                                updatePackaging((prev) => ({ ...prev, backgroundDim: v / 100 }), 'bgDim')
+                              }
+                            />
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {(config.creatorPackaging?.backgroundMode === 'chroma-green' ||
+                      config.creatorPackaging?.backgroundMode === 'chroma-blue') && (
+                      <p className="text-[11px] text-emerald-300/90 leading-relaxed">
+                        {L(
+                          '纯色抠像通道已就绪：导出 MP4 或录屏后，可在剪映 / Premiere / OBS 中一键色度抠图叠加到实拍视频上。',
+                          'Chroma key backdrop active: key out the solid background in Premiere, CapCut, or OBS to overlay onto real footage.'
+                        )}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Title / Credits Card */}
+                  <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                    <ToggleControl
+                      label={L('片头 / 常驻曲名字幕牌', 'Title / Credits Overlay')}
+                      checked={Boolean(config.creatorPackaging?.titleCard?.enabled)}
+                      onChange={(enabled) =>
+                        updatePackaging((prev) => ({
+                          ...prev,
+                          titleCard: {
+                            enabled,
+                            title: prev.titleCard?.title || localName || project.name,
+                            subtitle:
+                              prev.titleCard?.subtitle ||
+                              `Piano · ${project.parsedMidi.bpm} BPM`,
+                            position: prev.titleCard?.position ?? 'top-left',
+                            opacity: prev.titleCard?.opacity ?? 0.92,
+                            fadeAfterSec: prev.titleCard?.fadeAfterSec ?? 0,
+                          },
+                        }))
+                      }
+                    />
+                    {config.creatorPackaging?.titleCard?.enabled && (
+                      <div className="space-y-2.5 pt-2 border-t border-white/[0.06]">
+                        <input
+                          type="text"
+                          value={config.creatorPackaging.titleCard.title}
+                          onChange={(e) =>
+                            updatePackaging(
+                              (prev) => ({
+                                ...prev,
+                                titleCard: {
+                                  ...(prev.titleCard ?? {
+                                    enabled: true,
+                                    title: '',
+                                    subtitle: '',
+                                    position: 'top-left',
+                                    opacity: 0.92,
+                                  }),
+                                  title: e.target.value,
+                                },
+                              }),
+                              'titleCardText'
+                            )
+                          }
+                          placeholder={L('主标题（如曲目名称）', 'Main title (song name)')}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#0E1017] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-[#F2B705]"
+                        />
+                        <input
+                          type="text"
+                          value={config.creatorPackaging.titleCard.subtitle}
+                          onChange={(e) =>
+                            updatePackaging(
+                              (prev) => ({
+                                ...prev,
+                                titleCard: {
+                                  ...(prev.titleCard ?? {
+                                    enabled: true,
+                                    title: '',
+                                    subtitle: '',
+                                    position: 'top-left',
+                                    opacity: 0.92,
+                                  }),
+                                  subtitle: e.target.value,
+                                },
+                              }),
+                              'titleCardSub'
+                            )
+                          }
+                          placeholder={L('副标题（作曲 / 演奏者 / 调式）', 'Subtitle (composer / performer)')}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#0E1017] border border-white/[0.1] text-xs text-zinc-200 focus:outline-none focus:border-[#F2B705]"
+                        />
+                        <div className="grid grid-cols-3 gap-1">
+                          {(
+                            [
+                              { id: 'top-left', label: L('左上角', 'Top Left') },
+                              { id: 'top-center', label: L('顶部居中', 'Top Center') },
+                              { id: 'bottom-left', label: L('左下角', 'Bottom Left') },
+                            ] as { id: TitleCardPosition; label: string }[]
+                          ).map((pos) => {
+                            const active =
+                              (config.creatorPackaging?.titleCard?.position ?? 'top-left') === pos.id;
+                            return (
+                              <button
+                                key={pos.id}
+                                type="button"
+                                onClick={() =>
+                                  updatePackaging((prev) => ({
+                                    ...prev,
+                                    titleCard: {
+                                      ...(prev.titleCard ?? {
+                                        enabled: true,
+                                        title: localName,
+                                        subtitle: '',
+                                        position: pos.id,
+                                        opacity: 0.92,
+                                      }),
+                                      position: pos.id,
+                                    },
+                                  }))
+                                }
+                                className={`py-1 rounded border text-[10px] font-medium transition-colors ${
+                                  active
+                                    ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                    : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                                }`}
+                              >
+                                {pos.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-zinc-400">
+                            {L('自动淡出', 'Auto Fade')}
+                          </span>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(
+                              [
+                                { sec: 0, label: L('常驻', 'Always') },
+                                { sec: 6, label: '6s' },
+                                { sec: 12, label: '12s' },
+                              ] as const
+                            ).map((opt) => {
+                              const active =
+                                (config.creatorPackaging?.titleCard?.fadeAfterSec ?? 0) === opt.sec;
+                              return (
+                                <button
+                                  key={opt.sec}
+                                  type="button"
+                                  onClick={() =>
+                                    updatePackaging((prev) => ({
+                                      ...prev,
+                                      titleCard: {
+                                        ...(prev.titleCard ?? {
+                                          enabled: true,
+                                          title: localName,
+                                          subtitle: '',
+                                          position: 'top-left',
+                                          opacity: 0.92,
+                                        }),
+                                        fadeAfterSec: opt.sec,
+                                      },
+                                    }))
+                                  }
+                                  className={`px-2 py-1 rounded border text-[10px] font-mono transition-colors ${
+                                    active
+                                      ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                      : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Optional Brand Badge */}
+                  <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08]">
+                    <ToggleControl
+                      label={L('角落显示 Chordvis 轻量角标', 'Optional Chordvis Corner Badge')}
+                      checked={Boolean(config.creatorPackaging?.showBrandBadge)}
+                      onChange={(v) =>
+                        updatePackaging((prev) => ({ ...prev, showBrandBadge: v }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                {/* Real-Hand Video / Webcam PiP Overlay */}
+                <div className="pt-3 border-t border-white/[0.08] space-y-3" data-pip-tick={pipReadyTick}>
+                  <input
+                    ref={pipVideoInputRef}
+                    type="file"
+                    accept="video/mp4,video/webm,video/quicktime,video/*"
+                    onChange={(e) => void handleImportHandVideoPip(e)}
+                    className="hidden"
+                  />
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5 text-[#F2B705]" />
+                      {L('实拍手部画中画 (PiP)', 'Real-Hand Video / Webcam PiP')}
+                    </span>
+                    {pipActiveSource !== 'none' && (
+                      <button
+                        type="button"
+                        onClick={() => stopPipMedia(true)}
+                        className="text-[11px] text-rose-400 hover:text-rose-300 transition-colors"
+                      >
+                        {L('关闭画面', 'Close')}
+                      </button>
+                    )}
+                  </div>
+
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    {L(
+                      '支持开启顶拍摄像头实时叠画，或导入本地实拍手部视频并与瀑布流同步合成导出 MP4。',
+                      'Overlay a live overhead webcam or import a local real-hand video to composite directly into your exported MP4.'
+                    )}
+                  </p>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleStartWebcamPip()}
+                      className={`px-2.5 py-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                        pipActiveSource === 'webcam'
+                          ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                          : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/25 hover:text-white'
+                      }`}
+                    >
+                      <Camera className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{L('开启摄像头', 'Webcam')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => pipVideoInputRef.current?.click()}
+                      className={`px-2.5 py-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                        pipActiveSource === 'video'
+                          ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                          : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/25 hover:text-white'
+                      }`}
+                    >
+                      <Video className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{L('导入实拍视频', 'Import Video')}</span>
+                    </button>
+                  </div>
+
+                  {pipError && (
+                    <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-300 leading-relaxed">
+                      {pipError}
+                    </div>
+                  )}
+
+                  {pipActiveSource !== 'none' && (
+                    <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-emerald-400 font-medium truncate">
+                          {pipActiveSource === 'webcam'
+                            ? L('● 摄像头实时画面已接入', '● Live Webcam Connected')
+                            : `● ${pipFileName || L('实拍手部视频', 'Hand Video')}`}
+                        </span>
+                        <label className="inline-flex items-center gap-1.5 text-zinc-400 cursor-pointer shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(config.handPip?.enabled)}
+                            onChange={(e) =>
+                              updateHandPip((prev) => ({ ...prev, enabled: e.target.checked }))
+                            }
+                            className="accent-[#F2B705]"
+                          />
+                          <span>{L('显示', 'Show')}</span>
+                        </label>
+                      </div>
+
+                      {/* Position */}
+                      <div className="space-y-1.5">
+                        <span className="text-[11px] text-zinc-400 block">
+                          {L('画中画构图位置', 'Overlay Layout')}
+                        </span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(
+                            [
+                              { id: 'top-band', label: L('顶部横幅 (顶拍)', 'Top Strip') },
+                              { id: 'top-right', label: L('右上角悬浮', 'Top Right') },
+                              { id: 'top-left', label: L('左上角悬浮', 'Top Left') },
+                              { id: 'bottom-right', label: L('右下角悬浮', 'Bottom Right') },
+                            ] as Array<{ id: HandPipPosition; label: string }>
+                          ).map((pos) => {
+                            const active = (config.handPip?.position ?? 'top-right') === pos.id;
+                            return (
+                              <button
+                                key={pos.id}
+                                type="button"
+                                onClick={() =>
+                                  updateHandPip((prev) => ({ ...prev, position: pos.id }))
+                                }
+                                className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium transition-colors ${
+                                  active
+                                    ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                    : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                                }`}
+                              >
+                                {pos.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <SliderControl
+                        label={
+                          (config.handPip?.position ?? 'top-right') === 'top-band'
+                            ? L('顶部画面高度占比', 'Top Strip Height')
+                            : L('悬浮窗尺寸占比', 'PiP Window Size')
+                        }
+                        value={Math.round((config.handPip?.scale ?? 0.3) * 100)}
+                        min={18}
+                        max={52}
+                        step={1}
+                        display={`${Math.round((config.handPip?.scale ?? 0.3) * 100)}%`}
+                        onChange={(v) =>
+                          updateHandPip((prev) => ({ ...prev, scale: v / 100 }), 'handPipScale')
+                        }
+                      />
+
+                      <SliderControl
+                        label={L('画面不透明度', 'Overlay Opacity')}
+                        value={Math.round((config.handPip?.opacity ?? 0.96) * 100)}
+                        min={30}
+                        max={100}
+                        step={2}
+                        display={`${Math.round((config.handPip?.opacity ?? 0.96) * 100)}%`}
+                        onChange={(v) =>
+                          updateHandPip((prev) => ({ ...prev, opacity: v / 100 }), 'handPipOpacity')
+                        }
+                      />
+
+                      <ToggleControl
+                        label={L('水平镜像翻转', 'Mirror Horizontally')}
+                        checked={Boolean(config.handPip?.mirror ?? true)}
+                        onChange={(v) => updateHandPip((prev) => ({ ...prev, mirror: v }))}
+                      />
+
+                      {pipActiveSource === 'video' && (
+                        <SliderControl
+                          label={L('视频对齐偏移 (秒)', 'Video Sync Offset (sec)')}
+                          value={Number((config.handPip?.videoOffsetSec ?? 0).toFixed(2))}
+                          min={-5}
+                          max={5}
+                          step={0.05}
+                          display={`${(config.handPip?.videoOffsetSec ?? 0) >= 0 ? '+' : ''}${(config.handPip?.videoOffsetSec ?? 0).toFixed(2)}s`}
+                          onChange={(v) =>
+                            updateHandPip((prev) => ({ ...prev, videoOffsetSec: v }), 'handPipOffset')
+                          }
+                        />
+                      )}
+                    </div>
+                  )}
                 </div>
               </>
             )}
@@ -2706,6 +3656,182 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     )}
                   </div>
 
+                  {/* Multi-Track MIDI Mixer & Custom Hand Split Point */}
+                  <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">
+                        {L('MIDI 音轨与左右手分界', 'MIDI Tracks & Hand Split')}
+                      </span>
+                      {hasTrackOverrides && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commitConfigChange((prev) => ({
+                              ...prev,
+                              hiddenTracks: undefined,
+                              trackHandOverrides: undefined,
+                              handSplitMidi: undefined,
+                            }))
+                          }
+                          className="text-[11px] text-[#F2B705] hover:underline"
+                        >
+                          {L('恢复默认', 'Reset')}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                      {trackInfos.map((trk) => {
+                        const isHidden = (config.hiddenTracks ?? []).includes(trk.track);
+                        const handOverride = config.trackHandOverrides?.[trk.track];
+                        const progLabel = getGmProgramLabel(trk.program);
+                        return (
+                          <div
+                            key={trk.track}
+                            className={`p-2 rounded-lg border transition-colors ${
+                              isHidden
+                                ? 'bg-[#0C0E14]/60 border-white/[0.04] opacity-55'
+                                : 'bg-[#0E1017] border-white/[0.08]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  commitConfigChange((prev) => {
+                                    const cur = new Set(prev.hiddenTracks ?? []);
+                                    if (cur.has(trk.track)) cur.delete(trk.track);
+                                    else cur.add(trk.track);
+                                    const arr = Array.from(cur);
+                                    return {
+                                      ...prev,
+                                      hiddenTracks: arr.length > 0 ? arr : undefined,
+                                    };
+                                  })
+                                }
+                                className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 transition-colors ${
+                                  isHidden
+                                    ? 'bg-white/[0.04] text-zinc-500 hover:text-zinc-200'
+                                    : 'bg-[#F2B705]/15 text-[#F2B705] hover:bg-[#F2B705]/25'
+                                }`}
+                                title={
+                                  isHidden
+                                    ? L('显示并取消静音该音轨', 'Show & unmute track')
+                                    : L('隐藏并静音该音轨', 'Hide & mute track')
+                                }
+                                aria-label={
+                                  isHidden
+                                    ? L('显示音轨', 'Show track')
+                                    : L('隐藏音轨', 'Hide track')
+                                }
+                              >
+                                {isHidden ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[11px] font-medium text-zinc-200 truncate">
+                                  {trk.name}
+                                  {progLabel ? (
+                                    <span className="ml-1.5 text-[10px] text-zinc-500 font-normal">
+                                      ({progLabel})
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="text-[10px] font-mono text-zinc-500">
+                                  {trk.noteCount} {L('音符', 'notes')} · {L('均音', 'avg')}{' '}
+                                  {midiToNoteLabel(trk.avgPitch)}
+                                </div>
+                              </div>
+                              <div className="grid grid-cols-3 gap-0.5 bg-[#08090D] p-0.5 rounded-md border border-white/[0.06] shrink-0">
+                                {(
+                                  [
+                                    { id: 'auto', label: L('自', 'A'), title: L('自动分配', 'Auto') },
+                                    { id: 'left', label: L('左', 'L'), title: L('强制左手色', 'Force Left') },
+                                    { id: 'right', label: L('右', 'R'), title: L('强制右手色', 'Force Right') },
+                                  ] as const
+                                ).map((opt) => {
+                                  const active =
+                                    opt.id === 'auto'
+                                      ? !handOverride
+                                      : handOverride === opt.id;
+                                  return (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      title={opt.title}
+                                      onClick={() =>
+                                        commitConfigChange((prev) => {
+                                          const nextMap = { ...(prev.trackHandOverrides ?? {}) };
+                                          if (opt.id === 'auto') {
+                                            delete nextMap[trk.track];
+                                          } else {
+                                            nextMap[trk.track] = opt.id;
+                                          }
+                                          return {
+                                            ...prev,
+                                            trackHandOverrides:
+                                              Object.keys(nextMap).length > 0 ? nextMap : undefined,
+                                          };
+                                        })
+                                      }
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                                        active
+                                          ? opt.id === 'left'
+                                            ? 'bg-sky-500/25 text-sky-300'
+                                            : opt.id === 'right'
+                                            ? 'bg-[#F2B705]/25 text-[#F2B705]'
+                                            : 'bg-white/15 text-white'
+                                          : 'text-zinc-500 hover:text-zinc-300'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Custom Hand Split Point Slider */}
+                    <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-zinc-400">
+                          {L('左右手音高分界点', 'Pitch Hand Split Point')}
+                        </span>
+                        <span className="font-mono text-[#F2B705]">
+                          {typeof config.handSplitMidi === 'number'
+                            ? `${midiToNoteLabel(config.handSplitMidi)} (MIDI ${config.handSplitMidi})`
+                            : L('自动 (默认 C4 / 分轨)', 'Auto (C4 / By Track)')}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={48}
+                        max={72}
+                        step={1}
+                        value={config.handSplitMidi ?? 60}
+                        onChange={(e) =>
+                          commitConfigChange(
+                            (prev) => ({ ...prev, handSplitMidi: Number(e.target.value) }),
+                            'handSplitMidi'
+                          )
+                        }
+                        className="studio-slider w-full"
+                      />
+                      <div className="flex items-center justify-between text-[10px] text-zinc-500 font-mono">
+                        <span>C3 (48)</span>
+                        <span>C4 (60)</span>
+                        <span>C5 (72)</span>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="pt-1 space-y-2 text-xs text-zinc-400">
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <span className="flex items-center gap-1.5 text-zinc-300 font-medium">
@@ -2725,8 +3851,13 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       <span className="text-zinc-200 truncate max-w-[180px]">{project.midiFileName}</span>
                     </div>
                     <div className="flex justify-between font-mono">
-                      <span>{L('音符总数', 'Total Notes')}</span>
-                      <span className="text-zinc-200">{project.parsedMidi.notes.length}</span>
+                      <span>{L('当前激活音符', 'Active Notes')}</span>
+                      <span className="text-zinc-200">
+                        {effectiveParsedMidi.notes.length}
+                        {effectiveParsedMidi.notes.length !== project.parsedMidi.notes.length
+                          ? ` / ${project.parsedMidi.notes.length}`
+                          : ''}
+                      </span>
                     </div>
                     <div className="flex justify-between font-mono">
                       <span>{L('基准速度', 'Tempo')}</span>
@@ -2736,7 +3867,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       <span>{L('拍号 / 音轨', 'Time Sig / Tracks')}</span>
                       <span className="text-zinc-200">
                         {project.parsedMidi.timeSignature[0]}/{project.parsedMidi.timeSignature[1]} ·{' '}
-                        {L(`${project.parsedMidi.tracks} 轨`, `${project.parsedMidi.tracks} trk`)}
+                        {L(`${trackInfos.length} 轨`, `${trackInfos.length} trk`)}
                       </span>
                     </div>
                   </div>
@@ -2754,7 +3885,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           <ExportModal
             isOpen={isExportOpen}
             projectName={localName}
-            parsedMidi={project.parsedMidi}
+            parsedMidi={effectiveParsedMidi}
             config={config}
             initialAspectRatio={exportInitialAspectRatio}
             clipRange={activeClipRange}
@@ -2769,6 +3900,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             preferredAudioSource={audioSourceMode}
             onAttachCustomAudio={(payload) => void handleAttachOrUpdateCustomAudio(payload)}
             onOffsetChange={(sec) => void handleOffsetChange(sec)}
+            pipVideo={pipActiveSource !== 'none' ? pipVideoRef.current : null}
             onClose={() => setIsExportOpen(false)}
           />
         </Suspense>

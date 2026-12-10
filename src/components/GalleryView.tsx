@@ -63,6 +63,7 @@ interface GalleryViewProps {
   onOpenUploadModal: () => void;
   onReturnToProject?: (project: SavedProject) => void;
   onSelectPresetToCreate: (presetId: string, demoId: string) => void;
+  onQuickStartDemo?: (presetId: string, demoId: string) => Promise<void>;
   onOpenProject: (project: SavedProject) => void;
   onOpenProjectInPractice: (project: SavedProject) => void;
   onTogglePinProject: (projectId: string) => Promise<void>;
@@ -70,6 +71,7 @@ interface GalleryViewProps {
   onQuickDropMidi?: (file: File, presetId: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onBatchDeleteProjects: (projectIds: string[]) => Promise<void>;
+  onLibraryRestored?: () => Promise<void>;
 }
 
 const formatClock = (sec: number) => {
@@ -86,6 +88,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onOpenUploadModal,
   onReturnToProject,
   onSelectPresetToCreate,
+  onQuickStartDemo,
   onOpenProject,
   onOpenProjectInPractice,
   onTogglePinProject,
@@ -93,6 +96,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onQuickDropMidi,
   onDeleteProject,
   onBatchDeleteProjects,
+  onLibraryRestored,
 }) => {
   const { locale, L } = useI18n();
   const [activeDemoId, setActiveDemoId] = useState<string>(DEMO_MIDI_TRACKS[0].id);
@@ -190,7 +194,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.setNotes(activeParsedMidi.notes);
+      audioRef.current.setNotes(activeParsedMidi.notes, activeParsedMidi.sustainEvents);
       audioRef.current.setVolume(0.8, heroMuted);
       audioRef.current.setSpeed(heroSpeed);
       if (heroPlaying) {
@@ -241,7 +245,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     setAuditionPresetId(presetId);
     if (!heroPlaying) {
       setHeroPlaying(true);
-      audioRef.current?.setNotes(activeParsedMidi.notes);
+      audioRef.current?.setNotes(activeParsedMidi.notes, activeParsedMidi.sustainEvents);
       audioRef.current?.setSpeed(heroSpeed);
       audioRef.current?.start(heroTime);
     }
@@ -256,6 +260,15 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   const handleCreateClick = (presetId: string) => {
     stopHeroAudio();
     onSelectPresetToCreate(presetId, activeDemoId);
+  };
+
+  const handleQuickStartClick = (presetId: string) => {
+    stopHeroAudio();
+    if (onQuickStartDemo) {
+      void onQuickStartDemo(presetId, activeDemoId);
+    } else {
+      onSelectPresetToCreate(presetId, activeDemoId);
+    }
   };
 
   const formatDate = (ts: number) => {
@@ -991,10 +1004,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => handleCreateClick(auditionPresetId)}
+                onClick={() => handleQuickStartClick(auditionPresetId)}
                 className="px-4 py-2.5 rounded-lg text-sm font-medium text-zinc-200 hover:text-white border border-white/15 hover:bg-white/[0.06] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <span>{L('用示范曲进入工作室', 'Open Studio with Demo')}</span>
+                <span>{L('一键试玩进入工作室', 'Instant Studio with Demo')}</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
               <button
@@ -1260,10 +1273,19 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     <div className="flex items-center gap-2 pt-2 border-t border-white/[0.06]">
                       <button
                         type="button"
-                        onClick={() => handleCreateClick(preset.id)}
+                        onClick={() => handleQuickStartClick(preset.id)}
                         className="flex-1 py-2 px-3 rounded-lg text-xs font-semibold bg-white/[0.07] hover:bg-[#F2B705] text-white hover:text-[#08090D] transition-colors whitespace-nowrap"
+                        title={L('直接用当前示范曲和该预设进入工作室', 'Launch Studio immediately with active demo & this preset')}
                       >
-                        {L('使用此预设创建', 'Use This Preset')}
+                        {L('一键进入工作室', 'Quick Open Studio')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCreateClick(preset.id)}
+                        className="py-2 px-2.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white border border-white/[0.08] hover:bg-white/[0.05] transition-colors whitespace-nowrap shrink-0"
+                        title={L('选择本地 MIDI 文件并套用此预设创建', 'Upload your own MIDI with this preset')}
+                      >
+                        {L('配 MIDI', '+ MIDI')}
                       </button>
                       <button
                         type="button"
@@ -1406,6 +1428,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           stopHeroAudio();
           onOpenUploadModal();
         }}
+        onLibraryRestored={onLibraryRestored}
       />
     </div>
   );

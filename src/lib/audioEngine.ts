@@ -776,8 +776,11 @@ export class MidiAudioEngine {
     }
   }
 
-  public setNotes(notes: MidiNote[]): void {
+  private sustainEvents: ParsedMidi['sustainEvents'] = [];
+
+  public setNotes(notes: MidiNote[], sustainEvents: ParsedMidi['sustainEvents'] = []): void {
     this.notes = notes;
+    this.sustainEvents = sustainEvents ?? [];
     this.seek(this.songTime);
   }
 
@@ -895,12 +898,18 @@ export class MidiAudioEngine {
       const scheduleAt = Math.max(audioNow, audioNow + deltaSong / this.speed);
 
       if (deltaSong >= -0.05 && (this.handFilter === 'both' || note.hand === this.handFilter)) {
+        const sustainedDur =
+          this.sustainEvents.length > 0
+            ? resolveSustainedDuration(note.time, note.duration, this.sustainEvents)
+            : note.duration;
+        const effectiveNote =
+          sustainedDur !== note.duration ? { ...note, duration: sustainedDur } : note;
         scheduleInstrumentNote(
           this.ctx,
           this.dryBus,
           this.wetBus,
           this.instrumentId,
-          note,
+          effectiveNote,
           scheduleAt,
           this.speed
         );

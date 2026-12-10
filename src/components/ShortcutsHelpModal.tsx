@@ -4,11 +4,13 @@ import { useI18n } from '../lib/i18n';
 
 interface ShortcutsHelpModalProps {
   isOpen: boolean;
+  context?: 'studio' | 'live' | 'practice';
   onClose: () => void;
 }
 
 export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
   isOpen,
+  context = 'studio',
   onClose,
 }) => {
   const { L } = useI18n();
@@ -24,20 +26,45 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
 
   if (!isOpen) return null;
 
-  const items = [
-    { keys: ['Space'], desc: L('播放 / 暂停', 'Play / Pause') },
-    { keys: ['←', '→'], desc: L('快退 / 快进 5 秒', 'Seek backward / forward 5s') },
-    { keys: ['Shift', '← / →'], desc: L('精细微调 ±1 秒', 'Fine seek ±1s') },
-    { keys: ['0', 'Home'], desc: L('回到曲目开头', 'Jump to beginning') },
-    { keys: ['M'], desc: L('静音 / 取消静音', 'Toggle mute') },
-    { keys: ['[', ']'], desc: L('设定 A / B 片段起点与终点', 'Set A / B clip start & end') },
-    { keys: ['F'], desc: L('切换剧场全屏预览（隐藏侧边栏）', 'Toggle cinema preview (hide inspector)') },
-    { keys: ['H'], desc: L('隐藏 / 显示教学组件拖拽边框', 'Toggle teaching widget handles') },
-    { keys: ['Alt + Drag'], desc: L('拖动教学组件时临时关闭磁吸对齐', 'Hold Alt while dragging to disable snap') },
-    { keys: ['Ctrl / ⌘', 'Z'], desc: L('撤销上一步参数修改', 'Undo parameter change') },
-    { keys: ['Ctrl / ⌘', 'Shift', 'Z'], desc: L('重做参数修改', 'Redo parameter change') },
-    { keys: ['?'], desc: L('打开 / 关闭快捷键列表', 'Toggle keyboard shortcuts help') },
-  ];
+  const title =
+    context === 'live'
+      ? L('实时弹奏快捷键指南', 'Live Play Keyboard Shortcuts')
+      : context === 'practice'
+      ? L('练习与学习快捷键指南', 'Practice Keyboard Shortcuts')
+      : L('工作室快捷键指南', 'Studio Keyboard Shortcuts');
+
+  const items =
+    context === 'live'
+      ? [
+          { keys: ['Z–M / Q–U'], desc: L('电脑键盘弹奏钢琴（开启 QWERTY 时）', 'Play piano keys via QWERTY (when enabled)') },
+          { keys: ['Space'], desc: L('按住踩下延音踏板（CC64）', 'Hold for sustain pedal (CC64)') },
+          { keys: ['Shift', 'F'], desc: L('展开 / 向右折叠右侧面板', 'Toggle right control panel') },
+          { keys: ['Alt + Drag'], desc: L('拖动乐谱组件时临时关闭磁吸', 'Hold Alt while dragging widgets to disable snap') },
+          { keys: ['Multi-Touch'], desc: L('触屏 / iPad 支持多指同时按和弦', 'Multi-finger chord playing on touchscreens') },
+          { keys: ['?'], desc: L('打开 / 关闭快捷键列表', 'Toggle keyboard shortcuts help') },
+        ]
+      : context === 'practice'
+      ? [
+          { keys: ['Space'], desc: L('开始 / 暂停跟弹（特训模式重听题目）', 'Play / Pause song (Replay audio in Drills)') },
+          { keys: ['Z–M / Q–U'], desc: L('电脑键盘跟弹琴键（开启 QWERTY 时）', 'Play piano keys via QWERTY (when enabled)') },
+          { keys: ['Shift', 'F'], desc: L('展开 / 向右折叠右侧面板', 'Toggle right control panel') },
+          { keys: ['Multi-Touch'], desc: L('触屏 / iPad 支持多指同时跟弹和弦', 'Multi-finger chord playing on touchscreens') },
+          { keys: ['?'], desc: L('打开 / 关闭快捷键列表', 'Toggle keyboard shortcuts help') },
+        ]
+      : [
+          { keys: ['Space'], desc: L('播放 / 暂停', 'Play / Pause') },
+          { keys: ['←', '→'], desc: L('快退 / 快进 5 秒', 'Seek backward / forward 5s') },
+          { keys: ['Shift', '← / →'], desc: L('精细微调 ±1 秒', 'Fine seek ±1s') },
+          { keys: ['0', 'Home'], desc: L('回到曲目开头', 'Jump to beginning') },
+          { keys: ['M'], desc: L('静音 / 取消静音', 'Toggle mute') },
+          { keys: ['[', ']'], desc: L('设定 A / B 片段起点与终点', 'Set A / B clip start & end') },
+          { keys: ['F'], desc: L('展开 / 向右折叠操作面板', 'Toggle right inspector panel') },
+          { keys: ['H'], desc: L('隐藏 / 显示教学组件拖拽边框', 'Toggle teaching widget handles') },
+          { keys: ['Alt + Drag'], desc: L('拖动教学组件时临时关闭磁吸对齐', 'Hold Alt while dragging to disable snap') },
+          { keys: ['Ctrl / ⌘', 'Z'], desc: L('撤销上一步参数修改', 'Undo parameter change') },
+          { keys: ['Ctrl / ⌘', 'Shift', 'Z'], desc: L('重做参数修改', 'Redo parameter change') },
+          { keys: ['?'], desc: L('打开 / 关闭快捷键列表', 'Toggle keyboard shortcuts help') },
+        ];
 
   return (
     <div
@@ -54,7 +81,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
           <div className="flex items-center gap-2">
             <Keyboard className="w-4 h-4 text-[#F2B705]" />
             <h2 id="shortcuts-modal-title" className="text-sm font-semibold text-white">
-              {L('工作室快捷键指南', 'Studio Keyboard Shortcuts')}
+              {title}
             </h2>
           </div>
           <button

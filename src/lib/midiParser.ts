@@ -1,4 +1,10 @@
-import { MidiControlEvent, MidiNote, ParsedMidi } from '../types/visualizer';
+import {
+  MidiControlEvent,
+  MidiNote,
+  MidiTrackInfo,
+  ParsedMidi,
+  VisualizerConfig,
+} from '../types/visualizer';
 import { tl } from './i18n';
 
 interface RawTempoEvent {
@@ -85,6 +91,8 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
   const tempoEvents: RawTempoEvent[] = [{ tick: 0, microsecondsPerQuarter: 500000 }]; // 120 BPM default
   const rawSpans: RawNoteSpan[] = [];
   const rawSustain: RawControlSpan[] = [];
+  const trackNameMap = new Map<number, string>();
+  const trackProgramMap = new Map<number, number>();
   let timeSignature: [number, number] = [4, 4];
   let detectedName = fallbackName;
 
@@ -150,12 +158,17 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
           const num = bytes[metaStart];
           const den = Math.pow(2, bytes[metaStart + 1]);
           timeSignature = [num, den];
-        } else if (metaType === 0x03 && metaLen > 0 && detectedName === fallbackName) {
+        } else if (metaType === 0x03 && metaLen > 0) {
           const rawTitle = new TextDecoder('utf-8', { fatal: false }).decode(
             bytes.slice(metaStart, Math.min(metaStart + metaLen, trackEnd))
           ).trim();
           if (rawTitle.length > 0 && rawTitle.length < 80) {
-            detectedName = rawTitle;
+            if (!trackNameMap.has(t)) {
+              trackNameMap.set(t, rawTitle);
+            }
+            if (detectedName === fallbackName) {
+              detectedName = rawTitle;
+            }
           }
         }
 
@@ -175,7 +188,12 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
 
         if (messageType === 0xc0 || messageType === 0xd0) {
           // Program change / Channel aftertouch (1 data byte)
-          offset = Math.min(offset + 1, trackEnd);
+          if (offset < trackEnd) {
+            const val = bytes[offset++];
+            if (messageType === 0xc0 && !trackProgramMap.has(t)) {
+              trackProgramMap.set(t, val & 0x7f);
+            }
+          }
         } else {
           // 2 data bytes
           if (offset + 2 > trackEnd) {
@@ -362,6 +380,35 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
 
   const initialBpm = Math.round(60_000_000 / cleanTempos[0].usPerQuarter);
 
+  // Build per-track metadata summary
+  const trackAgg = new Map<
+    number,
+    { count: number; pitchSum: number; leftCount: number; rightCount: number; channel: number }
+  >();
+  for (const n of notes) {
+    let agg = trackAgg.get(n.track);
+    if (!agg) {
+      agg = { count: 0, pitchSum: 0, leftCount: 0, rightCount: 0, channel: n.channel };
+      trackAgg.set(n.track, agg);
+    }
+    agg.count++;
+    agg.pitchSum += n.midi;
+    if (n.hand === 'left') agg.leftCount++;
+    else agg.rightCount++;
+  }
+
+  const trackInfos: MidiTrackInfo[] = Array.from(trackAgg.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([trackIdx, agg], orderIdx) => ({
+      track: trackIdx,
+      name: trackNameMap.get(trackIdx) || `Track ${orderIdx + 1}`,
+      program: trackProgramMap.get(trackIdx),
+      channel: agg.channel,
+      noteCount: agg.count,
+      avgPitch: Math.round(agg.pitchSum / Math.max(1, agg.count)),
+      defaultHand: agg.leftCount > agg.rightCount ? 'left' : 'right',
+    }));
+
   return {
     name: detectedName,
     duration: Math.max(1, maxEnd),
@@ -369,7 +416,7 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
     timeSignature,
     notes,
     sustainEvents,
-    tracks: Math.max(1, distinctTracks.size),
+    tracks: Math.max(1, trackInfos.length),
     minNote,
     maxNote,
     ticksPerQuarter,
@@ -378,5 +425,109 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
       startSec: seg.startSec,
       usPerQuarter: seg.usPerQuarter,
     })),
+    trackInfos,
+  };
+}
+
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+export function midiToNoteLabel(midi: number): string {
+  const clamped = Math.max(0, Math.min(127, Math.round(midi)));
+  const octave = Math.floor(clamped / 12) - 1;
+  return `${NOTE_NAMES[clamped % 12]}${octave}`;
+}
+
+export function getGmProgramLabel(program?: number): string {
+  if (program === undefined || program < 0 || program > 127) return '';
+  if (program <= 7) return tl('钢琴', 'Piano');
+  if (program <= 15) return tl('色彩打击乐', 'Chromatic Perc');
+  if (program <= 23) return tl('风琴', 'Organ');
+  if (program <= 31) return tl('吉他', 'Guitar');
+  if (program <= 39) return tl('贝斯', 'Bass');
+  if (program <= 47) return tl('弦乐', 'Strings');
+  if (program <= 55) return tl('合奏', 'Ensemble');
+  if (program <= 63) return tl('铜管', 'Brass');
+  if (program <= 71) return tl('簧管', 'Reed');
+  if (program <= 79) return tl('笛管', 'Pipe');
+  if (program <= 87) return tl('合成主音', 'Synth Lead');
+  if (program <= 95) return tl('合成铺底', 'Synth Pad');
+  return tl('综合音色', 'GM Instrument');
+}
+
+export function getTrackInfosFromParsedMidi(parsedMidi: ParsedMidi): MidiTrackInfo[] {
+  if (parsedMidi.trackInfos && parsedMidi.trackInfos.length > 0) {
+    return parsedMidi.trackInfos;
+  }
+  const aggMap = new Map<
+    number,
+    { count: number; pitchSum: number; leftCount: number; rightCount: number; channel: number }
+  >();
+  for (const n of parsedMidi.notes) {
+    let agg = aggMap.get(n.track);
+    if (!agg) {
+      agg = { count: 0, pitchSum: 0, leftCount: 0, rightCount: 0, channel: n.channel };
+      aggMap.set(n.track, agg);
+    }
+    agg.count++;
+    agg.pitchSum += n.midi;
+    if (n.hand === 'left') agg.leftCount++;
+    else agg.rightCount++;
+  }
+  return Array.from(aggMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([trackIdx, agg], orderIdx) => ({
+      track: trackIdx,
+      name: `Track ${orderIdx + 1}`,
+      channel: agg.channel,
+      noteCount: agg.count,
+      avgPitch: Math.round(agg.pitchSum / Math.max(1, agg.count)),
+      defaultHand: agg.leftCount > agg.rightCount ? 'left' : 'right',
+    }));
+}
+
+export function resolveEffectiveParsedMidi(
+  parsedMidi: ParsedMidi,
+  config: Pick<VisualizerConfig, 'hiddenTracks' | 'trackHandOverrides' | 'handSplitMidi'>
+): ParsedMidi {
+  const hiddenSet =
+    config.hiddenTracks && config.hiddenTracks.length > 0 ? new Set(config.hiddenTracks) : null;
+  const overrides = config.trackHandOverrides;
+  const hasOverrides = Boolean(overrides && Object.keys(overrides).length > 0);
+  const splitMidi = typeof config.handSplitMidi === 'number' ? config.handSplitMidi : null;
+
+  if (!hiddenSet && !hasOverrides && splitMidi === null) {
+    return parsedMidi;
+  }
+
+  const nextNotes: MidiNote[] = [];
+  let minNote = 108;
+  let maxNote = 21;
+
+  for (const n of parsedMidi.notes) {
+    if (hiddenSet && hiddenSet.has(n.track)) continue;
+    const forcedHand = overrides?.[n.track];
+    const hand: 'left' | 'right' = forcedHand
+      ? forcedHand
+      : splitMidi !== null
+      ? n.midi >= splitMidi
+        ? 'right'
+        : 'left'
+      : n.hand;
+    const mapped = hand === n.hand ? n : { ...n, hand };
+    nextNotes.push(mapped);
+    if (mapped.midi < minNote) minNote = mapped.midi;
+    if (mapped.midi > maxNote) maxNote = mapped.midi;
+  }
+
+  if (nextNotes.length === 0) {
+    minNote = parsedMidi.minNote;
+    maxNote = parsedMidi.maxNote;
+  }
+
+  return {
+    ...parsedMidi,
+    notes: nextNotes,
+    minNote,
+    maxNote,
   };
 }

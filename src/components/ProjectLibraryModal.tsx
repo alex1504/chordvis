@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckSquare,
   Copy,
+  Download,
   FolderOpen,
+  HardDrive,
   LayoutGrid,
   List,
   Pin,
@@ -10,11 +12,18 @@ import {
   Search,
   Square,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import { getLayoutName, getPresetDisplayName } from '../lib/presetI18n';
 import { getPresetById } from '../lib/presets';
+import {
+  StorageUsageEstimate,
+  estimateLocalStorageUsage,
+  exportFullLibraryBackup,
+  importFullLibraryBackup,
+} from '../lib/storage';
 import { SavedProject } from '../types/visualizer';
 
 export type ProjectFilterKey = 'all' | 'pinned' | 'teaching' | 'audio';
@@ -34,6 +43,7 @@ interface ProjectLibraryModalProps {
   onDeleteProject: (projectId: string) => Promise<void>;
   onBatchDeleteProjects: (projectIds: string[]) => Promise<void>;
   onOpenUploadModal: () => void;
+  onLibraryRestored?: () => Promise<void>;
 }
 
 export function hasProjectTeachingWidgets(proj: SavedProject): boolean {
@@ -127,6 +137,7 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
   onDeleteProject,
   onBatchDeleteProjects,
   onOpenUploadModal,
+  onLibraryRestored,
 }) => {
   const { locale, L } = useI18n();
   const [query, setQuery] = useState(initialQuery);
@@ -138,6 +149,10 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
   const [confirmSingleDeleteId, setConfirmSingleDeleteId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [storageInfo, setStorageInfo] = useState<StorageUsageEstimate | null>(null);
+  const [backupNotice, setBackupNotice] = useState<{ cn: string; en: string; tone?: 'ok' | 'err' } | null>(null);
+  const [isBackupBusy, setIsBackupBusy] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -147,7 +162,67 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     setSelectedIds(new Set());
     setConfirmBatchDelete(false);
     setConfirmSingleDeleteId(null);
-  }, [isOpen, initialFilter, initialQuery]);
+    setBackupNotice(null);
+    void estimateLocalStorageUsage().then(setStorageInfo);
+  }, [isOpen, initialFilter, initialQuery, projects.length]);
+
+  const handleExportBackup = async () => {
+    if (isBackupBusy) return;
+    setIsBackupBusy(true);
+    try {
+      const json = await exportFullLibraryBackup();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `chordvis-backup-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupNotice({
+        cn: '已导出整库离线备份文件（含全部 MIDI 工程、自定义预设与练琴档案）',
+        en: 'Exported full offline backup (all MIDI projects, custom presets & practice records)',
+        tone: 'ok',
+      });
+    } catch {
+      setBackupNotice({
+        cn: '备份导出失败，请重试',
+        en: 'Failed to export library backup',
+        tone: 'err',
+      });
+    } finally {
+      setIsBackupBusy(false);
+    }
+  };
+
+  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsBackupBusy(true);
+    try {
+      const text = await file.text();
+      const res = await importFullLibraryBackup(text);
+      await onLibraryRestored?.();
+      void estimateLocalStorageUsage().then(setStorageInfo);
+      setBackupNotice({
+        cn: `已恢复 ${res.projects} 个作品、${res.presets} 个自定义预设、${res.practiceRecords} 条练琴记录`,
+        en: `Restored ${res.projects} projects, ${res.presets} custom presets, ${res.practiceRecords} practice records`,
+        tone: 'ok',
+      });
+    } catch {
+      setBackupNotice({
+        cn: '备份文件格式无效，请选择由 Chordvis 导出的 JSON 备份文件',
+        en: 'Invalid backup file. Please select a Chordvis JSON backup file.',
+        tone: 'err',
+      });
+    } finally {
+      setIsBackupBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -816,6 +891,64 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
                   <span>{L('批量删除所选', 'Delete Selected')}</span>
                 </button>
               )}
+            </div>
+          </div>
+        )}
+        {/* Storage Usage & Full Library Backup Footer */}
+        {!selectMode && (
+          <div className="px-5 sm:px-6 py-3 border-t border-white/[0.08] bg-[#090B11] flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <div className="flex items-center gap-2.5 text-xs text-zinc-400 min-w-0">
+              <HardDrive className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              {storageInfo ? (
+                <span className="font-mono text-[11px] truncate">
+                  {L('本地占用：', 'Local storage: ')}
+                  {(storageInfo.usageBytes / (1024 * 1024)).toFixed(1)} MB
+                  {storageInfo.quotaBytes > 0
+                    ? ` / ${(storageInfo.quotaBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
+                    : ''}
+                </span>
+              ) : (
+                <span className="text-[11px]">{L('纯本地 IndexedDB 存储', '100% Local IndexedDB')}</span>
+              )}
+              {backupNotice && (
+                <span
+                  className={`text-[11px] truncate ${
+                    backupNotice.tone === 'err' ? 'text-rose-400' : 'text-emerald-400'
+                  }`}
+                >
+                  · {L(backupNotice.cn, backupNotice.en)}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                ref={backupInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleImportBackup}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={isBackupBusy}
+                onClick={() => void handleExportBackup()}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 border border-white/[0.1] hover:border-white/25 hover:bg-white/[0.05] disabled:opacity-50 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                title={L('将全部作品、预设与练琴记录打包为单个 JSON 备份文件', 'Export all projects, custom presets & practice history to a single JSON backup')}
+              >
+                <Download className="w-3.5 h-3.5 text-[#F2B705]" />
+                {L('整库备份', 'Backup Library')}
+              </button>
+              <button
+                type="button"
+                disabled={isBackupBusy}
+                onClick={() => backupInputRef.current?.click()}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 border border-white/[0.1] hover:border-white/25 hover:bg-white/[0.05] disabled:opacity-50 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                title={L('从备份 JSON 恢复本地作品、自定义预设与练琴记录', 'Restore projects, custom presets & practice history from a backup JSON')}
+              >
+                <Upload className="w-3.5 h-3.5 text-zinc-400" />
+                {L('恢复备份', 'Restore')}
+              </button>
             </div>
           </div>
         )}
