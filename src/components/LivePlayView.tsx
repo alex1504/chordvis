@@ -409,6 +409,13 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     return Math.max(0, elapsed);
   }, []);
 
+  const wakeLoopRef = useRef<(() => void) | null>(null);
+  const needsRenderRef = useRef<boolean>(true);
+  const requestLiveRender = useCallback(() => {
+    needsRenderRef.current = true;
+    wakeLoopRef.current?.();
+  }, []);
+
   const clampMidi = (m: number): number => Math.max(21, Math.min(108, Math.round(m)));
 
   const handleNoteOn = useCallback(
@@ -474,8 +481,9 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           takeId: takeCounterRef.current,
         });
       }
+      requestLiveRender();
     },
-    [getCurrentLoopRelativeTime, syncHeldMidisState]
+    [getCurrentLoopRelativeTime, requestLiveRender, syncHeldMidisState]
   );
 
   const handleNoteOff = useCallback(
@@ -500,6 +508,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
         bar.endTime = liveTime;
         activeBarsByMidiRef.current.delete(visualMidi);
       }
+      requestLiveRender();
 
       if (loopStateRef.current === 'recording') {
         const rec = activeRecordNotesRef.current.get(soundedMidi);
@@ -528,7 +537,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
         }
       }
     },
-    [getCurrentLoopRelativeTime, syncHeldMidisState]
+    [getCurrentLoopRelativeTime, requestLiveRender, syncHeldMidisState]
   );
 
   const handleSustainChange = useCallback(
@@ -850,8 +859,36 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
+        needsRenderRef.current = true;
+        scheduleNextFrame();
       }
     };
+
+    let rafId = 0;
+    let disposed = false;
+    let lastPerf = performance.now();
+
+    const shouldKeepRunning = (): boolean => {
+      if (disposed) return false;
+      if (needsRenderRef.current) return true;
+      if (heldNotesMapRef.current.size > 0) return true;
+      if (ascendingBarsRef.current.length > 0) return true;
+      if (loopStateRef.current !== 'idle') return true;
+      if (metronomeOnRef.current) return true;
+      if (livePipVideoRef.current) return true;
+      if (engineRef.current?.hasActiveAnimations()) return true;
+      return false;
+    };
+
+    const scheduleNextFrame = () => {
+      if (rafId !== 0 || disposed) return;
+      if (!shouldKeepRunning()) return;
+      lastPerf = performance.now();
+      rafId = requestAnimationFrame(tick);
+    };
+
+    wakeLoopRef.current = scheduleNextFrame;
+
     syncCanvasSize();
     const resizeObserver = new ResizeObserver(() => {
       if (resizeRafId) return;
@@ -859,11 +896,9 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     });
     resizeObserver.observe(canvas);
 
-    let rafId = 0;
-    let lastPerf = performance.now();
-
     const tick = (now: number) => {
-      rafId = requestAnimationFrame(tick);
+      rafId = 0;
+      if (disposed) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - lastPerf) / 1000));
       lastPerf = now;
 
@@ -1030,16 +1065,28 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           liveTeachingState,
           livePipVideoRef.current
         );
+        needsRenderRef.current = false;
+      }
+
+      if (shouldKeepRunning()) {
+        rafId = requestAnimationFrame(tick);
       }
     };
 
-    rafId = requestAnimationFrame(tick);
+    scheduleNextFrame();
     return () => {
-      cancelAnimationFrame(rafId);
+      disposed = true;
+      wakeLoopRef.current = null;
+      if (rafId) cancelAnimationFrame(rafId);
       if (resizeRafId) cancelAnimationFrame(resizeRafId);
       resizeObserver.disconnect();
     };
   }, []);
+
+  // Wake demand-driven live render loop whenever configuration or transport state changes
+  useEffect(() => {
+    requestLiveRender();
+  }, [config, loopState, metronomeOn, liveWebcamOn, bpm, beatsPerBar, recordedNotes, locale, requestLiveRender]);
 
   // Canvas pointer piano playing (click + slide glissando)
   const hitTestCanvasPointer = (e: React.PointerEvent<HTMLCanvasElement>): number | null => {

@@ -31,6 +31,7 @@ import {
   ExportCapabilityReport,
   ExportResult,
   RESOLUTION_SPECS,
+  buildExportFilename,
   exportMidiToMp4,
   getEffectiveBitrate,
   getExportDimensions,
@@ -104,14 +105,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [offsetMs, setOffsetMs] = useState<number>(Math.round(customAudioOffsetSec * 1000));
   const [capability, setCapability] = useState<ExportCapabilityReport | null>(null);
 
+  const supportsDiskStream =
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+  const [streamToDisk, setStreamToDisk] = useState<boolean>(false);
+
   const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<{
-    url: string;
+    url: string | null;
     filename: string;
-    sizeMB: string;
+    sizeMB: string | null;
     usedFallback: boolean;
+    savedDirectlyToDisk?: boolean;
   } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -183,6 +190,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       active = false;
     };
   }, [isOpen, resolution, fps, aspectRatio, locale]);
+
+  // Auto-enable low-RAM disk streaming for 4K exports when browser supports File System Access API
+  useEffect(() => {
+    if (!isOpen || !supportsDiskStream) return;
+    if (resolution === '4k') {
+      setStreamToDisk(true);
+    }
+  }, [isOpen, resolution, supportsDiskStream]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -277,6 +292,49 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setErrorMsg(null);
     setResult(null);
 
+    const suggestedFilename = buildExportFilename(
+      projectName,
+      parsedMidi.name,
+      resolution,
+      fps,
+      aspectRatio,
+      activeClipValid
+    );
+
+    let writableStream: FileSystemWritableFileStream | null = null;
+    let chosenFilename = suggestedFilename;
+
+    if (streamToDisk && supportsDiskStream && !capability?.willUseFallback) {
+      try {
+        const picker = (
+          window as unknown as {
+            showSaveFilePicker: (opts: {
+              suggestedName: string;
+              types: Array<{ description: string; accept: Record<string, string[]> }>;
+            }) => Promise<FileSystemFileHandle>;
+          }
+        ).showSaveFilePicker;
+        const handle = await picker({
+          suggestedName: suggestedFilename,
+          types: [
+            {
+              description: 'MP4 Video',
+              accept: { 'video/mp4': ['.mp4'] },
+            },
+          ],
+        });
+        chosenFilename = handle.name || suggestedFilename;
+        writableStream = await handle.createWritable();
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          // User closed save dialog — cancel quietly
+          return;
+        }
+        // Gracefully fall back to in-memory export if restricted (e.g., cross-origin iframe)
+        writableStream = null;
+      }
+    }
+
     const controller = new AbortController();
     abortRef.current = controller;
     setIsExporting(true);
@@ -301,25 +359,38 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         customAudioBytes: audioChoice === 'custom' ? localAudioBytes : undefined,
         customAudioOffsetSec: audioChoice === 'custom' ? offsetMs / 1000 : 0,
         pipVideo,
+        writableStream,
+        suggestedFilename: chosenFilename,
         signal: controller.signal,
         onProgress: (p) => setProgress(p),
       });
 
-      const url = URL.createObjectURL(exportOut.blob);
-      const sizeMB = (exportOut.blob.size / (1024 * 1024)).toFixed(1);
-      setResult({
-        url,
-        filename: exportOut.filename,
-        sizeMB,
-        usedFallback: exportOut.usedFallback,
-      });
+      if (exportOut.savedDirectlyToDisk) {
+        setResult({
+          url: null,
+          filename: exportOut.filename,
+          sizeMB: null,
+          usedFallback: exportOut.usedFallback,
+          savedDirectlyToDisk: true,
+        });
+      } else if (exportOut.blob) {
+        const url = URL.createObjectURL(exportOut.blob);
+        const sizeMB = (exportOut.blob.size / (1024 * 1024)).toFixed(1);
+        setResult({
+          url,
+          filename: exportOut.filename,
+          sizeMB,
+          usedFallback: exportOut.usedFallback,
+          savedDirectlyToDisk: false,
+        });
 
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = exportOut.filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = exportOut.filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setErrorMsg(L('已取消视频导出渲染', 'Video export cancelled'));
@@ -762,6 +833,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             )}
           </div>
 
+          {/* Low-RAM Direct Disk Streaming Option (2K/4K friendly) */}
+          {supportsDiskStream && !capability?.willUseFallback && (
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#0B0D14] border border-white/[0.08] cursor-pointer hover:border-white/15 transition-colors">
+              <input
+                type="checkbox"
+                checked={streamToDisk}
+                disabled={isExporting}
+                onChange={(e) => setStreamToDisk(e.target.checked)}
+                className="mt-0.5 accent-[#F2B705]"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-zinc-200">
+                  {L('流式直写本地文件（低内存，推荐 2K/4K 长视频）', 'Stream directly to disk (low RAM, ideal for 2K/4K)')}
+                </div>
+                <div className="text-[11px] text-zinc-500 mt-0.5 leading-relaxed">
+                  {L(
+                    '边渲染边分块写入本地磁盘，避免超长 4K 视频占用数百 MB 浏览器内存。',
+                    'Writes encoded chunks directly to disk to avoid high browser RAM usage on long 4K renders.'
+                  )}
+                </div>
+              </div>
+            </label>
+          )}
+
           {/* Summary Row */}
           <div className="flex items-center justify-between text-xs text-zinc-400 font-mono px-1 tabular-nums">
             <span>{L(`总时长 ${totalDur.toFixed(1)}s`, `Duration ${totalDur.toFixed(1)}s`)}</span>
@@ -817,21 +912,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <div className="min-w-0">
                     <div className="text-sm font-medium text-white truncate">{result.filename}</div>
                     <div className="text-xs text-emerald-300/80 font-mono mt-0.5">
-                      {L(
-                        `文件大小 ${result.sizeMB} MB · 已开始下载`,
-                        `File size ${result.sizeMB} MB · Download started`
-                      )}
+                      {result.savedDirectlyToDisk
+                        ? L('已流式直写到本地磁盘文件', 'Saved directly to local disk file')
+                        : L(
+                            `文件大小 ${result.sizeMB} MB · 已开始下载`,
+                            `File size ${result.sizeMB} MB · Download started`
+                          )}
                     </div>
                   </div>
                 </div>
-                <a
-                  href={result.url}
-                  download={result.filename}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-500 text-black text-xs font-semibold hover:bg-emerald-400 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  {L('重新下载', 'Download Again')}
-                </a>
+                {result.url && (
+                  <a
+                    href={result.url}
+                    download={result.filename}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500 text-black text-xs font-semibold hover:bg-emerald-400 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {L('重新下载', 'Download Again')}
+                  </a>
+                )}
               </div>
               {result.usedFallback && (
                 <p className="text-[11px] text-amber-200/90 leading-relaxed">
@@ -841,12 +940,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   )}
                 </p>
               )}
-              <video
-                src={result.url}
-                controls
-                playsInline
-                className="w-full max-h-48 rounded-lg bg-black border border-white/[0.08] mt-1"
-              />
+              {result.url && (
+                <video
+                  src={result.url}
+                  controls
+                  playsInline
+                  className="w-full max-h-48 rounded-lg bg-black border border-white/[0.08] mt-1"
+                />
+              )}
             </div>
           )}
 

@@ -357,7 +357,11 @@ function prodObfuscatorPlugin(): Plugin {
         if (output.type !== 'chunk' || !fileName.endsWith('.js')) continue;
 
         const baseName = path.basename(fileName);
-        if (baseName.startsWith('vendor-') || baseName.startsWith('rolldown-runtime')) {
+        if (
+          baseName.startsWith('vendor-') ||
+          baseName.startsWith('rolldown-runtime') ||
+          baseName.startsWith('engine-core')
+        ) {
           continue;
         }
 
@@ -415,6 +419,15 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks(id) {
+            if (
+              id.includes('/src/lib/visualizerEngine.ts') ||
+              id.includes('/src/lib/stageWidgetsCanvas.ts') ||
+              id.includes('/src/lib/audioEngine.ts') ||
+              id.includes('/src/lib/scoreNotation.ts') ||
+              id.includes('/src/lib/mp4Exporter.ts')
+            ) {
+              return 'engine-core';
+            }
             if (!id.includes('node_modules')) return undefined;
             if (id.includes('motion') || id.includes('framer-motion')) {
               return 'vendor-motion';

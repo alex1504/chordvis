@@ -25,8 +25,13 @@ interface StoredAudioBlob {
   updatedAt: number;
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) {
+    return cachedDbPromise;
+  }
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
       reject(new Error('IndexedDB unavailable'));
       return;
@@ -54,9 +59,28 @@ function openDatabase(): Promise<IDBDatabase> {
         hStore.createIndex('lastPracticedAt', 'lastPracticedAt', { unique: false });
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Failed to open IndexedDB'));
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => {
+        if (cachedDbPromise === promise) cachedDbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        if (cachedDbPromise === promise) cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      if (cachedDbPromise === promise) cachedDbPromise = null;
+      reject(request.error ?? new Error('Failed to open IndexedDB'));
+    };
+    request.onblocked = () => {
+      if (cachedDbPromise === promise) cachedDbPromise = null;
+      reject(new Error('IndexedDB open blocked'));
+    };
   });
+  cachedDbPromise = promise;
+  return promise;
 }
 
 // Helper for localStorage fallback serialization of Uint8Array

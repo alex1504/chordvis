@@ -7,6 +7,8 @@ interface VisualizerCanvasProps {
   parsedMidi: ParsedMidi;
   config: VisualizerConfig;
   currentTime: number;
+  /** Increment to force an explicit seek even if currentTime prop matches its prior value */
+  seekVersion?: number;
   isPlaying: boolean;
   speed?: number;
   className?: string;
@@ -33,6 +35,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
   parsedMidi,
   config,
   currentTime,
+  seekVersion = 0,
   isPlaying,
   speed = 1,
   className = '',
@@ -96,15 +99,19 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     return () => onCanvasReady?.(null);
   }, [onCanvasReady]);
 
-  // Sync external currentTime changes (scrubbing, looping, or pausing)
+  const prevSeekVersionRef = useRef<number>(seekVersion);
+
+  // Sync external currentTime changes (scrubbing, looping, restarting, or pausing)
   useEffect(() => {
-    if (Math.abs(currentTime - simTimeRef.current) > 0.14 || !isPlaying) {
+    const forcedSeek = seekVersion !== prevSeekVersionRef.current;
+    prevSeekVersionRef.current = seekVersion;
+    if (forcedSeek || Math.abs(currentTime - simTimeRef.current) > 0.14 || !isPlaying) {
       simTimeRef.current = currentTime;
       externalSeekFlagRef.current = true;
       needsRenderRef.current = true;
       wakeLoopRef.current?.();
     }
-  }, [currentTime, isPlaying]);
+  }, [currentTime, isPlaying, seekVersion]);
 
   // Trigger single static redraw or resume active loop when config/MIDI/playback/PiP changes
   useEffect(() => {

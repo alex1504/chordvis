@@ -1,4 +1,12 @@
-import React, { useMemo } from 'react';
+import React, {
+  forwardRef,
+  memo,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+} from 'react';
 import {
   Pause,
   Play,
@@ -15,6 +23,11 @@ import {
   ProjectAudioSource,
   VisualizerConfig,
 } from '../types/visualizer';
+
+export interface StudioTimelineBarHandle {
+  /** Imperatively sync playhead, progress overlay, range input & clock text without React re-render */
+  setTime: (timeSec: number) => void;
+}
 
 interface StudioTimelineBarProps {
   parsedMidi: ParsedMidi;
@@ -51,169 +64,227 @@ function formatTime(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export const StudioTimelineBar: React.FC<StudioTimelineBarProps> = ({
-  parsedMidi,
-  config,
-  currentTime,
-  isPlaying,
-  speed,
-  volume,
-  muted,
-  hasCustomAudio,
-  audioSourceMode,
-  clipStartSec,
-  clipEndSec,
-  loopClip,
-  onTogglePlay,
-  onRestart,
-  onScrub,
-  onChangeSpeed,
-  onChangeVolume,
-  onToggleMuted,
-  onSwitchAudioSource,
-  onSetClipStart,
-  onSetClipEnd,
-  onToggleLoopClip,
-  onClearClip,
-}) => {
-  const { L } = useI18n();
-  const maxTimeline = Math.max(1, parsedMidi.duration + 1.5);
+export const StudioTimelineBar = memo(
+  forwardRef<StudioTimelineBarHandle, StudioTimelineBarProps>(function StudioTimelineBar(
+    {
+      parsedMidi,
+      config,
+      currentTime,
+      isPlaying,
+      speed,
+      volume,
+      muted,
+      hasCustomAudio,
+      audioSourceMode,
+      clipStartSec,
+      clipEndSec,
+      loopClip,
+      onTogglePlay,
+      onRestart,
+      onScrub,
+      onChangeSpeed,
+      onChangeVolume,
+      onToggleMuted,
+      onSwitchAudioSource,
+      onSetClipStart,
+      onSetClipEnd,
+      onToggleLoopClip,
+      onClearClip,
+    },
+    ref
+  ) {
+    const { L } = useI18n();
+    const maxTimeline = Math.max(1, parsedMidi.duration + 1.5);
 
-  // Precompute lightweight note-density minimap once per MIDI file
-  const densityBars = useMemo(() => {
-    const counts = new Float32Array(MINIMAP_BUCKETS);
-    const dur = Math.max(0.5, maxTimeline);
-    for (const n of parsedMidi.notes) {
-      const idx = Math.min(MINIMAP_BUCKETS - 1, Math.max(0, Math.floor((n.time / dur) * MINIMAP_BUCKETS)));
-      counts[idx] += 0.6 + n.velocity * 0.6;
-    }
-    let maxVal = 1;
-    for (let i = 0; i < MINIMAP_BUCKETS; i++) {
-      if (counts[i] > maxVal) maxVal = counts[i];
-    }
-    return Array.from(counts, (c) => Math.max(0.08, c / maxVal));
-  }, [parsedMidi, maxTimeline]);
+    const timeLabelRef = useRef<HTMLSpanElement | null>(null);
+    const playedFillRef = useRef<HTMLDivElement | null>(null);
+    const playheadRef = useRef<HTMLDivElement | null>(null);
+    const rangeInputRef = useRef<HTMLInputElement | null>(null);
+    const lastFormattedRef = useRef<string>('');
 
-  const hasValidClip =
-    clipStartSec !== null && clipEndSec !== null && clipEndSec > clipStartSec + 0.25;
-  const clipLeftPct =
-    clipStartSec !== null ? Math.min(100, Math.max(0, (clipStartSec / maxTimeline) * 100)) : 0;
-  const clipRightPct =
-    clipEndSec !== null ? Math.min(100, Math.max(0, (clipEndSec / maxTimeline) * 100)) : 100;
-  const playheadPct = Math.min(100, Math.max(0, (currentTime / maxTimeline) * 100));
+    const applyTimeToDom = useCallback(
+      (sec: number) => {
+        const clamped = Math.max(0, Math.min(maxTimeline, sec));
+        const pct = Math.min(100, Math.max(0, (clamped / maxTimeline) * 100));
+        const pctStr = `${pct.toFixed(3)}%`;
+        if (playheadRef.current) {
+          playheadRef.current.style.left = pctStr;
+        }
+        if (playedFillRef.current) {
+          playedFillRef.current.style.width = pctStr;
+        }
+        if (rangeInputRef.current) {
+          rangeInputRef.current.value = String(clamped);
+        }
+        if (timeLabelRef.current) {
+          const formatted = formatTime(clamped);
+          if (formatted !== lastFormattedRef.current) {
+            lastFormattedRef.current = formatted;
+            timeLabelRef.current.textContent = formatted;
+          }
+        }
+      },
+      [maxTimeline]
+    );
 
-  const visualShift = getVisualSemitoneShift(config);
+    useImperativeHandle(
+      ref,
+      () => ({
+        setTime: applyTimeToDom,
+      }),
+      [applyTimeToDom]
+    );
 
-  return (
-    <div className="px-4 sm:px-5 py-2.5 bg-[#0C0E14] border-t border-white/[0.08] flex flex-wrap items-center gap-3 shrink-0">
-      {/* Play / Restart */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onTogglePlay}
-          className="w-9 h-9 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] flex items-center justify-center transition-colors"
-          aria-label={isPlaying ? L('暂停 (空格)', 'Pause (Space)') : L('播放 (空格)', 'Play (Space)')}
-          title={isPlaying ? L('暂停 (Space)', 'Pause (Space)') : L('播放 (Space)', 'Play (Space)')}
+    useEffect(() => {
+      applyTimeToDom(currentTime);
+    }, [currentTime, applyTimeToDom]);
+
+    // Precompute lightweight note-density minimap once per MIDI file
+    const densityBars = useMemo(() => {
+      const counts = new Float32Array(MINIMAP_BUCKETS);
+      const dur = Math.max(0.5, maxTimeline);
+      for (const n of parsedMidi.notes) {
+        const idx = Math.min(MINIMAP_BUCKETS - 1, Math.max(0, Math.floor((n.time / dur) * MINIMAP_BUCKETS)));
+        counts[idx] += 0.6 + n.velocity * 0.6;
+      }
+      let maxVal = 1;
+      for (let i = 0; i < MINIMAP_BUCKETS; i++) {
+        if (counts[i] > maxVal) maxVal = counts[i];
+      }
+      return Array.from(counts, (c) => Math.max(0.08, c / maxVal));
+    }, [parsedMidi, maxTimeline]);
+
+    const hasValidClip =
+      clipStartSec !== null && clipEndSec !== null && clipEndSec > clipStartSec + 0.25;
+    const clipLeftPct =
+      clipStartSec !== null ? Math.min(100, Math.max(0, (clipStartSec / maxTimeline) * 100)) : 0;
+    const clipRightPct =
+      clipEndSec !== null ? Math.min(100, Math.max(0, (clipEndSec / maxTimeline) * 100)) : 100;
+    const initialPlayheadPct = Math.min(100, Math.max(0, (currentTime / maxTimeline) * 100));
+
+    const minimapSvg = useMemo(
+      () => (
+        <svg
+          viewBox={`0 0 ${MINIMAP_BUCKETS} 24`}
+          preserveAspectRatio="none"
+          className="w-full h-6 rounded-md bg-[#08090D] border border-white/[0.07] overflow-hidden pointer-events-none"
+          aria-hidden="true"
         >
-          {isPlaying ? (
-            <Pause className="w-4 h-4 fill-current" />
-          ) : (
-            <Play className="w-4 h-4 ml-0.5 fill-current" />
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={onRestart}
-          className="w-9 h-9 rounded-lg border border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors"
-          aria-label={L('回到开头 (0)', 'Restart from beginning (0)')}
-          title={L('回到开头 (0 / Home)', 'Restart from beginning (0 / Home)')}
-        >
-          <RotateCcw className="w-4 h-4" />
-        </button>
-      </div>
+          {densityBars.map((norm, i) => {
+            const barH = Math.max(2, norm * 20);
+            const pct = (i / MINIMAP_BUCKETS) * 100;
+            const inClip = hasValidClip && pct >= clipLeftPct && pct <= clipRightPct;
+            return (
+              <rect
+                key={i}
+                x={i + 0.15}
+                y={24 - barH}
+                width={0.7}
+                height={barH}
+                rx={0.2}
+                fill={inClip ? '#F2B705' : 'rgba(161, 161, 170, 0.28)'}
+              />
+            );
+          })}
+        </svg>
+      ),
+      [densityBars, hasValidClip, clipLeftPct, clipRightPct]
+    );
 
-      {/* Minimap Timeline Scrubber with A-B Range */}
-      <div className="flex-1 min-w-[200px] flex items-center gap-2.5">
-        <span className="text-xs font-mono text-zinc-300 w-11 text-right shrink-0 tabular-nums">
-          {formatTime(currentTime)}
-        </span>
+    const visualShift = getVisualSemitoneShift(config);
 
-        <div className="relative flex-1 h-9 flex items-center group">
-          {/* Note-density minimap background */}
-          <svg
-            viewBox={`0 0 ${MINIMAP_BUCKETS} 24`}
-            preserveAspectRatio="none"
-            className="w-full h-6 rounded-md bg-[#08090D] border border-white/[0.07] overflow-hidden pointer-events-none"
-            aria-hidden="true"
+    return (
+      <div className="px-4 sm:px-5 py-2.5 bg-[#0C0E14] border-t border-white/[0.08] flex flex-wrap items-center gap-3 shrink-0">
+        {/* Play / Restart */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onTogglePlay}
+            className="w-9 h-9 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] flex items-center justify-center transition-colors"
+            aria-label={isPlaying ? L('暂停 (空格)', 'Pause (Space)') : L('播放 (空格)', 'Play (Space)')}
+            title={isPlaying ? L('暂停 (Space)', 'Pause (Space)') : L('播放 (Space)', 'Play (Space)')}
           >
-            {densityBars.map((norm, i) => {
-              const barH = Math.max(2, norm * 20);
-              const pct = (i / MINIMAP_BUCKETS) * 100;
-              const isPlayed = pct <= playheadPct;
-              const inClip =
-                hasValidClip && pct >= clipLeftPct && pct <= clipRightPct;
-              return (
-                <rect
-                  key={i}
-                  x={i + 0.15}
-                  y={24 - barH}
-                  width={0.7}
-                  height={barH}
-                  rx={0.2}
-                  fill={
-                    inClip
-                      ? '#F2B705'
-                      : isPlayed
-                      ? 'rgba(242, 183, 5, 0.55)'
-                      : 'rgba(161, 161, 170, 0.25)'
-                  }
-                />
-              );
-            })}
-          </svg>
-
-          {/* A-B Clip Window Highlight */}
-          {hasValidClip && (
-            <div
-              style={{
-                left: `${clipLeftPct}%`,
-                width: `${Math.max(0.5, clipRightPct - clipLeftPct)}%`,
-              }}
-              className="absolute top-1.5 bottom-1.5 rounded bg-[#F2B705]/18 border-x-2 border-[#F2B705] pointer-events-none"
-            />
-          )}
-
-          {/* Single A or B Marker */}
-          {clipStartSec !== null && !hasValidClip && (
-            <div
-              style={{ left: `${clipLeftPct}%` }}
-              className="absolute top-1 bottom-1 w-0.5 bg-[#F2B705] pointer-events-none"
-            />
-          )}
-
-          {/* Playhead Needle */}
-          <div
-            style={{ left: `${playheadPct}%` }}
-            className="absolute top-1 bottom-1 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.8)] pointer-events-none"
-          />
-
-          {/* Interactive Invisible Range Input */}
-          <input
-            type="range"
-            min={0}
-            max={maxTimeline}
-            step={0.02}
-            value={Math.min(maxTimeline, currentTime)}
-            onChange={(e) => onScrub(parseFloat(e.target.value))}
-            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-            aria-label={L('播放进度条', 'Playback timeline')}
-          />
+            {isPlaying ? (
+              <Pause className="w-4 h-4 fill-current" />
+            ) : (
+              <Play className="w-4 h-4 ml-0.5 fill-current" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onRestart}
+            className="w-9 h-9 rounded-lg border border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06] flex items-center justify-center transition-colors"
+            aria-label={L('回到开头 (0)', 'Restart from beginning (0)')}
+            title={L('回到开头 (0 / Home)', 'Restart from beginning (0 / Home)')}
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
         </div>
 
-        <span className="text-xs font-mono text-zinc-500 w-11 shrink-0 tabular-nums">
-          {formatTime(parsedMidi.duration)}
-        </span>
-      </div>
+        {/* Minimap Timeline Scrubber with A-B Range */}
+        <div className="flex-1 min-w-[200px] flex items-center gap-2.5">
+          <span
+            ref={timeLabelRef}
+            className="text-xs font-mono text-zinc-300 w-11 text-right shrink-0 tabular-nums"
+          >
+            {formatTime(currentTime)}
+          </span>
+
+          <div className="relative flex-1 h-9 flex items-center group">
+            {/* Static memoized note-density minimap background */}
+            {minimapSvg}
+
+            {/* Imperatively-updated played progress tint overlay */}
+            <div
+              ref={playedFillRef}
+              style={{ width: `${initialPlayheadPct}%` }}
+              className="absolute top-1.5 bottom-1.5 left-0 rounded-l bg-[#F2B705]/24 pointer-events-none"
+            />
+
+            {/* A-B Clip Window Highlight */}
+            {hasValidClip && (
+              <div
+                style={{
+                  left: `${clipLeftPct}%`,
+                  width: `${Math.max(0.5, clipRightPct - clipLeftPct)}%`,
+                }}
+                className="absolute top-1.5 bottom-1.5 rounded bg-[#F2B705]/18 border-x-2 border-[#F2B705] pointer-events-none"
+              />
+            )}
+
+            {/* Single A or B Marker */}
+            {clipStartSec !== null && !hasValidClip && (
+              <div
+                style={{ left: `${clipLeftPct}%` }}
+                className="absolute top-1 bottom-1 w-0.5 bg-[#F2B705] pointer-events-none"
+              />
+            )}
+
+            {/* Imperatively-updated Playhead Needle */}
+            <div
+              ref={playheadRef}
+              style={{ left: `${initialPlayheadPct}%` }}
+              className="absolute top-1 bottom-1 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.8)] pointer-events-none"
+            />
+
+            {/* Interactive Invisible Range Input */}
+            <input
+              ref={rangeInputRef}
+              type="range"
+              min={0}
+              max={maxTimeline}
+              step={0.02}
+              defaultValue={Math.min(maxTimeline, currentTime)}
+              onChange={(e) => onScrub(parseFloat(e.target.value))}
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+              aria-label={L('播放进度条', 'Playback timeline')}
+            />
+          </div>
+
+          <span className="text-xs font-mono text-zinc-500 w-11 shrink-0 tabular-nums">
+            {formatTime(parsedMidi.duration)}
+          </span>
+        </div>
 
       {/* A-B Clip Range & Loop Controls */}
       <div
@@ -367,4 +438,5 @@ export const StudioTimelineBar: React.FC<StudioTimelineBarProps> = ({
       </div>
     </div>
   );
-};
+  })
+);

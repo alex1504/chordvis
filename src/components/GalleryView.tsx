@@ -51,6 +51,7 @@ import {
   ProjectViewMode,
 } from './ProjectLibraryModal';
 import { TopNavHeader } from './TopNavHeader';
+import { PresetCardPreview } from './PresetCardPreview';
 import { VisualizerCanvas } from './VisualizerCanvas';
 
 const HOMEPAGE_PROJECT_LIMIT = 6;
@@ -1198,7 +1199,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     onClick={() => handleCreateClick(preset.id)}
                     className="relative aspect-[16/10] bg-[#05060A] cursor-pointer overflow-hidden"
                   >
-                    <VisualizerCanvas
+                    <PresetCardPreview
+                      cacheKey={`home:${family.id}:${preset.id}`}
                       parsedMidi={activeParsedMidi}
                       config={preset.config}
                       currentTime={2.5 + index * 1.4}
@@ -1208,7 +1210,6 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                       previewDuration={Math.min(12, activeParsedMidi.duration)}
                       maxDpr={1}
                       fpsLimit={20}
-                      pauseWhenOffscreen
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between p-4">
                       <span className="text-xs font-medium text-white">

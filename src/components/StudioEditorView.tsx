@@ -99,7 +99,7 @@ import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import { InstrumentSelector } from './InstrumentSelector';
 import { LanguageToggle } from './LanguageToggle';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
-import { StudioTimelineBar } from './StudioTimelineBar';
+import { StudioTimelineBar, StudioTimelineBarHandle } from './StudioTimelineBar';
 import {
   StageTeachingToolbar,
   TEACHING_LAYOUT_TEMPLATES,
@@ -211,6 +211,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const [seekVersion, setSeekVersion] = useState(0);
   const [speed, setSpeed] = useState(1);
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
@@ -265,7 +266,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     h: 0,
   });
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const timelineBarRef = useRef<StudioTimelineBarHandle | null>(null);
   const saveTimeoutRef = useRef<number | null>(null);
+  const lastThumbCaptureMsRef = useRef<number>(0);
   const isWidgetInteractingRef = useRef(false);
   const widgetInteractionStartSnapRef = useRef<VisualizerConfig | null>(null);
   const projectRef = useRef(project);
@@ -274,8 +277,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   configRef.current = config;
   const localNameRef = useRef(localName);
   localNameRef.current = localName;
-  const currentTimeRef = useRef(currentTime);
-  currentTimeRef.current = currentTime;
+  const currentTimeRef = useRef(0);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
   const loadedCustomAudioBytesRef = useRef<Uint8Array | undefined>(loadedCustomAudioBytes);
@@ -301,6 +303,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const pipObjectUrlRef = useRef<string | null>(null);
   const pipVideoInputRef = useRef<HTMLInputElement | null>(null);
   const [pipActiveSource, setPipActiveSource] = useState<'none' | 'webcam' | 'video'>('none');
+  const pipActiveSourceRef = useRef<'none' | 'webcam' | 'video'>(pipActiveSource);
+  pipActiveSourceRef.current = pipActiveSource;
   const [pipFileName, setPipFileName] = useState<string | null>(null);
   const [pipError, setPipError] = useState<string | null>(null);
   const [pipReadyTick, setPipReadyTick] = useState(0);
@@ -359,6 +363,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     );
     setCustomAudioOffsetSec(project.customAudioOffsetSec ?? 0);
     setCurrentTime(0);
+    currentTimeRef.current = 0;
+    setSeekVersion((v) => v + 1);
+    timelineBarRef.current?.setTime(0);
     setIsPlaying(false);
 
     let cancelled = false;
@@ -468,6 +475,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     const timer = window.setTimeout(() => {
       const thumb = captureStageThumbnail(stageCanvasRef.current);
       if (thumb) {
+        lastThumbCaptureMsRef.current = Date.now();
         void onUpdateProject({
           ...projectRef.current,
           thumbnailDataUrl: thumb,
@@ -493,7 +501,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     customAudioPlayerRef.current?.setOffsetSec(customAudioOffsetSec);
   }, [customAudioOffsetSec]);
 
-  // Debounced auto-save to IndexedDB whenever config or name changes (captures fresh cover thumbnail)
+  // Debounced auto-save to IndexedDB without stalling sliders on synchronous GPU readback
   const scheduleSave = useCallback(
     (nextName: string, nextConfig: VisualizerConfig) => {
       setSaveStatus('saving');
@@ -501,18 +509,25 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         window.clearTimeout(saveTimeoutRef.current);
       }
       saveTimeoutRef.current = window.setTimeout(async () => {
-        const thumb =
-          captureStageThumbnail(stageCanvasRef.current) ??
-          projectRef.current.thumbnailDataUrl;
+        saveTimeoutRef.current = null;
+        const nowMs = Date.now();
+        const shouldRefreshThumb =
+          !projectRef.current.thumbnailDataUrl || nowMs - lastThumbCaptureMsRef.current > 15_000;
+        const thumb = shouldRefreshThumb
+          ? captureStageThumbnail(stageCanvasRef.current) ?? projectRef.current.thumbnailDataUrl
+          : projectRef.current.thumbnailDataUrl;
+        if (shouldRefreshThumb && thumb) {
+          lastThumbCaptureMsRef.current = nowMs;
+        }
         await onUpdateProject({
           ...projectRef.current,
           name: nextName.trim() || projectRef.current.name,
           config: nextConfig,
           thumbnailDataUrl: thumb,
-          updatedAt: Date.now(),
+          updatedAt: nowMs,
         });
         setSaveStatus('saved');
-      }, 320);
+      }, 450);
     },
     [onUpdateProject]
   );
@@ -1198,8 +1213,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const handleSwitchAudioSource = async (nextSource: ProjectAudioSource) => {
     setAudioSourceMode(nextSource);
-    if (isPlaying) {
-      startActiveAudio(currentTime, nextSource);
+    if (isPlayingRef.current) {
+      startActiveAudio(currentTimeRef.current, nextSource);
     }
     setSaveStatus('saving');
     await onUpdateProject({
@@ -1287,6 +1302,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const togglePlay = useCallback(() => {
     if (isPlayingRef.current) {
+      const pauseAt = currentTimeRef.current;
+      setCurrentTime(pauseAt);
+      timelineBarRef.current?.setTime(pauseAt);
       setIsPlaying(false);
       stopAllAudio();
     } else {
@@ -1301,8 +1319,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       ) {
         startAt = clipStartRef.current;
       }
-      setCurrentTime(startAt);
       currentTimeRef.current = startAt;
+      setCurrentTime(startAt);
+      setSeekVersion((v) => v + 1);
+      timelineBarRef.current?.setTime(startAt);
       setIsPlaying(true);
       startActiveAudio(startAt);
     }
@@ -1311,8 +1331,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const handleRestart = useCallback(() => {
     const target =
       loopClipRef.current && clipStartRef.current !== null ? clipStartRef.current : 0;
-    setCurrentTime(target);
     currentTimeRef.current = target;
+    setCurrentTime(target);
+    setSeekVersion((v) => v + 1);
+    timelineBarRef.current?.setTime(target);
     if (isPlayingRef.current) {
       startActiveAudio(target);
     } else {
@@ -1324,8 +1346,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const handleScrub = useCallback(
     (val: number) => {
       const clamped = Math.max(0, Math.min(projectRef.current.parsedMidi.duration + 1.5, val));
-      setCurrentTime(clamped);
       currentTimeRef.current = clamped;
+      setCurrentTime(clamped);
+      setSeekVersion((v) => v + 1);
+      timelineBarRef.current?.setTime(clamped);
       if (isPlayingRef.current) {
         startActiveAudio(clamped);
       } else {
@@ -1463,8 +1487,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         t >= clipEndRef.current
       ) {
         const loopStart = clipStartRef.current;
-        setCurrentTime(loopStart);
         currentTimeRef.current = loopStart;
+        setCurrentTime(loopStart);
+        setSeekVersion((v) => v + 1);
+        timelineBarRef.current?.setTime(loopStart);
         startActiveAudio(loopStart);
         return;
       }
@@ -1473,12 +1499,25 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       } else {
         audioRef.current?.syncSongTime(t);
       }
+      // Lightweight drift guard for local hand-video PiP during playback (no React state update)
+      if (pipActiveSourceRef.current === 'video' && pipVideoRef.current && isPlayingRef.current) {
+        const vid = pipVideoRef.current;
+        if (Number.isFinite(vid.duration) && vid.duration > 0) {
+          const offset = configRef.current.handPip?.videoOffsetSec ?? 0;
+          const targetSec = Math.max(0, Math.min(Math.max(0, vid.duration - 0.02), t + offset));
+          if (Math.abs(vid.currentTime - targetSec) > 0.35) {
+            vid.currentTime = targetSec;
+          }
+        }
+      }
     },
     [isCustomAudioReady, startActiveAudio]
   );
 
+  // Imperative timeline clock update — zero React re-renders on StudioEditorView during playback
   const handleTimeUpdate = useCallback((t: number) => {
-    setCurrentTime(t);
+    currentTimeRef.current = t;
+    timelineBarRef.current?.setTime(t);
   }, []);
 
   const handleEnded = useCallback(() => {
@@ -1489,11 +1528,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       clipEndRef.current > clipStartRef.current + 0.25
     ) {
       const start = clipStartRef.current;
-      setCurrentTime(start);
       currentTimeRef.current = start;
+      setCurrentTime(start);
+      setSeekVersion((v) => v + 1);
+      timelineBarRef.current?.setTime(start);
       startActiveAudio(start);
       return;
     }
+    const endT = currentTimeRef.current;
+    setCurrentTime(endT);
+    timelineBarRef.current?.setTime(endT);
     setIsPlaying(false);
     stopAllAudio();
   }, [startActiveAudio, stopAllAudio]);
@@ -1547,6 +1591,20 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             onClick={() => {
               stopAllAudio();
               setIsPlaying(false);
+              if (saveTimeoutRef.current !== null) {
+                window.clearTimeout(saveTimeoutRef.current);
+                saveTimeoutRef.current = null;
+              }
+              const freshThumb =
+                captureStageThumbnail(stageCanvasRef.current) ??
+                projectRef.current.thumbnailDataUrl;
+              void onUpdateProject({
+                ...projectRef.current,
+                name: localNameRef.current.trim() || projectRef.current.name,
+                config: configRef.current,
+                thumbnailDataUrl: freshThumb,
+                updatedAt: Date.now(),
+              });
               onBack();
             }}
             className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
@@ -1906,9 +1964,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   parsedMidi={effectiveParsedMidi}
                   config={config}
                   currentTime={currentTime}
+                  seekVersion={seekVersion}
                   isPlaying={isPlaying}
                   speed={speed}
-                  uiTimeThrottleMs={80}
+                  uiTimeThrottleMs={45}
                   pipVideo={pipActiveSource !== 'none' ? pipVideoRef.current : null}
                   onAudioSync={handleAudioSync}
                   onTimeUpdate={handleTimeUpdate}
@@ -1959,6 +2018,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
           {/* Upgraded Transport Bar with Note-Density Minimap & A-B Clip Loop */}
           <StudioTimelineBar
+            ref={timelineBarRef}
             parsedMidi={effectiveParsedMidi}
             config={config}
             currentTime={currentTime}

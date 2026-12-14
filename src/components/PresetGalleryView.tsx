@@ -47,6 +47,7 @@ import {
   VisualizerPreset,
 } from '../types/visualizer';
 import { TopNavHeader } from './TopNavHeader';
+import { PresetCardPreview } from './PresetCardPreview';
 import { VisualizerCanvas } from './VisualizerCanvas';
 
 interface PresetGalleryViewProps {
@@ -778,7 +779,8 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
                       onClick={() => handleCreateClick(activeVariant.id)}
                       className="relative aspect-[16/10] bg-[#05060A] cursor-pointer overflow-hidden"
                     >
-                      <VisualizerCanvas
+                      <PresetCardPreview
+                        cacheKey={`${family.id}:${activeVariant.id}`}
                         parsedMidi={activeParsedMidi}
                         config={activeVariant.config}
                         currentTime={2.2 + index * 0.95}
@@ -788,7 +790,6 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
                         previewDuration={Math.min(12, activeParsedMidi.duration)}
                         maxDpr={1}
                         fpsLimit={20}
-                        pauseWhenOffscreen
                       />
                       <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between p-4">
                         <span className="text-xs font-medium text-white">
@@ -978,7 +979,8 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
                       onClick={() => handleCreateClick(preset.id)}
                       className="relative aspect-[16/10] bg-[#05060A] cursor-pointer overflow-hidden"
                     >
-                      <VisualizerCanvas
+                      <PresetCardPreview
+                        cacheKey={`custom:${preset.id}:${preset.updatedAt ?? 0}`}
                         parsedMidi={activeParsedMidi}
                         config={preset.config}
                         currentTime={2.0 + index * 1.1}
@@ -988,7 +990,6 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
                         previewDuration={Math.min(12, activeParsedMidi.duration)}
                         maxDpr={1}
                         fpsLimit={20}
-                        pauseWhenOffscreen
                       />
                       <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between p-4">
                         <span className="text-xs font-medium text-white">

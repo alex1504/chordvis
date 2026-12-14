@@ -69,16 +69,26 @@ function isBlackKey(midi: number): boolean {
   return n === 1 || n === 3 || n === 6 || n === 8 || n === 10;
 }
 
+const hexRgbCache = new Map<string, [number, number, number]>();
+
 function hexToRgb(hex: string): [number, number, number] {
-  const clean = hex.replace('#', '');
+  const cached = hexRgbCache.get(hex);
+  if (cached) return cached;
+  const clean = hex.charCodeAt(0) === 35 ? hex.slice(1) : hex.replace('#', '');
+  let rgb: [number, number, number];
   if (clean.length === 3) {
-    const r = parseInt(clean[0] + clean[0], 16);
-    const g = parseInt(clean[1] + clean[1], 16);
-    const b = parseInt(clean[2] + clean[2], 16);
-    return [r, g, b];
+    rgb = [
+      parseInt(clean[0] + clean[0], 16),
+      parseInt(clean[1] + clean[1], 16),
+      parseInt(clean[2] + clean[2], 16),
+    ];
+  } else {
+    const num = parseInt(clean.padEnd(6, '0').slice(0, 6), 16);
+    rgb = [(num >> 16) & 255, (num >> 8) & 255, num & 255];
   }
-  const num = parseInt(clean.padEnd(6, '0').slice(0, 6), 16);
-  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+  if (hexRgbCache.size > 512) hexRgbCache.clear();
+  hexRgbCache.set(hex, rgb);
+  return rgb;
 }
 
 function hslToHex(h: number, s: number, l: number): string {
@@ -98,7 +108,7 @@ function hslToHex(h: number, s: number, l: number): string {
 function lerpColor(hexA: string, hexB: string, t: number): string {
   const [r1, g1, b1] = hexToRgb(hexA);
   const [r2, g2, b2] = hexToRgb(hexB);
-  const clamped = Math.max(0, Math.min(1, t));
+  const clamped = t <= 0 ? 0 : t >= 1 ? 1 : t;
   const r = Math.round(r1 + (r2 - r1) * clamped);
   const g = Math.round(g1 + (g2 - g1) * clamped);
   const b = Math.round(b1 + (b2 - b1) * clamped);
@@ -106,8 +116,9 @@ function lerpColor(hexA: string, hexB: string, t: number): string {
 }
 
 function rgbaFromHex(hex: string, alpha: number): string {
-  const a = Math.max(0, Math.min(1, alpha)).toFixed(3);
-  if (hex.startsWith('rgb')) {
+  const clamped = alpha <= 0 ? 0 : alpha >= 1 ? 1 : alpha;
+  const a = clamped.toFixed(3);
+  if (hex.charCodeAt(0) === 114 && hex.startsWith('rgb')) {
     const match = hex.match(/\d+/g);
     if (match && match.length >= 3) {
       return `rgba(${match[0]},${match[1]},${match[2]},${a})`;
@@ -193,6 +204,12 @@ export class VisualizerEngine {
   private bgGrainCanvas: HTMLCanvasElement | null = null;
   private bgGrainPattern: CanvasPattern | null = null;
   private bgGrainPatternCtx: CanvasRenderingContext2D | null = null;
+  private keyGeoCacheKey = '';
+  private keyGeoCache: { keys: KeyGeometry[]; keyMap: Map<number, KeyGeometry> } | null = null;
+  private kbBaseCanvas: HTMLCanvasElement | null = null;
+  private kbBaseKey = '';
+  private vkbBaseCanvas: HTMLCanvasElement | null = null;
+  private vkbBaseKey = '';
   private lastTime = -999;
   private lastVisualShift: number | null = null;
   private lastHelixTimeSec = 0;
@@ -222,6 +239,11 @@ export class VisualizerEngine {
     this.triggeredNotes.clear();
     this.lastTime = songTime;
     this.lastHelixTimeSec = songTime;
+  }
+
+  /** Returns true while particles, shockwaves, or pressed-key glows are still decaying. */
+  public hasActiveAnimations(): boolean {
+    return this.particles.length > 0 || this.shockwaves.length > 0 || this.keyStates.size > 0;
   }
 
   private getGlowSprite(color: string): HTMLCanvasElement {
@@ -391,33 +413,56 @@ export class VisualizerEngine {
     if (bgMode === 'image' && pkg?.backgroundImageDataUrl) {
       const img = getPackagingBackgroundImage(pkg.backgroundImageDataUrl);
       if (img) {
+        const w = Math.max(1, Math.round(width));
+        const h = Math.max(1, Math.round(height));
         const blurPx = Math.max(0, Math.min(24, pkg.backgroundBlur ?? 6));
         const dim = Math.max(0, Math.min(0.92, pkg.backgroundDim ?? 0.55));
-        const scaleOverscan = blurPx > 0 ? 1 + (blurPx * 2.5) / Math.max(300, Math.min(width, height)) : 1;
-        const imgAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
-        const canvasAspect = width / Math.max(1, height);
-        let drawW = width * scaleOverscan;
-        let drawH = height * scaleOverscan;
-        if (imgAspect > canvasAspect) {
-          drawW = drawH * imgAspect;
-        } else {
-          drawH = drawW / imgAspect;
-        }
-        const drawX = (width - drawW) * 0.5;
-        const drawY = (height - drawH) * 0.5;
+        const imgKey = `img|${w}|${h}|${blurPx.toFixed(1)}|${dim.toFixed(3)}|${pkg.backgroundImageDataUrl.length}|${pkg.backgroundImageDataUrl.slice(0, 48)}|${pkg.backgroundImageDataUrl.slice(-32)}`;
 
-        ctx.save();
-        if (blurPx > 0) {
-          ctx.filter = `blur(${(blurPx * (width / 1920)).toFixed(1)}px)`;
-        }
-        ctx.drawImage(img, drawX, drawY, drawW, drawH);
-        ctx.restore();
+        if (!this.bgCacheCanvas || this.bgCacheKey !== imgKey) {
+          if (!this.bgCacheCanvas) {
+            this.bgCacheCanvas = document.createElement('canvas');
+          }
+          if (this.bgCacheCanvas.width !== w || this.bgCacheCanvas.height !== h) {
+            this.bgCacheCanvas.width = w;
+            this.bgCacheCanvas.height = h;
+          }
+          const bctx = this.bgCacheCanvas.getContext('2d', { alpha: false });
+          if (bctx) {
+            const scaleOverscan =
+              blurPx > 0 ? 1 + (blurPx * 2.5) / Math.max(300, Math.min(w, h)) : 1;
+            const imgAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
+            const canvasAspect = w / Math.max(1, h);
+            let drawW = w * scaleOverscan;
+            let drawH = h * scaleOverscan;
+            if (imgAspect > canvasAspect) {
+              drawW = drawH * imgAspect;
+            } else {
+              drawH = drawW / imgAspect;
+            }
+            const drawX = (w - drawW) * 0.5;
+            const drawY = (h - drawH) * 0.5;
 
-        if (dim > 0.005) {
-          ctx.fillStyle = `rgba(5, 6, 10, ${dim.toFixed(3)})`;
-          ctx.fillRect(0, 0, width, height);
+            bctx.save();
+            bctx.fillStyle = config.backgroundColor || '#08090D';
+            bctx.fillRect(0, 0, w, h);
+            if (blurPx > 0) {
+              bctx.filter = `blur(${(blurPx * (w / 1920)).toFixed(1)}px)`;
+            }
+            bctx.drawImage(img, drawX, drawY, drawW, drawH);
+            bctx.restore();
+
+            if (dim > 0.005) {
+              bctx.fillStyle = `rgba(5, 6, 10, ${dim.toFixed(3)})`;
+              bctx.fillRect(0, 0, w, h);
+            }
+            this.bgCacheKey = imgKey;
+          }
         }
-        return;
+        if (this.bgCacheCanvas && this.bgCacheKey === imgKey) {
+          ctx.drawImage(this.bgCacheCanvas, 0, 0, width, height);
+          return;
+        }
       }
     }
 
@@ -648,6 +693,49 @@ export class VisualizerEngine {
       default:
         return config.primaryColor;
     }
+  }
+
+  private getCachedKeyGeometries(
+    minMidi: number,
+    maxMidi: number
+  ): { keys: KeyGeometry[]; keyMap: Map<number, KeyGeometry> } {
+    const cacheKey = `${minMidi}:${maxMidi}`;
+    if (this.keyGeoCache && this.keyGeoCacheKey === cacheKey) {
+      return this.keyGeoCache;
+    }
+    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+    const keyMap = new Map<number, KeyGeometry>();
+    for (let i = 0; i < keys.length; i++) {
+      keyMap.set(keys[i].midi, keys[i]);
+    }
+    this.keyGeoCacheKey = cacheKey;
+    this.keyGeoCache = { keys, keyMap };
+    return this.keyGeoCache;
+  }
+
+  private getMaxNoteDuration(parsedMidi: ParsedMidi): number {
+    let maxDur = this.maxDurationCache.get(parsedMidi);
+    if (maxDur === undefined) {
+      maxDur = 0;
+      const arr = parsedMidi.notes;
+      for (let j = 0; j < arr.length; j++) {
+        if (arr[j].duration > maxDur) maxDur = arr[j].duration;
+      }
+      this.maxDurationCache.set(parsedMidi, maxDur);
+    }
+    return maxDur;
+  }
+
+  private findFirstCandidateNoteIndex(notesArr: MidiNote[], minStartTime: number): number {
+    if (notesArr.length <= 64) return 0;
+    let lo = 0;
+    let hi = notesArr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (notesArr[mid].time < minStartTime) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   private buildKeyGeometries(minMidi: number, maxMidi: number): KeyGeometry[] {
@@ -945,7 +1033,7 @@ export class VisualizerEngine {
 
     const visualShift = getVisualSemitoneShift(config);
     const { minMidi, maxMidi } = this.resolvePitchWindow(config, visualShift, parsedMidi);
-    const keys = this.buildKeyGeometries(minMidi, maxMidi);
+    const { keys } = this.getCachedKeyGeometries(minMidi, maxMidi);
 
     if (config.layoutMode === 'scroll') {
       const kbWidthRatio = Math.min(0.14, config.keyboardHeightRatio * 0.72);
@@ -1039,9 +1127,7 @@ export class VisualizerEngine {
     const scale = Math.max(0.45, width / 1920);
     const visualShift = getVisualSemitoneShift(config);
     const { minMidi, maxMidi } = this.resolvePitchWindow(config, visualShift, parsedMidi);
-    const keys = this.buildKeyGeometries(minMidi, maxMidi);
-    const keyMap = new Map<number, KeyGeometry>();
-    for (const k of keys) keyMap.set(k.midi, k);
+    const { keys, keyMap } = this.getCachedKeyGeometries(minMidi, maxMidi);
 
     ctx.save();
     ctx.globalCompositeOperation = 'source-over';
@@ -1050,9 +1136,14 @@ export class VisualizerEngine {
 
     this.keyStates.clear();
 
-    // Highlight active notes from the score at songTime
-    for (const note of parsedMidi.notes) {
-      if (songTime >= note.time && songTime <= note.time + note.duration) {
+    // Highlight active notes from the score at songTime using binary search (O(log N + K))
+    const notesArr = parsedMidi.notes;
+    const maxNoteDur = this.getMaxNoteDuration(parsedMidi);
+    const startIdx = this.findFirstCandidateNoteIndex(notesArr, songTime - maxNoteDur - 0.05);
+    for (let i = startIdx; i < notesArr.length; i++) {
+      const note = notesArr[i];
+      if (note.time > songTime) break;
+      if (songTime <= note.time + note.duration) {
         const displayMidi = note.midi + visualShift;
         if (displayMidi < minMidi || displayMidi > maxMidi) continue;
         const isAccompaniment =
@@ -1118,9 +1209,7 @@ export class VisualizerEngine {
     originalMidiOverride?: number
   ): string {
     const { minMidi, maxMidi } = this.resolvePitchWindow(config, 0, null);
-    const keys = this.buildKeyGeometries(minMidi, maxMidi);
-    const keyMap = new Map<number, KeyGeometry>();
-    for (const k of keys) keyMap.set(k.midi, k);
+    const { keyMap } = this.getCachedKeyGeometries(minMidi, maxMidi);
 
     const displayMidi = midi;
     const originalMidi = originalMidiOverride ?? midi;
@@ -1201,9 +1290,7 @@ export class VisualizerEngine {
         };
 
     const { minMidi, maxMidi } = this.resolvePitchWindow(config, 0, loopParsedMidi);
-    const keys = this.buildKeyGeometries(minMidi, maxMidi);
-    const keyMap = new Map<number, KeyGeometry>();
-    for (const k of keys) keyMap.set(k.midi, k);
+    const { keys, keyMap } = this.getCachedKeyGeometries(minMidi, maxMidi);
 
     // 1. Background stage (pure solid by default, or cached TPDF-dithered + micro-grain backdrop)
     this.drawStageBackground(ctx, width, height, config, particlesEnabled, liveTime);
@@ -1310,13 +1397,17 @@ export class VisualizerEngine {
       isActive: boolean;
     }[] = [];
 
-    // Optional loop-station falling playback layer
+    // Optional loop-station falling playback layer (binary-searched for long loops)
     if (loopParsedMidi && isLoopPlaying) {
       const leadTime =
         config.layoutMode === 'scroll'
           ? (width - strikeX) / fallSpeedPx + 0.4
           : strikeY / fallSpeedPx + 0.4;
-      for (const note of loopParsedMidi.notes) {
+      const loopNotes = loopParsedMidi.notes;
+      const maxLoopDur = this.getMaxNoteDuration(loopParsedMidi);
+      const startIdx = this.findFirstCandidateNoteIndex(loopNotes, loopTime - maxLoopDur - 0.2);
+      for (let i = startIdx; i < loopNotes.length; i++) {
+        const note = loopNotes[i];
         const noteEnd = note.time + note.duration;
         if (note.time > loopTime + leadTime) break;
         if (noteEnd < loopTime - 0.15) continue;
@@ -1871,10 +1962,7 @@ export class VisualizerEngine {
     this.lastVisualShift = visualShift;
 
     const { minMidi, maxMidi } = this.resolvePitchWindow(config, visualShift, parsedMidi);
-
-    const keys = this.buildKeyGeometries(minMidi, maxMidi);
-    const keyMap = new Map<number, KeyGeometry>();
-    for (const k of keys) keyMap.set(k.midi, k);
+    const { keys, keyMap } = this.getCachedKeyGeometries(minMidi, maxMidi);
 
     // 1. Background stage (pure solid by default, or cached TPDF-dithered + micro-grain backdrop)
     this.drawStageBackground(ctx, width, height, config, particlesEnabled, songTime);
@@ -1997,28 +2085,11 @@ export class VisualizerEngine {
     }[] = [];
 
     const notesArr = parsedMidi.notes;
-    let maxNoteDur = this.maxDurationCache.get(parsedMidi);
-    if (maxNoteDur === undefined) {
-      maxNoteDur = 0;
-      for (let j = 0; j < notesArr.length; j++) {
-        if (notesArr[j].duration > maxNoteDur) maxNoteDur = notesArr[j].duration;
-      }
-      this.maxDurationCache.set(parsedMidi, maxNoteDur);
-    }
+    const maxNoteDur = this.getMaxNoteDuration(parsedMidi);
 
     // Binary search first note that could still be visible in [songTime - afterTrailTime, songTime + visibleLeadTime]
     const minStartTime = songTime - afterTrailTime - maxNoteDur - 0.05;
-    let startIdx = 0;
-    if (notesArr.length > 64) {
-      let lo = 0;
-      let hi = notesArr.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (notesArr[mid].time < minStartTime) lo = mid + 1;
-        else hi = mid;
-      }
-      startIdx = lo;
-    }
+    const startIdx = this.findFirstCandidateNoteIndex(notesArr, minStartTime);
 
     for (let i = startIdx; i < notesArr.length; i++) {
       const note = notesArr[i];
@@ -2207,16 +2278,14 @@ export class VisualizerEngine {
           const x2 = cx + Math.cos(angle) * Math.min(outerLimit, rTail);
           const y2 = cy + Math.sin(angle) * Math.min(outerLimit, rTail);
           ctx.save();
-          ctx.strokeStyle = isCurrentlyActive ? '#FFFFFF' : color;
-          ctx.lineWidth = Math.max(4 * scale, 8 * scale);
+          const coreW = Math.max(4 * scale, 8 * scale);
           ctx.lineCap = 'round';
-          if (renderConfig.noteGlowIntensity > 0.2) {
-            ctx.shadowColor = color;
-            ctx.shadowBlur = (isCurrentlyActive ? 22 : 10) * scale * renderConfig.noteGlowIntensity;
-          }
           ctx.beginPath();
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
+          this.drawStrokeOuterGlow(ctx, coreW, color, isCurrentlyActive, scale, renderConfig.noteGlowIntensity);
+          ctx.strokeStyle = isCurrentlyActive ? '#FFFFFF' : color;
+          ctx.lineWidth = coreW;
           ctx.stroke();
           ctx.restore();
         }
@@ -2733,16 +2802,20 @@ export class VisualizerEngine {
     ctx.save();
     ctx.globalCompositeOperation = 'source-over';
 
-    // Subtle elevation shadow for floating corner PiP
+    // Subtle elevation halo for floating corner PiP (zero shadowBlur)
     if (position !== 'top-band') {
-      ctx.save();
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
-      ctx.shadowBlur = Math.round(24 * s);
-      ctx.shadowOffsetY = Math.round(8 * s);
+      const p1 = Math.round(10 * s);
+      const p2 = Math.round(5 * s);
+      const oy = Math.round(5 * s);
+      roundRectPath(ctx, boxX - p1, boxY - p1 + oy, boxW + p1 * 2, boxH + p1 * 2, radius + p1 * 0.6);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+      ctx.fill();
+      roundRectPath(ctx, boxX - p2, boxY - p2 + oy * 0.6, boxW + p2 * 2, boxH + p2 * 2, radius + p2 * 0.5);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+      ctx.fill();
       roundRectPath(ctx, boxX, boxY, boxW, boxH, radius);
       ctx.fillStyle = 'rgba(6, 7, 12, 0.9)';
       ctx.fill();
-      ctx.restore();
     }
 
     // Clip frame
@@ -2996,9 +3069,22 @@ export class VisualizerEngine {
     const dxTop = (strikeY - yTop) * slope;
     const dxBot = (strikeY - yBottom) * slope;
     ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(nx + dxTop, yTop);
+    ctx.lineTo(nx + nw + dxTop, yTop);
+    ctx.lineTo(nx + nw + dxBot, yBottom);
+    ctx.lineTo(nx + dxBot, yBottom);
+    ctx.closePath();
+
     if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
+      const g = Math.min(1.6, config.noteGlowIntensity);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = rgbaFromHex(color, (isActive ? 0.24 : 0.12) * Math.min(1.3, g));
+      ctx.lineWidth = (isActive ? 9 : 4.5) * scale * g;
+      ctx.stroke();
+      ctx.restore();
     }
 
     const grad = ctx.createLinearGradient(nx + dxTop, yTop, nx + dxBot, yBottom);
@@ -3011,15 +3097,8 @@ export class VisualizerEngine {
       grad.addColorStop(1, color);
     }
     ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(nx + dxTop, yTop);
-    ctx.lineTo(nx + nw + dxTop, yTop);
-    ctx.lineTo(nx + nw + dxBot, yBottom);
-    ctx.lineTo(nx + dxBot, yBottom);
-    ctx.closePath();
     ctx.fill();
 
-    ctx.shadowBlur = 0;
     ctx.strokeStyle = isActive ? 'rgba(255,255,255,0.82)' : 'rgba(255,255,255,0.22)';
     ctx.lineWidth = Math.max(0.8, 1.1 * scale);
     ctx.stroke();
@@ -3110,17 +3189,23 @@ export class VisualizerEngine {
     const y2 = cy + Math.sin(angle) * rOuter;
 
     ctx.save();
-    if (config.noteGlowIntensity > 0.2) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
-    }
-    ctx.fillStyle = isActive ? '#FFFFFF' : color;
     ctx.beginPath();
     ctx.moveTo(x1 + nx * wIn * 0.5, y1 + ny * wIn * 0.5);
     ctx.lineTo(x2 + nx * wOut * 0.5, y2 + ny * wOut * 0.5);
     ctx.lineTo(x2 - nx * wOut * 0.5, y2 - ny * wOut * 0.5);
     ctx.lineTo(x1 - nx * wIn * 0.5, y1 - ny * wIn * 0.5);
     ctx.closePath();
+    if (config.noteGlowIntensity > 0.15) {
+      const g = Math.min(1.6, config.noteGlowIntensity);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = rgbaFromHex(color, (isActive ? 0.28 : 0.14) * Math.min(1.3, g));
+      ctx.lineWidth = (isActive ? 8.5 : 4.2) * scale * g;
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.fillStyle = isActive ? '#FFFFFF' : color;
     ctx.fill();
     ctx.restore();
   }
@@ -3231,10 +3316,18 @@ export class VisualizerEngine {
     const yBottom = yTop + h;
 
     ctx.save();
-    if (config.noteGlowIntensity > 0.2) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 18 : 8) * scale * config.noteGlowIntensity;
-    }
+    this.drawRectOuterGlow(
+      ctx,
+      x,
+      yTop,
+      w,
+      h,
+      Math.min(config.noteCornerRadius * scale, 4 * scale),
+      color,
+      isActive,
+      scale,
+      config.noteGlowIntensity * 0.85
+    );
 
     const startIdx = Math.floor(yTop / step);
     const endIdx = Math.ceil(yBottom / step);
@@ -3254,6 +3347,74 @@ export class VisualizerEngine {
     ctx.restore();
   }
 
+  private drawRectOuterGlow(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    radius: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    glowIntensity: number,
+    hollow = false
+  ): void {
+    if (glowIntensity <= 0.15) return;
+    const g = Math.min(2.0, glowIntensity);
+    const prevComp = ctx.globalCompositeOperation;
+    ctx.globalCompositeOperation = 'lighter';
+    if (hollow) {
+      ctx.strokeStyle = rgbaFromHex(color, (isActive ? 0.2 : 0.1) * Math.min(1.35, g));
+      ctx.lineWidth = Math.max(2, (isActive ? 9.5 : 5.2) * scale * Math.min(1.4, g));
+      roundRectPath(ctx, x, y, w, h, radius);
+      ctx.stroke();
+
+      ctx.strokeStyle = rgbaFromHex(color, (isActive ? 0.34 : 0.18) * Math.min(1.35, g));
+      ctx.lineWidth = Math.max(1.5, (isActive ? 5.2 : 3.0) * scale * Math.min(1.4, g));
+      roundRectPath(ctx, x, y, w, h, radius);
+      ctx.stroke();
+      ctx.globalCompositeOperation = prevComp;
+      return;
+    }
+
+    const pad1 = (isActive ? 5.5 : 2.8) * scale * Math.min(1.45, g);
+    const pad2 = (isActive ? 2.5 : 1.3) * scale * Math.min(1.45, g);
+    ctx.fillStyle = rgbaFromHex(color, (isActive ? 0.16 : 0.085) * Math.min(1.35, g));
+    roundRectPath(ctx, x - pad1, y - pad1, w + pad1 * 2, h + pad1 * 2, radius + pad1 * 0.65);
+    ctx.fill();
+
+    ctx.fillStyle = rgbaFromHex(color, (isActive ? 0.28 : 0.15) * Math.min(1.35, g));
+    roundRectPath(ctx, x - pad2, y - pad2, w + pad2 * 2, h + pad2 * 2, radius + pad2 * 0.55);
+    ctx.fill();
+    ctx.globalCompositeOperation = prevComp;
+  }
+
+  /**
+   * Zero-blur additive outer glow for an already-built Canvas stroke path.
+   */
+  private drawStrokeOuterGlow(
+    ctx: CanvasRenderingContext2D,
+    baseWidth: number,
+    color: string,
+    isActive: boolean,
+    scale: number,
+    glowIntensity: number
+  ): void {
+    if (glowIntensity <= 0.15) return;
+    const g = Math.min(1.8, glowIntensity);
+    const prevComp = ctx.globalCompositeOperation;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = rgbaFromHex(color, (isActive ? 0.22 : 0.11) * Math.min(1.3, g));
+    ctx.lineWidth = baseWidth + (isActive ? 10 : 5) * scale * Math.min(1.4, g);
+    ctx.stroke();
+
+    ctx.strokeStyle = rgbaFromHex(color, (isActive ? 0.36 : 0.19) * Math.min(1.3, g));
+    ctx.lineWidth = baseWidth + (isActive ? 4.5 : 2.2) * scale * Math.min(1.4, g);
+    ctx.stroke();
+    ctx.globalCompositeOperation = prevComp;
+  }
+
   private drawGlowingNoteBar(
     ctx: CanvasRenderingContext2D,
     x: number,
@@ -3270,12 +3431,10 @@ export class VisualizerEngine {
     const baseRadius = Math.min(config.noteCornerRadius * scale, w * 0.45, h * 0.45);
 
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 24 : 11) * scale * config.noteGlowIntensity;
-    }
 
     if (noteStyle === 'hollow-neon') {
+      this.drawRectOuterGlow(ctx, x, y, w, h, baseRadius, color, isActive, scale, config.noteGlowIntensity, true);
+
       ctx.fillStyle = rgbaFromHex(color, isActive ? 0.24 : 0.08);
       roundRectPath(ctx, x, y, w, h, baseRadius);
       ctx.fill();
@@ -3286,7 +3445,6 @@ export class VisualizerEngine {
       ctx.stroke();
 
       if (isActive && Math.min(w, h) > 6 * scale) {
-        ctx.shadowBlur = 0;
         ctx.strokeStyle = rgbaFromHex(color, 0.85);
         ctx.lineWidth = Math.max(0.8, 1.1 * scale);
         roundRectPath(
@@ -3305,6 +3463,8 @@ export class VisualizerEngine {
 
     if (noteStyle === 'capsule') {
       const capR = Math.min(w * 0.5, h * 0.5);
+      this.drawRectOuterGlow(ctx, x, y, w, h, capR, color, isActive, scale, config.noteGlowIntensity);
+
       const grad = isHorizontal
         ? ctx.createLinearGradient(x, y, x + w, y)
         : ctx.createLinearGradient(x, y, x, y + h);
@@ -3322,7 +3482,6 @@ export class VisualizerEngine {
       ctx.fill();
 
       // Glossy inner liquid highlight ridge
-      ctx.shadowBlur = 0;
       ctx.fillStyle = isActive ? 'rgba(255,255,255,0.62)' : 'rgba(255,255,255,0.28)';
       if (isHorizontal) {
         const inset = Math.min(w * 0.12, capR * 0.5);
@@ -3339,6 +3498,7 @@ export class VisualizerEngine {
     }
 
     if (noteStyle === 'led-bar') {
+      this.drawRectOuterGlow(ctx, x, y, w, h, Math.min(baseRadius, 3 * scale), color, isActive, scale, config.noteGlowIntensity * 0.85);
       const step = Math.max(5 * scale, 8.5 * scale);
       const cellLen = step * 0.72;
       const cellRadius = Math.min(baseRadius, 2.5 * scale);
@@ -3370,6 +3530,8 @@ export class VisualizerEngine {
     }
 
     // Default 'solid-glow'
+    this.drawRectOuterGlow(ctx, x, y, w, h, baseRadius, color, isActive, scale, config.noteGlowIntensity);
+
     const grad = ctx.createLinearGradient(x, y, x + w, y + h);
     if (isActive) {
       grad.addColorStop(0, color);
@@ -3384,7 +3546,6 @@ export class VisualizerEngine {
     roundRectPath(ctx, x, y, w, h, baseRadius);
     ctx.fill();
 
-    ctx.shadowBlur = 0;
     ctx.strokeStyle = isActive ? 'rgba(255,255,255,0.78)' : 'rgba(255,255,255,0.22)';
     ctx.lineWidth = Math.max(0.8, 1.1 * scale);
     ctx.stroke();
@@ -3423,12 +3584,7 @@ export class VisualizerEngine {
       const freq = 34 + (k.midi - 21) * 0.65;
       const segments = 22;
 
-      if (config.noteGlowIntensity > 0.15) {
-        ctx.shadowColor = strColor;
-        ctx.shadowBlur = 14 * scale * intensity * config.noteGlowIntensity;
-      }
-      ctx.strokeStyle = intensity > 0.65 ? '#FFFFFF' : rgbaFromHex(strColor, 0.45 + intensity * 0.55);
-      ctx.lineWidth = Math.max(1.2, (1.6 + intensity * 2.2) * scale);
+      const coreWidth = Math.max(1.2, (1.6 + intensity * 2.2) * scale);
       ctx.beginPath();
       for (let s = 0; s <= segments; s++) {
         const t = s / segments;
@@ -3441,8 +3597,17 @@ export class VisualizerEngine {
         if (s === 0) ctx.moveTo(x + dx, y);
         else ctx.lineTo(x + dx, y);
       }
+      if (config.noteGlowIntensity > 0.15) {
+        const prevComp = ctx.globalCompositeOperation;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.strokeStyle = rgbaFromHex(strColor, 0.24 * intensity * Math.min(1.4, config.noteGlowIntensity));
+        ctx.lineWidth = coreWidth + 5.5 * scale * intensity;
+        ctx.stroke();
+        ctx.globalCompositeOperation = prevComp;
+      }
+      ctx.strokeStyle = intensity > 0.65 ? '#FFFFFF' : rgbaFromHex(strColor, 0.45 + intensity * 0.55);
+      ctx.lineWidth = coreWidth;
       ctx.stroke();
-      ctx.shadowBlur = 0;
     }
     ctx.restore();
   }
@@ -3459,15 +3624,19 @@ export class VisualizerEngine {
     config: VisualizerConfig
   ): void {
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 20 : 9) * scale * config.noteGlowIntensity;
-    }
     const barW = Math.max(3 * scale, nw * 0.42);
     this.drawGlowingNoteBar(ctx, cx - barW * 0.5, yTop, barW, Math.max(6 * scale, yBottom - yTop), color, isActive, scale, config);
 
     // Pluck ring node at leading tip
     const r = Math.max(4 * scale, Math.min(nw * 0.52, 8.5 * scale));
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = rgbaFromHex(color, (isActive ? 0.34 : 0.18) * Math.min(1.4, config.noteGlowIntensity));
+      ctx.beginPath();
+      ctx.arc(cx, yBottom, r * 1.95, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
     ctx.fillStyle = isActive ? '#FFFFFF' : color;
     ctx.beginPath();
     ctx.arc(cx, yBottom, r, 0, Math.PI * 2);
@@ -3490,13 +3659,8 @@ export class VisualizerEngine {
     const h = Math.max(8 * scale, yBottom - yTop);
     const segs = Math.max(3, Math.min(10, Math.round(h / (22 * scale))));
     const frameSeed = Math.floor(timeSec * 22);
+    const coreW = Math.max(1.8, (isActive ? 3.4 : 2.3) * scale);
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 11) * scale * config.noteGlowIntensity;
-    }
-    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
-    ctx.lineWidth = Math.max(1.8, (isActive ? 3.4 : 2.3) * scale);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.beginPath();
@@ -3509,11 +3673,23 @@ export class VisualizerEngine {
       if (i === 0) ctx.moveTo(cx + jitter, py);
       else ctx.lineTo(cx + jitter, py);
     }
+    this.drawStrokeOuterGlow(ctx, coreW, color, isActive, scale, config.noteGlowIntensity);
+    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
+    ctx.lineWidth = coreW;
     ctx.stroke();
 
+    const tipR = (isActive ? 4.2 : 2.8) * scale;
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = rgbaFromHex(color, 0.32);
+      ctx.beginPath();
+      ctx.arc(cx, yBottom, tipR * 2.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
     ctx.fillStyle = '#FFFFFF';
     ctx.beginPath();
-    ctx.arc(cx, yBottom, (isActive ? 4.2 : 2.8) * scale, 0, Math.PI * 2);
+    ctx.arc(cx, yBottom, tipR, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -3744,16 +3920,18 @@ export class VisualizerEngine {
         const x2 = Math.cos(pitchFrac) * rTail;
         const y2 = Math.sin(pitchFrac) * rTail;
 
-        if (config.noteGlowIntensity > 0.15) {
-          ctx.shadowColor = n.color;
-          ctx.shadowBlur = (n.isActive ? 18 : 8) * scale * config.noteGlowIntensity;
-        }
-        ctx.strokeStyle = n.isActive ? '#FFFFFF' : n.color;
-        ctx.lineWidth = Math.max(2.5, (n.isActive ? 6.5 : 4.2) * scale);
+        const coreW = Math.max(2.5, (n.isActive ? 6.5 : 4.2) * scale);
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(x1, y1);
         ctx.lineTo(x2, y2);
+        if (config.noteGlowIntensity > 0.15) {
+          ctx.strokeStyle = rgbaFromHex(n.color, (n.isActive ? 0.28 : 0.15) * Math.min(1.4, config.noteGlowIntensity));
+          ctx.lineWidth = coreW + (n.isActive ? 6.5 : 3.5) * scale;
+          ctx.stroke();
+        }
+        ctx.strokeStyle = n.isActive ? '#FFFFFF' : n.color;
+        ctx.lineWidth = coreW;
         ctx.stroke();
 
         // Mandala diamond node at head
@@ -3762,7 +3940,6 @@ export class VisualizerEngine {
         ctx.beginPath();
         ctx.arc(x1, y1, dotR, 0, Math.PI * 2);
         ctx.fill();
-        ctx.shadowBlur = 0;
       }
 
       ctx.restore();
@@ -3796,10 +3973,7 @@ export class VisualizerEngine {
     ctx.save();
     const h = Math.max(6 * scale, yBottom - yTop);
     const cometW = Math.max(2.5 * scale, nw * 0.44);
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
-    }
+    this.drawRectOuterGlow(ctx, cx - cometW * 0.5, yTop, cometW, h, cometW * 0.5, color, isActive, scale, config.noteGlowIntensity * 0.9);
 
     const grad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
     grad.addColorStop(0, 'rgba(0,0,0,0)');
@@ -3860,8 +4034,11 @@ export class VisualizerEngine {
     }
 
     if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 16 * scale * fade * config.noteGlowIntensity;
+      const sprite = this.getGlowSprite(color);
+      const glowS = (42 + easeOut * maxR * 1.4) * Math.min(1.3, config.noteGlowIntensity);
+      ctx.globalAlpha = fade * 0.42;
+      ctx.drawImage(sprite, cx - glowS * 0.5, burstY - glowS * 0.5, glowS, glowS);
+      ctx.globalAlpha = 1;
     }
 
     const spokes = 14;
@@ -3986,14 +4163,8 @@ export class VisualizerEngine {
     const twist = Math.PI * 1.45;
     const segments = 10;
 
+    const coreW = Math.max(3 * scale, (isActive ? 7.5 : 5) * scale);
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
-    }
-
-    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
-    ctx.lineWidth = Math.max(3 * scale, (isActive ? 7.5 : 5) * scale);
     ctx.lineCap = 'round';
     ctx.beginPath();
     for (let i = 0; i <= segments; i++) {
@@ -4005,6 +4176,9 @@ export class VisualizerEngine {
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
+    this.drawStrokeOuterGlow(ctx, coreW, color, isActive, scale, config.noteGlowIntensity);
+    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
+    ctx.lineWidth = coreW;
     ctx.stroke();
 
     // Glowing head orb spiraling toward the event horizon
@@ -4012,9 +4186,18 @@ export class VisualizerEngine {
     const headTheta = baseAngle + pHead * twist;
     const hx = cx + Math.cos(headTheta) * headR;
     const hy = cy + Math.sin(headTheta) * headR;
+    const orbR = (isActive ? 5.2 : 3.2) * scale;
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = rgbaFromHex(color, 0.34);
+      ctx.beginPath();
+      ctx.arc(hx, hy, orbR * 2.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
     ctx.fillStyle = isActive ? '#FFFFFF' : color;
     ctx.beginPath();
-    ctx.arc(hx, hy, (isActive ? 5.2 : 3.2) * scale, 0, Math.PI * 2);
+    ctx.arc(hx, hy, orbR, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -4051,10 +4234,6 @@ export class VisualizerEngine {
     }
 
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 20 : 10) * scale * config.noteGlowIntensity;
-    }
 
     // Outer translucent silk body
     ctx.beginPath();
@@ -4068,6 +4247,16 @@ export class VisualizerEngine {
       ctx.lineTo(p.x + p.hw, p.y);
     }
     ctx.closePath();
+
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = rgbaFromHex(color, (isActive ? 0.24 : 0.12) * Math.min(1.4, config.noteGlowIntensity));
+      ctx.lineWidth = (isActive ? 8.5 : 4.2) * scale * Math.min(1.4, config.noteGlowIntensity);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     const grad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
     grad.addColorStop(0, rgbaFromHex(color, 0.12));
@@ -4160,8 +4349,11 @@ export class VisualizerEngine {
 
     ctx.save();
     if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 11) * scale * config.noteGlowIntensity;
+      ctx.globalCompositeOperation = 'lighter';
+      const bloomW = beamW * (isActive ? 2.6 : 1.9);
+      ctx.fillStyle = rgbaFromHex(color, (isActive ? 0.22 : 0.11) * Math.min(1.4, config.noteGlowIntensity));
+      ctx.fillRect(cx - bloomW, yTop, bloomW * 2, h);
+      ctx.globalCompositeOperation = 'source-over';
     }
 
     // Outer optical laser halo
@@ -4410,10 +4602,7 @@ export class VisualizerEngine {
   ): void {
     const r = Math.min(config.noteCornerRadius * scale, w * 0.35, h * 0.35);
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 24 : 10) * scale * config.noteGlowIntensity;
-    }
+    this.drawRectOuterGlow(ctx, x, y, w, h, r, color, isActive, scale, config.noteGlowIntensity);
 
     // Jewel-toned translucent stained glass fill
     const grad = ctx.createLinearGradient(x, y, x + w, y + h);
@@ -4617,27 +4806,25 @@ export class VisualizerEngine {
     }
 
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 10) * scale * config.noteGlowIntensity;
-    }
 
-    // 1. Soft wet ink-wash bleed halo around brush body
+    // 1. Soft wet ink-wash bleed halo around brush body (replaces shadowBlur)
+    const bleedSpread = config.noteGlowIntensity > 0.15 ? (isActive ? 1.72 : 1.54) : 1.4;
     ctx.beginPath();
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
-      if (i === 0) ctx.moveTo(p.x - p.hw * 1.45, p.y);
-      else ctx.lineTo(p.x - p.hw * 1.45, p.y);
+      if (i === 0) ctx.moveTo(p.x - p.hw * bleedSpread, p.y);
+      else ctx.lineTo(p.x - p.hw * bleedSpread, p.y);
     }
     for (let i = pts.length - 1; i >= 0; i--) {
       const p = pts[i];
-      ctx.lineTo(p.x + p.hw * 1.45, p.y);
+      ctx.lineTo(p.x + p.hw * bleedSpread, p.y);
     }
     ctx.closePath();
+    const bleedBoost = Math.min(1.35, 0.85 + config.noteGlowIntensity * 0.3);
     const bleedGrad = ctx.createLinearGradient(cx, yTop, cx, yBottom);
     bleedGrad.addColorStop(0, rgbaFromHex(color, 0.02));
-    bleedGrad.addColorStop(0.65, rgbaFromHex(color, isActive ? 0.32 : 0.2));
-    bleedGrad.addColorStop(1, rgbaFromHex(color, isActive ? 0.5 : 0.3));
+    bleedGrad.addColorStop(0.65, rgbaFromHex(color, (isActive ? 0.34 : 0.21) * bleedBoost));
+    bleedGrad.addColorStop(1, rgbaFromHex(color, (isActive ? 0.52 : 0.32) * bleedBoost));
     ctx.fillStyle = bleedGrad;
     ctx.fill();
 
@@ -4847,16 +5034,18 @@ export class VisualizerEngine {
       const pB = this.computeHelixPoint(u, 1, timeSec, width, height);
       const col = state.color.startsWith('#') ? state.color : config.primaryColor;
 
-      // Glowing harmonic bridge pulse
-      if (config.noteGlowIntensity > 0.15) {
-        ctx.shadowColor = col;
-        ctx.shadowBlur = 18 * scale * config.noteGlowIntensity;
-      }
-      ctx.strokeStyle = rgbaFromHex(col, 0.75 * state.intensity);
-      ctx.lineWidth = Math.max(2, 4.5 * state.intensity * scale);
+      // Glowing harmonic bridge pulse (zero shadowBlur)
+      const bridgeW = Math.max(2, 4.5 * state.intensity * scale);
       ctx.beginPath();
       ctx.moveTo(pA.x, pA.y);
       ctx.lineTo(pB.x, pB.y);
+      if (config.noteGlowIntensity > 0.15) {
+        ctx.strokeStyle = rgbaFromHex(col, 0.25 * state.intensity * Math.min(1.4, config.noteGlowIntensity));
+        ctx.lineWidth = bridgeW + 6.5 * scale;
+        ctx.stroke();
+      }
+      ctx.strokeStyle = rgbaFromHex(col, 0.75 * state.intensity);
+      ctx.lineWidth = bridgeW;
       ctx.stroke();
 
       for (const pt of [pA, pB]) {
@@ -4896,11 +5085,13 @@ export class VisualizerEngine {
     const headX = anchor.x + Math.sin(pHead * Math.PI * 1.5 + normPos * 6) * 14 * scale * pHead;
     const tailX = anchor.x + Math.sin(pTail * Math.PI * 1.5 + normPos * 6) * 14 * scale * pTail;
 
+    const coreW = Math.max(2.6 * scale, (isActive ? 6.5 : 4.4) * anchor.depthScale * scale);
     ctx.save();
-    if (config.noteGlowIntensity > 0.15) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 22 : 11) * scale * config.noteGlowIntensity;
-    }
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(tailX, tailY);
+    ctx.quadraticCurveTo((tailX + headX) * 0.5, (tailY + headY) * 0.5, headX, headY);
+    this.drawStrokeOuterGlow(ctx, coreW, color, isActive, scale, config.noteGlowIntensity);
 
     const grad = ctx.createLinearGradient(tailX, tailY, headX, headY);
     grad.addColorStop(0, rgbaFromHex(color, 0.08));
@@ -4908,17 +5099,22 @@ export class VisualizerEngine {
     grad.addColorStop(1, isActive ? '#FFFFFF' : rgbaFromHex(config.glowColor, 0.98));
 
     ctx.strokeStyle = grad;
-    ctx.lineWidth = Math.max(2.6 * scale, (isActive ? 6.5 : 4.4) * anchor.depthScale * scale);
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(tailX, tailY);
-    ctx.quadraticCurveTo((tailX + headX) * 0.5, (tailY + headY) * 0.5, headX, headY);
+    ctx.lineWidth = coreW;
     ctx.stroke();
 
     // Luminous comet orb leading onto the helix strand
+    const orbR = (isActive ? 5.4 : 3.4) * anchor.depthScale * scale;
+    if (config.noteGlowIntensity > 0.15) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = rgbaFromHex(color, 0.34);
+      ctx.beginPath();
+      ctx.arc(headX, headY, orbR * 2.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
     ctx.fillStyle = isActive ? '#FFFFFF' : color;
     ctx.beginPath();
-    ctx.arc(headX, headY, (isActive ? 5.4 : 3.4) * anchor.depthScale * scale, 0, Math.PI * 2);
+    ctx.arc(headX, headY, orbR, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
@@ -5134,16 +5330,14 @@ export class VisualizerEngine {
     scale: number,
     config: VisualizerConfig
   ): void {
+    const coreW = Math.max(3.5 * scale, (isActive ? 7.5 : 5.5) * scale);
     ctx.save();
-    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
-    ctx.lineWidth = Math.max(3.5 * scale, (isActive ? 7.5 : 5.5) * scale);
     ctx.lineCap = 'round';
-    if (config.noteGlowIntensity > 0.2) {
-      ctx.shadowColor = color;
-      ctx.shadowBlur = (isActive ? 20 : 9) * scale * config.noteGlowIntensity;
-    }
     ctx.beginPath();
     ctx.arc(cx, cy, r, startAngle, endAngle);
+    this.drawStrokeOuterGlow(ctx, coreW, color, isActive, scale, config.noteGlowIntensity);
+    ctx.strokeStyle = isActive ? '#FFFFFF' : color;
+    ctx.lineWidth = coreW;
     ctx.stroke();
 
     // Comet head dot
@@ -5284,6 +5478,88 @@ export class VisualizerEngine {
     ctx.restore();
   }
 
+  private ensureStaticVerticalKeyboard(
+    keys: KeyGeometry[],
+    leftKeyboardWidth: number,
+    height: number,
+    scale: number
+  ): HTMLCanvasElement | null {
+    const cw = Math.max(1, Math.ceil(leftKeyboardWidth));
+    const ch = Math.max(1, Math.ceil(height));
+    const firstMidi = keys.length > 0 ? keys[0].midi : 21;
+    const lastMidi = keys.length > 0 ? keys[keys.length - 1].midi : 108;
+    const cacheKey = `${cw}|${ch}|${firstMidi}|${lastMidi}|${scale.toFixed(3)}`;
+    if (this.vkbBaseCanvas && this.vkbBaseKey === cacheKey) {
+      return this.vkbBaseCanvas;
+    }
+    if (!this.vkbBaseCanvas) {
+      this.vkbBaseCanvas = document.createElement('canvas');
+    }
+    this.vkbBaseCanvas.width = cw;
+    this.vkbBaseCanvas.height = ch;
+    const bctx = this.vkbBaseCanvas.getContext('2d', { alpha: false });
+    if (!bctx) return null;
+
+    bctx.fillStyle = '#0B0C11';
+    bctx.fillRect(0, 0, cw, ch);
+
+    const whiteBaseGrad = bctx.createLinearGradient(1 * scale, 0, leftKeyboardWidth - 2 * scale, 0);
+    whiteBaseGrad.addColorStop(0, '#B8BFC9');
+    whiteBaseGrad.addColorStop(0.12, '#E2E6EC');
+    whiteBaseGrad.addColorStop(0.88, '#F4F5F7');
+    whiteBaseGrad.addColorStop(1, '#D4D8DF');
+
+    for (const k of keys) {
+      if (k.isBlack) continue;
+      const ky = (1 - k.x - k.w) * height + 0.8 * scale;
+      const kh = k.w * height - 1.6 * scale;
+      const kx = 1 * scale;
+      const kw = leftKeyboardWidth - 3 * scale;
+      bctx.fillStyle = whiteBaseGrad;
+      roundRectPath(bctx, kx, ky, kw, kh, 3 * scale);
+      bctx.fill();
+
+      if (k.midi % 12 === 0) {
+        const octave = Math.floor(k.midi / 12) - 1;
+        if (octave >= 1 && octave <= 8) {
+          const fontSize = Math.max(7 * scale, Math.min(kh * 0.78, kw * 0.22, 16 * scale));
+          if (fontSize >= 5.5 * scale && kw >= 36 * scale) {
+            bctx.font = `600 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+            bctx.textAlign = 'left';
+            bctx.textBaseline = 'middle';
+            bctx.fillStyle = 'rgba(71, 85, 105, 0.85)';
+            bctx.fillText(`C${octave}`, kx + Math.max(4 * scale, kw * 0.06), ky + kh * 0.5);
+          }
+        }
+      }
+    }
+
+    const blackW = leftKeyboardWidth * 0.62;
+    const blackBaseGrad = bctx.createLinearGradient(1 * scale, 0, 1 * scale + blackW, 0);
+    blackBaseGrad.addColorStop(0, '#11131A');
+    blackBaseGrad.addColorStop(0.85, '#1D202A');
+    blackBaseGrad.addColorStop(1, '#2D3240');
+    bctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    bctx.lineWidth = Math.max(0.8, 1 * scale);
+
+    for (const k of keys) {
+      if (!k.isBlack) continue;
+      const ky = (1 - k.x - k.w) * height;
+      const kh = k.w * height;
+      const kx = 1 * scale;
+      bctx.fillStyle = blackBaseGrad;
+      roundRectPath(bctx, kx, ky, blackW, kh, 2.5 * scale);
+      bctx.fill();
+      bctx.stroke();
+    }
+
+    bctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
+    bctx.fillRect(leftKeyboardWidth - Math.max(2, 3 * scale), 0, Math.max(2, 3 * scale), height);
+
+    this.vkbBaseKey = cacheKey;
+    return this.vkbBaseCanvas;
+  }
+
   private drawVerticalPianoKeyboard(
     ctx: CanvasRenderingContext2D,
     keys: KeyGeometry[],
@@ -5295,72 +5571,79 @@ export class VisualizerEngine {
     ctx.save();
     ctx.globalCompositeOperation = 'source-over';
 
-    ctx.fillStyle = '#0B0C11';
-    ctx.fillRect(0, 0, leftKeyboardWidth, height);
+    const baseCanvas = this.ensureStaticVerticalKeyboard(keys, leftKeyboardWidth, height, scale);
+    if (baseCanvas) {
+      ctx.drawImage(baseCanvas, 0, 0, leftKeyboardWidth, height);
+    } else {
+      ctx.fillStyle = '#0B0C11';
+      ctx.fillRect(0, 0, leftKeyboardWidth, height);
+    }
 
-    // White keys (low at bottom -> high at top)
+    if (this.keyStates.size === 0) {
+      ctx.restore();
+      return;
+    }
+
+    // Only redraw pressed white keys & affected/pressed black keys on top of the cached base
+    let anyWhitePressed = false;
     for (const k of keys) {
       if (k.isBlack) continue;
+      const state = this.keyStates.get(k.midi);
+      if (!state || state.intensity <= 0.05) continue;
+      anyWhitePressed = true;
       const ky = (1 - k.x - k.w) * height + 0.8 * scale;
       const kh = k.w * height - 1.6 * scale;
-      const state = this.keyStates.get(k.midi);
-      const pressed = (state?.intensity ?? 0) > 0.08;
-      const depressOffset = pressed ? 3 * scale * (state?.intensity ?? 0) : 0;
+      const depressOffset = state.intensity > 0.08 ? 3 * scale * state.intensity : 0;
       const kx = 1 * scale + depressOffset;
       const kw = leftKeyboardWidth - 3 * scale - depressOffset;
 
-      if (state && state.intensity > 0.05) {
-        const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
-        const grad = ctx.createLinearGradient(kx, ky, kx + kw, ky);
-        grad.addColorStop(0, '#CBD2DC');
-        grad.addColorStop(0.45, lerpColor('#E8EAEE', activeHex, state.intensity * 0.72));
-        grad.addColorStop(1, activeHex);
-        ctx.fillStyle = grad;
-      } else {
-        const grad = ctx.createLinearGradient(kx, ky, kx + kw, ky);
-        grad.addColorStop(0, '#B8BFC9');
-        grad.addColorStop(0.12, '#E2E6EC');
-        grad.addColorStop(0.88, '#F4F5F7');
-        grad.addColorStop(1, '#D4D8DF');
-        ctx.fillStyle = grad;
-      }
+      ctx.fillStyle = '#0B0C11';
+      ctx.fillRect(0, ky - 0.5 * scale, leftKeyboardWidth - Math.max(2, 3 * scale), kh + scale);
+
+      const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+      const grad = ctx.createLinearGradient(kx, ky, kx + kw, ky);
+      grad.addColorStop(0, '#CBD2DC');
+      grad.addColorStop(0.45, lerpColor('#E8EAEE', activeHex, state.intensity * 0.72));
+      grad.addColorStop(1, activeHex);
+      ctx.fillStyle = grad;
 
       roundRectPath(ctx, kx, ky, kw, kh, 3 * scale);
       ctx.fill();
 
-      // C1-C8 markers on left end of matching white keys
       if (k.midi % 12 === 0) {
         const octave = Math.floor(k.midi / 12) - 1;
         if (octave >= 1 && octave <= 8) {
           const fontSize = Math.max(7 * scale, Math.min(kh * 0.78, kw * 0.22, 16 * scale));
           if (fontSize >= 5.5 * scale && kw >= 36 * scale) {
-            ctx.save();
             ctx.font = `600 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
             ctx.fillStyle =
-              state && state.intensity > 0.18
-                ? 'rgba(15, 23, 42, 0.92)'
-                : 'rgba(71, 85, 105, 0.85)';
+              state.intensity > 0.18 ? 'rgba(15, 23, 42, 0.92)' : 'rgba(71, 85, 105, 0.85)';
             ctx.fillText(`C${octave}`, kx + Math.max(4 * scale, kw * 0.06), ky + kh * 0.5);
-            ctx.restore();
           }
         }
       }
     }
 
-    // Black keys on left 62%
     const blackW = leftKeyboardWidth * 0.62;
+    let blackBaseGrad: CanvasGradient | null = null;
     for (const k of keys) {
       if (!k.isBlack) continue;
+      const state = this.keyStates.get(k.midi);
+      const isPressed = Boolean(state && state.intensity > 0.05);
+      const neighborPressed =
+        anyWhitePressed &&
+        ((this.keyStates.get(k.midi - 1)?.intensity ?? 0) > 0.05 ||
+          (this.keyStates.get(k.midi + 1)?.intensity ?? 0) > 0.05);
+      if (!isPressed && !neighborPressed) continue;
+
       const ky = (1 - k.x - k.w) * height;
       const kh = k.w * height;
-      const state = this.keyStates.get(k.midi);
-      const pressed = (state?.intensity ?? 0) > 0.08;
-      const depressOffset = pressed ? 2 * scale * (state?.intensity ?? 0) : 0;
+      const depressOffset = isPressed && state!.intensity > 0.08 ? 2 * scale * state!.intensity : 0;
       const kx = 1 * scale + depressOffset;
 
-      if (state && state.intensity > 0.05) {
+      if (isPressed && state) {
         const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
         const grad = ctx.createLinearGradient(kx, ky, kx + blackW, ky);
         grad.addColorStop(0, '#1A1C24');
@@ -5368,11 +5651,13 @@ export class VisualizerEngine {
         grad.addColorStop(1, activeHex);
         ctx.fillStyle = grad;
       } else {
-        const grad = ctx.createLinearGradient(kx, ky, kx + blackW, ky);
-        grad.addColorStop(0, '#11131A');
-        grad.addColorStop(0.85, '#1D202A');
-        grad.addColorStop(1, '#2D3240');
-        ctx.fillStyle = grad;
+        if (!blackBaseGrad) {
+          blackBaseGrad = ctx.createLinearGradient(1 * scale, 0, 1 * scale + blackW, 0);
+          blackBaseGrad.addColorStop(0, '#11131A');
+          blackBaseGrad.addColorStop(0.85, '#1D202A');
+          blackBaseGrad.addColorStop(1, '#2D3240');
+        }
+        ctx.fillStyle = blackBaseGrad;
       }
 
       roundRectPath(ctx, kx, ky, blackW, kh, 2.5 * scale);
@@ -5382,9 +5667,10 @@ export class VisualizerEngine {
       ctx.stroke();
     }
 
-    // Crimson felt strip along strikeX
-    ctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
-    ctx.fillRect(leftKeyboardWidth - Math.max(2, 3 * scale), 0, Math.max(2, 3 * scale), height);
+    if (anyWhitePressed) {
+      ctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
+      ctx.fillRect(leftKeyboardWidth - Math.max(2, 3 * scale), 0, Math.max(2, 3 * scale), height);
+    }
     ctx.restore();
   }
 
@@ -5608,7 +5894,9 @@ export class VisualizerEngine {
       sw.radius += (sw.maxRadius - sw.radius) * Math.min(1, dt * 8.5);
       sw.alpha -= dt * 2.1;
       if (sw.alpha <= 0.01) {
-        this.shockwaves.splice(i, 1);
+        const last = this.shockwaves.length - 1;
+        if (i !== last) this.shockwaves[i] = this.shockwaves[last];
+        this.shockwaves.pop();
         continue;
       }
       ctx.strokeStyle = sw.color.startsWith('#')
@@ -5640,7 +5928,9 @@ export class VisualizerEngine {
       const p = this.particles[i];
       p.life += dt;
       if (p.life >= p.maxLife) {
-        this.particles.splice(i, 1);
+        const last = this.particles.length - 1;
+        if (i !== last) this.particles[i] = this.particles[last];
+        this.particles.pop();
         continue;
       }
 
@@ -5777,11 +6067,94 @@ export class VisualizerEngine {
     ctx.restore();
   }
 
+  private ensureStaticPianoKeyboard(
+    keys: KeyGeometry[],
+    width: number,
+    keyboardHeight: number,
+    scale: number
+  ): HTMLCanvasElement | null {
+    const cw = Math.max(1, Math.ceil(width));
+    const ch = Math.max(1, Math.ceil(keyboardHeight));
+    const firstMidi = keys.length > 0 ? keys[0].midi : 21;
+    const lastMidi = keys.length > 0 ? keys[keys.length - 1].midi : 108;
+    const cacheKey = `${cw}|${ch}|${firstMidi}|${lastMidi}|${scale.toFixed(3)}`;
+    if (this.kbBaseCanvas && this.kbBaseKey === cacheKey) {
+      return this.kbBaseCanvas;
+    }
+    if (!this.kbBaseCanvas) {
+      this.kbBaseCanvas = document.createElement('canvas');
+    }
+    this.kbBaseCanvas.width = cw;
+    this.kbBaseCanvas.height = ch;
+    const bctx = this.kbBaseCanvas.getContext('2d', { alpha: false });
+    if (!bctx) return null;
+
+    bctx.fillStyle = '#0B0C11';
+    bctx.fillRect(0, 0, cw, ch);
+
+    const kyBase = 2 * scale;
+    const khBase = keyboardHeight - 3 * scale;
+    const whiteBaseGrad = bctx.createLinearGradient(0, kyBase, 0, kyBase + khBase);
+    whiteBaseGrad.addColorStop(0, '#D4D8DF');
+    whiteBaseGrad.addColorStop(0.12, '#F4F5F7');
+    whiteBaseGrad.addColorStop(0.92, '#E2E6EC');
+    whiteBaseGrad.addColorStop(1, '#B8BFC9');
+
+    for (const k of keys) {
+      if (k.isBlack) continue;
+      const kx = k.x * width + 0.8 * scale;
+      const kw = k.w * width - 1.6 * scale;
+      bctx.fillStyle = whiteBaseGrad;
+      roundRectPath(bctx, kx, kyBase, kw, khBase, 3 * scale);
+      bctx.fill();
+
+      if (k.midi % 12 === 0) {
+        const octave = Math.floor(k.midi / 12) - 1;
+        if (octave >= 1 && octave <= 8) {
+          const fontSize = Math.max(7 * scale, Math.min(kw * 0.56, khBase * 0.17, 18 * scale));
+          if (fontSize >= 5.5 * scale && khBase >= 28 * scale) {
+            bctx.font = `600 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+            bctx.textAlign = 'center';
+            bctx.textBaseline = 'bottom';
+            bctx.fillStyle = 'rgba(71, 85, 105, 0.85)';
+            const labelY = kyBase + khBase - Math.max(4 * scale, khBase * 0.055);
+            bctx.fillText(`C${octave}`, kx + kw * 0.5, labelY);
+          }
+        }
+      }
+    }
+
+    const blackH = keyboardHeight * 0.62;
+    const blackKy = 1 * scale;
+    const blackBaseGrad = bctx.createLinearGradient(0, blackKy, 0, blackKy + blackH);
+    blackBaseGrad.addColorStop(0, '#11131A');
+    blackBaseGrad.addColorStop(0.85, '#1D202A');
+    blackBaseGrad.addColorStop(1, '#2D3240');
+    bctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    bctx.lineWidth = Math.max(0.8, 1 * scale);
+
+    for (const k of keys) {
+      if (!k.isBlack) continue;
+      const kx = k.x * width;
+      const kw = k.w * width;
+      bctx.fillStyle = blackBaseGrad;
+      roundRectPath(bctx, kx, blackKy, kw, blackH, 2.5 * scale);
+      bctx.fill();
+      bctx.stroke();
+    }
+
+    bctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
+    bctx.fillRect(0, 0, width, Math.max(2, 3 * scale));
+
+    this.kbBaseKey = cacheKey;
+    return this.kbBaseCanvas;
+  }
+
   private drawPianoKeyboard(
     ctx: CanvasRenderingContext2D,
     keys: KeyGeometry[],
     width: number,
-    height: number,
+    _height: number,
     keyboardHeight: number,
     strikeY: number,
     scale: number,
@@ -5790,41 +6163,46 @@ export class VisualizerEngine {
     ctx.save();
     ctx.globalCompositeOperation = 'source-over';
 
-    // Keybed top shadow / felt strip
-    ctx.fillStyle = '#0B0C11';
-    ctx.fillRect(0, strikeY, width, keyboardHeight);
+    const baseCanvas = this.ensureStaticPianoKeyboard(keys, width, keyboardHeight, scale);
+    if (baseCanvas) {
+      ctx.drawImage(baseCanvas, 0, strikeY, width, keyboardHeight);
+    } else {
+      ctx.fillStyle = '#0B0C11';
+      ctx.fillRect(0, strikeY, width, keyboardHeight);
+    }
 
-    // Draw white keys first
+    if (this.keyStates.size === 0) {
+      ctx.restore();
+      return;
+    }
+
+    // Only draw pressed white keys on top of the static cached keyboard
+    let anyWhitePressed = false;
     for (const k of keys) {
       if (k.isBlack) continue;
+      const state = this.keyStates.get(k.midi);
+      if (!state || state.intensity <= 0.05) continue;
+      anyWhitePressed = true;
       const kx = k.x * width + 0.8 * scale;
       const kw = k.w * width - 1.6 * scale;
-      const state = this.keyStates.get(k.midi);
-      const pressed = (state?.intensity ?? 0) > 0.08;
-      const depressOffset = pressed ? 3 * scale * (state?.intensity ?? 0) : 0;
+      const depressOffset = state.intensity > 0.08 ? 3 * scale * state.intensity : 0;
       const ky = strikeY + 2 * scale + depressOffset;
       const kh = keyboardHeight - 3 * scale - depressOffset;
 
-      if (state && state.intensity > 0.05) {
-        const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
-        const grad = ctx.createLinearGradient(kx, ky, kx, ky + kh);
-        grad.addColorStop(0, activeHex);
-        grad.addColorStop(0.55, lerpColor('#E8EAEE', activeHex, state.intensity * 0.72));
-        grad.addColorStop(1, '#CBD2DC');
-        ctx.fillStyle = grad;
-      } else {
-        const grad = ctx.createLinearGradient(kx, ky, kx, ky + kh);
-        grad.addColorStop(0, '#D4D8DF');
-        grad.addColorStop(0.12, '#F4F5F7');
-        grad.addColorStop(0.92, '#E2E6EC');
-        grad.addColorStop(1, '#B8BFC9');
-        ctx.fillStyle = grad;
-      }
+      ctx.fillStyle = '#0B0C11';
+      ctx.fillRect(kx - 0.4 * scale, strikeY + Math.max(2, 3 * scale), kw + 0.8 * scale, keyboardHeight - Math.max(2, 3 * scale));
+
+      const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
+      const grad = ctx.createLinearGradient(kx, ky, kx, ky + kh);
+      grad.addColorStop(0, activeHex);
+      grad.addColorStop(0.55, lerpColor('#E8EAEE', activeHex, state.intensity * 0.72));
+      grad.addColorStop(1, '#CBD2DC');
+      ctx.fillStyle = grad;
 
       roundRectPath(ctx, kx, ky, kw, kh, 3 * scale);
       ctx.fill();
 
-      if (state && state.intensity > 0.15) {
+      if (state.intensity > 0.15) {
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         ctx.fillStyle = rgbaFromHex(config.glowColor, state.intensity * 0.35);
@@ -5832,40 +6210,42 @@ export class VisualizerEngine {
         ctx.restore();
       }
 
-      // Draw C1 - C8 label at the bottom of matching white keys only
       if (k.midi % 12 === 0) {
         const octave = Math.floor(k.midi / 12) - 1;
         if (octave >= 1 && octave <= 8) {
           const fontSize = Math.max(7 * scale, Math.min(kw * 0.56, kh * 0.17, 18 * scale));
           if (fontSize >= 5.5 * scale && kh >= 28 * scale) {
-            ctx.save();
             ctx.font = `600 ${fontSize.toFixed(1)}px "Plus Jakarta Sans", system-ui, sans-serif`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'bottom';
             ctx.fillStyle =
-              state && state.intensity > 0.18
-                ? 'rgba(15, 23, 42, 0.92)'
-                : 'rgba(71, 85, 105, 0.85)';
+              state.intensity > 0.18 ? 'rgba(15, 23, 42, 0.92)' : 'rgba(71, 85, 105, 0.85)';
             const labelY = ky + kh - Math.max(4 * scale, kh * 0.055);
             ctx.fillText(`C${octave}`, kx + kw * 0.5, labelY);
-            ctx.restore();
           }
         }
       }
     }
 
-    // Draw black keys on top
+    // Only redraw pressed black keys or black keys overlapping a pressed white key
     const blackH = keyboardHeight * 0.62;
+    let blackBaseGrad: CanvasGradient | null = null;
     for (const k of keys) {
       if (!k.isBlack) continue;
+      const state = this.keyStates.get(k.midi);
+      const isPressed = Boolean(state && state.intensity > 0.05);
+      const neighborPressed =
+        anyWhitePressed &&
+        ((this.keyStates.get(k.midi - 1)?.intensity ?? 0) > 0.05 ||
+          (this.keyStates.get(k.midi + 1)?.intensity ?? 0) > 0.05);
+      if (!isPressed && !neighborPressed) continue;
+
       const kx = k.x * width;
       const kw = k.w * width;
-      const state = this.keyStates.get(k.midi);
-      const pressed = (state?.intensity ?? 0) > 0.08;
-      const depressOffset = pressed ? 2.5 * scale * (state?.intensity ?? 0) : 0;
+      const depressOffset = isPressed && state!.intensity > 0.08 ? 2.5 * scale * state!.intensity : 0;
       const ky = strikeY + 1 * scale + depressOffset;
 
-      if (state && state.intensity > 0.05) {
+      if (isPressed && state) {
         const activeHex = state.color.startsWith('#') ? state.color : config.primaryColor;
         const grad = ctx.createLinearGradient(kx, ky, kx, ky + blackH);
         grad.addColorStop(0, '#1A1C24');
@@ -5873,11 +6253,14 @@ export class VisualizerEngine {
         grad.addColorStop(1, activeHex);
         ctx.fillStyle = grad;
       } else {
-        const grad = ctx.createLinearGradient(kx, ky, kx, ky + blackH);
-        grad.addColorStop(0, '#11131A');
-        grad.addColorStop(0.85, '#1D202A');
-        grad.addColorStop(1, '#2D3240');
-        ctx.fillStyle = grad;
+        if (!blackBaseGrad) {
+          const baseKy = strikeY + 1 * scale;
+          blackBaseGrad = ctx.createLinearGradient(0, baseKy, 0, baseKy + blackH);
+          blackBaseGrad.addColorStop(0, '#11131A');
+          blackBaseGrad.addColorStop(0.85, '#1D202A');
+          blackBaseGrad.addColorStop(1, '#2D3240');
+        }
+        ctx.fillStyle = blackBaseGrad;
       }
 
       roundRectPath(ctx, kx, ky, kw, blackH, 2.5 * scale);
@@ -5888,9 +6271,10 @@ export class VisualizerEngine {
       ctx.stroke();
     }
 
-    // Top crimson/velvet felt rail line (authentic grand piano detail)
-    ctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
-    ctx.fillRect(0, strikeY, width, Math.max(2, 3 * scale));
+    if (anyWhitePressed) {
+      ctx.fillStyle = 'rgba(130, 30, 42, 0.72)';
+      ctx.fillRect(0, strikeY, width, Math.max(2, 3 * scale));
+    }
 
     ctx.restore();
   }

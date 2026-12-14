@@ -14,17 +14,31 @@ function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
+const reverbImpulsePcmCache = new Map<string, [Float32Array, Float32Array]>();
+
 function createReverbImpulse(ctx: BaseAudioContext, seconds = 1.8, decay = 2.6): AudioBuffer {
   const rate = ctx.sampleRate;
   const length = Math.floor(rate * seconds);
-  const impulse = ctx.createBuffer(2, length, rate);
-  for (let ch = 0; ch < 2; ch++) {
-    const data = impulse.getChannelData(ch);
+  const key = `${rate}|${length}|${decay.toFixed(2)}`;
+  let cached = reverbImpulsePcmCache.get(key);
+  if (!cached) {
+    const left = new Float32Array(length);
+    const right = new Float32Array(length);
     for (let i = 0; i < length; i++) {
-      const t = i / length;
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, decay);
+      const env = Math.pow(1 - i / length, decay);
+      left[i] = (Math.random() * 2 - 1) * env;
+      right[i] = (Math.random() * 2 - 1) * env;
     }
+    if (reverbImpulsePcmCache.size >= 8) {
+      const oldest = reverbImpulsePcmCache.keys().next().value;
+      if (oldest !== undefined) reverbImpulsePcmCache.delete(oldest);
+    }
+    cached = [left, right];
+    reverbImpulsePcmCache.set(key, cached);
   }
+  const impulse = ctx.createBuffer(2, length, rate);
+  impulse.getChannelData(0).set(cached[0]);
+  impulse.getChannelData(1).set(cached[1]);
   return impulse;
 }
 
@@ -725,6 +739,8 @@ export class MidiAudioEngine {
   private nextNoteIndex = 0;
   private lastTickPerf = 0;
   private timerId: number | null = null;
+  private scheduledVoiceEnds: number[] = [];
+  private static readonly MAX_POLYPHONY = 56;
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -810,6 +826,7 @@ export class MidiAudioEngine {
       else hi = mid;
     }
     this.nextNoteIndex = lo;
+    this.scheduledVoiceEnds.length = 0;
     this.lastTickPerf = performance.now();
   }
 
@@ -868,6 +885,7 @@ export class MidiAudioEngine {
 
   public stop(): void {
     this.isPlaying = false;
+    this.scheduledVoiceEnds.length = 0;
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
@@ -890,6 +908,16 @@ export class MidiAudioEngine {
     const lookaheadSong = 0.14 * this.speed;
     const audioNow = this.ctx.currentTime;
 
+    // Prune completed voices so we can enforce a smooth real-time polyphony ceiling
+    const ends = this.scheduledVoiceEnds;
+    let writeIdx = 0;
+    for (let i = 0; i < ends.length; i++) {
+      if (ends[i] > audioNow) {
+        ends[writeIdx++] = ends[i];
+      }
+    }
+    ends.length = writeIdx;
+
     while (this.nextNoteIndex < this.notes.length) {
       const note = this.notes[this.nextNoteIndex];
       if (note.time > approxSongTime + lookaheadSong) break;
@@ -898,10 +926,18 @@ export class MidiAudioEngine {
       const scheduleAt = Math.max(audioNow, audioNow + deltaSong / this.speed);
 
       if (deltaSong >= -0.05 && (this.handFilter === 'both' || note.hand === this.handFilter)) {
-        const sustainedDur =
+        const overCap = ends.length >= MidiAudioEngine.MAX_POLYPHONY;
+        // When polyphony ceiling is saturated, drop very soft background grace notes and tighten tail length
+        if (overCap && note.velocity < 0.32) {
+          this.nextNoteIndex++;
+          continue;
+        }
+        const rawSustainedDur =
           this.sustainEvents.length > 0
             ? resolveSustainedDuration(note.time, note.duration, this.sustainEvents)
             : note.duration;
+        const maxDur = overCap ? 0.55 : 4.5;
+        const sustainedDur = Math.min(rawSustainedDur, maxDur);
         const effectiveNote =
           sustainedDur !== note.duration ? { ...note, duration: sustainedDur } : note;
         scheduleInstrumentNote(
@@ -913,6 +949,7 @@ export class MidiAudioEngine {
           scheduleAt,
           this.speed
         );
+        ends.push(scheduleAt + sustainedDur / this.speed + 0.45);
       }
       this.nextNoteIndex++;
     }

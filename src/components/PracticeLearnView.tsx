@@ -599,6 +599,13 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     []
   );
 
+  const wakeLoopRef = useRef<(() => void) | null>(null);
+  const needsRenderRef = useRef<boolean>(true);
+  const requestPracticeRender = useCallback(() => {
+    needsRenderRef.current = true;
+    wakeLoopRef.current?.();
+  }, []);
+
   // Jump/reset practice timeline to specific time
   const resetPracticeToTime = useCallback(
     (targetTime: number, keepPlaying = false) => {
@@ -609,6 +616,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       matchedInCurrentStepRef.current.clear();
       scoredFlowStepIdsRef.current.clear();
       userHeldCorrectMapRef.current.clear();
+      requestPracticeRender();
 
       // Find first step at or after targetTime
       const steps = stepsRef.current;
@@ -803,6 +811,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       }
 
       const isSheetMode = mode === 'sheet';
+      requestPracticeRender();
       const effectiveMode = isSheetMode ? teachingSubModeRef.current : mode;
       const steps = stepsRef.current;
       const stepIdx = nextStepIndexRef.current;
@@ -971,8 +980,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           en: `Off timing or pitch: ${midiToNoteName(midi)}`,
         });
       }
+      requestPracticeRender();
     },
-    [recordBarMistake, syncAccompanimentPlayback, syncHeldReactSnapshot]
+    [recordBarMistake, requestPracticeRender, syncAccompanimentPlayback, syncHeldReactSnapshot]
   );
 
   const handleUserNoteOff = useCallback(
@@ -981,8 +991,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       liveAudioRef.current?.noteOff(midi);
       userHeldCorrectMapRef.current.delete(midi);
       syncHeldReactSnapshot();
+      requestPracticeRender();
     },
-    [syncHeldReactSnapshot]
+    [requestPracticeRender, syncHeldReactSnapshot]
   );
 
   // Init Audio & WebMIDI
@@ -1068,6 +1079,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
+        requestPracticeRender();
       }
     };
     syncCanvasSize();
@@ -1176,9 +1188,26 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     }
   }, []);
 
-  // Main Animation & Practice Simulation RAF
+  // Wake demand-driven practice render loop whenever visual or playback state changes
+  useEffect(() => {
+    requestPracticeRender();
+  }, [
+    isPlaying,
+    isWaitingForKey,
+    practiceMode,
+    teachingConfig.subMode,
+    config,
+    activeParsedMidi,
+    handMode,
+    songTime,
+    locale,
+    requestPracticeRender,
+  ]);
+
+  // Main Animation & Practice Simulation RAF (sleeps at 0% CPU when paused/idle or in drill modes)
   useEffect(() => {
     let rafId = 0;
+    let disposed = false;
     let lastPerf = performance.now();
     let lastUiTimeSyncPerf = 0;
     let lastSyncedWaitingIdx = -2;
@@ -1194,8 +1223,31 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       setWaitingDisplayMidis(step ? step.targetDisplayMidis : []);
     };
 
-    const tick = (now: number) => {
+    const shouldKeepRunning = (): boolean => {
+      if (disposed) return false;
+      const mode = practiceModeRef.current;
+      if (mode === 'intervals' || mode === 'sight-reading') return false;
+      if (isPlayingRef.current && !isWaitingRef.current) return true;
+      if (needsRenderRef.current) return true;
+      if (mode !== 'sheet') {
+        if (userHeldCorrectMapRef.current.size > 0) return true;
+        if (engineRef.current?.hasActiveAnimations()) return true;
+      }
+      return false;
+    };
+
+    const scheduleNextFrame = () => {
+      if (rafId !== 0 || disposed) return;
+      if (!shouldKeepRunning()) return;
+      lastPerf = performance.now();
       rafId = requestAnimationFrame(tick);
+    };
+
+    wakeLoopRef.current = scheduleNextFrame;
+
+    const tick = (now: number) => {
+      rafId = 0;
+      if (disposed) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - lastPerf) / 1000));
       lastPerf = now;
 
@@ -1203,6 +1255,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       const waiting = isWaitingRef.current;
       const mode = practiceModeRef.current;
       if (mode === 'intervals' || mode === 'sight-reading') {
+        needsRenderRef.current = false;
         return;
       }
       const effectiveMode = mode === 'sheet' ? teachingSubModeRef.current : mode;
@@ -1372,13 +1425,22 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             isSeek,
             overlay
           );
+          needsRenderRef.current = false;
         }
+      } else {
+        needsRenderRef.current = false;
+      }
+
+      if (shouldKeepRunning()) {
+        rafId = requestAnimationFrame(tick);
       }
     };
 
-    rafId = requestAnimationFrame(tick);
+    scheduleNextFrame();
     return () => {
-      cancelAnimationFrame(rafId);
+      disposed = true;
+      wakeLoopRef.current = null;
+      if (rafId) cancelAnimationFrame(rafId);
     };
   }, [syncAccompanimentPlayback]);
 

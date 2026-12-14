@@ -1,4 +1,4 @@
-import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { ArrayBufferTarget, FileSystemWritableFileStreamTarget, Muxer } from 'mp4-muxer';
 import {
   ExportAspectRatio,
   ExportClipRange,
@@ -239,10 +239,14 @@ async function isAacSupported(sampleRate: number): Promise<boolean> {
   }
 }
 
-async function seekVideoFrame(video: HTMLVideoElement, targetSec: number): Promise<void> {
+async function seekVideoFrame(
+  video: HTMLVideoElement,
+  targetSec: number,
+  toleranceSec = 0.008
+): Promise<void> {
   if (!Number.isFinite(video.duration) || video.duration <= 0) return;
   const clamped = Math.max(0, Math.min(Math.max(0, video.duration - 0.015), targetSec));
-  if (Math.abs(video.currentTime - clamped) < 0.008 && video.readyState >= 2) {
+  if (Math.abs(video.currentTime - clamped) <= toleranceSec && video.readyState >= 2) {
     return;
   }
   await new Promise<void>((resolve) => {
@@ -327,10 +331,27 @@ export async function probeExportCapabilities(
 }
 
 export interface ExportResult {
-  blob: Blob;
+  blob: Blob | null;
   filename: string;
   mimeType: string;
   usedFallback: boolean;
+  savedDirectlyToDisk?: boolean;
+}
+
+export function buildExportFilename(
+  projectName: string,
+  parsedMidiName: string,
+  resolution: ExportResolution,
+  fps: ExportFps,
+  aspectRatio: ExportAspectRatio = '16:9',
+  hasClip = false
+): string {
+  const safeBaseName = (projectName || parsedMidiName || 'midi-visual')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .trim();
+  const ratioSuffix = aspectRatio === '16:9' ? '' : `_${aspectRatio.replace(':', 'x')}`;
+  const clipSuffix = hasClip ? '_clip' : '';
+  return `${safeBaseName}_${resolution}${ratioSuffix}${clipSuffix}_${fps}fps.mp4`;
 }
 
 export async function exportMidiToMp4(options: {
@@ -347,6 +368,8 @@ export async function exportMidiToMp4(options: {
   customAudioBytes?: Uint8Array;
   customAudioOffsetSec?: number;
   pipVideo?: HTMLVideoElement | null;
+  writableStream?: FileSystemWritableFileStream | null;
+  suggestedFilename?: string;
   signal: AbortSignal;
   onProgress: (p: ExportProgress) => void;
 }): Promise<ExportResult> {
@@ -364,6 +387,8 @@ export async function exportMidiToMp4(options: {
     customAudioBytes,
     customAudioOffsetSec = 0,
     pipVideo = null,
+    writableStream = null,
+    suggestedFilename,
     signal,
     onProgress,
   } = options;
@@ -397,6 +422,14 @@ export async function exportMidiToMp4(options: {
     .trim();
   const ratioSuffix = aspectRatio === '16:9' ? '' : `_${aspectRatio.replace(':', 'x')}`;
   const clipSuffix = hasClip ? '_clip' : '';
+  const defaultFilename = buildExportFilename(
+    projectName,
+    parsedMidi.name,
+    resolution,
+    fps,
+    aspectRatio,
+    hasClip
+  );
 
   onProgress({
     phase: 'preparing',
@@ -474,13 +507,18 @@ export async function exportMidiToMp4(options: {
       if (signal.aborted) throw new DOMException('Export aborted', 'AbortError');
     }
 
-    // Avoid doubling gigabyte-scale buffers in RAM during finalize() for very long/high-bitrate videos
+    // When streaming directly to disk, disable in-memory fastStart so RAM stays flat (~32MB) even for 4K60 exports
     const estVideoBytes = (effectiveBitrate / 8) * totalDuration;
-    const useFastStart = estVideoBytes < 180 * 1024 * 1024;
+    const isDiskStreaming = Boolean(writableStream);
+    const useFastStart = !isDiskStreaming && estVideoBytes < 180 * 1024 * 1024;
 
-    const target = new ArrayBufferTarget();
-    const muxer = new Muxer({
-      target,
+    const arrayTarget = isDiskStreaming ? null : new ArrayBufferTarget();
+    const muxerTarget = isDiskStreaming
+      ? new FileSystemWritableFileStreamTarget(writableStream!, { chunkSize: 8 * 1024 * 1024 })
+      : arrayTarget!;
+
+    const muxer = new Muxer<ArrayBufferTarget | FileSystemWritableFileStreamTarget>({
+      target: muxerTarget,
       video: {
         codec: 'avc',
         width: spec.width,
@@ -640,7 +678,7 @@ export async function exportMidiToMp4(options: {
 
         const songTime = clipStartSec - leadInSeconds + frameIdx * frameDurationSec;
         if (shouldSyncPipVideo && pipVideo) {
-          await seekVideoFrame(pipVideo, songTime + pipOffsetSec);
+          await seekVideoFrame(pipVideo, songTime + pipOffsetSec, Math.max(0.008, 0.45 / fps));
         }
         engine.renderFrame(
           ctx,
@@ -702,16 +740,46 @@ export async function exportMidiToMp4(options: {
       });
 
       await flushEncoderSafely(videoEncoder, signal, () => encoderError, 30_000);
+    } catch (err) {
+      if (writableStream) {
+        await writableStream.abort().catch(() => writableStream.close().catch(() => {}));
+      }
+      throw err;
     } finally {
       if (videoEncoder.state !== 'closed') {
         videoEncoder.close();
       }
     }
 
-    if (encoderError) throw encoderError;
+    if (encoderError) {
+      if (writableStream) {
+        await writableStream.abort().catch(() => writableStream.close().catch(() => {}));
+      }
+      throw encoderError;
+    }
 
     muxer.finalize();
-    const blob = new Blob([target.buffer], { type: 'video/mp4' });
+
+    if (isDiskStreaming && writableStream) {
+      await writableStream.close();
+      onProgress({
+        phase: 'done',
+        progress: 1,
+        currentFrame: totalFrames,
+        totalFrames,
+        etaSeconds: 0,
+        statusText: tl('MP4 已流式写入本地文件', 'MP4 streamed directly to disk'),
+      });
+      return {
+        blob: null,
+        filename: suggestedFilename || defaultFilename,
+        mimeType: 'video/mp4',
+        usedFallback: false,
+        savedDirectlyToDisk: true,
+      };
+    }
+
+    const blob = new Blob([arrayTarget!.buffer], { type: 'video/mp4' });
 
     onProgress({
       phase: 'done',
@@ -724,14 +792,14 @@ export async function exportMidiToMp4(options: {
 
     return {
       blob,
-      filename: `${safeBaseName}_${resolution}${ratioSuffix}${clipSuffix}_${fps}fps.mp4`,
+      filename: suggestedFilename || defaultFilename,
       mimeType: 'video/mp4',
       usedFallback: false,
     };
   }
 
   // Fallback path via MediaRecorder when WebCodecs H.264 is unavailable
-  return await exportViaMediaRecorderFallback({
+  const fallbackRes = await exportViaMediaRecorderFallback({
     safeBaseName,
     ratioSuffix,
     clipSuffix,
@@ -755,6 +823,21 @@ export async function exportMidiToMp4(options: {
     signal,
     onProgress,
   });
+
+  if (writableStream && fallbackRes.blob) {
+    try {
+      await writableStream.write(fallbackRes.blob);
+      await writableStream.close();
+      return {
+        ...fallbackRes,
+        filename: suggestedFilename || fallbackRes.filename,
+        savedDirectlyToDisk: true,
+      };
+    } catch {
+      await writableStream.abort().catch(() => {});
+    }
+  }
+  return fallbackRes;
 }
 
 async function exportViaMediaRecorderFallback(params: {
