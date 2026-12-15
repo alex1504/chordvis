@@ -65,8 +65,69 @@ interface KeyState {
 }
 
 function isBlackKey(midi: number): boolean {
-  const n = midi % 12;
+  const n = ((midi % 12) + 12) % 12;
   return n === 1 || n === 3 || n === 6 || n === 8 || n === 10;
+}
+
+export function resolveKeyboardMidiRange(
+  config: Pick<VisualizerConfig, 'keyRangeMode' | 'customKeyCount' | 'customKeyStartMidi'>,
+  visualShift = 0,
+  parsedMidi?: ParsedMidi | null
+): { minMidi: number; maxMidi: number } {
+  let minMidi = 21;
+  let maxMidi = 108;
+  switch (config.keyRangeMode) {
+    case 'keys76':
+      minMidi = 28; // E1
+      maxMidi = 103; // G7
+      break;
+    case 'keys61':
+      minMidi = 36; // C2
+      maxMidi = 96; // C7
+      break;
+    case 'keys49':
+      minMidi = 36; // C2
+      maxMidi = 84; // C6
+      break;
+    case 'keys37':
+      minMidi = 48; // C3
+      maxMidi = 84; // C6
+      break;
+    case 'keys25':
+      minMidi = 48; // C3
+      maxMidi = 72; // C5
+      break;
+    case 'custom': {
+      const count = Math.max(12, Math.min(88, Math.round(config.customKeyCount ?? 61)));
+      const maxValidStart = 108 - count + 1;
+      minMidi = Math.max(21, Math.min(maxValidStart, Math.round(config.customKeyStartMidi ?? 36)));
+      maxMidi = Math.min(108, minMidi + count - 1);
+      break;
+    }
+    case 'auto': {
+      if (parsedMidi && parsedMidi.notes.length > 0) {
+        minMidi = Math.max(21, parsedMidi.minNote + visualShift - 5);
+        maxMidi = Math.min(108, parsedMidi.maxNote + visualShift + 5);
+        if (maxMidi - minMidi < 28) {
+          const center = Math.round((minMidi + maxMidi) / 2);
+          minMidi = Math.max(21, center - 16);
+          maxMidi = Math.min(108, center + 16);
+        }
+        while (minMidi > 21 && isBlackKey(minMidi)) minMidi--;
+        while (maxMidi < 108 && isBlackKey(maxMidi)) maxMidi++;
+      } else {
+        minMidi = 36;
+        maxMidi = 96;
+      }
+      break;
+    }
+    case 'full88':
+    default:
+      minMidi = 21;
+      maxMidi = 108;
+      break;
+  }
+  return { minMidi, maxMidi };
 }
 
 const hexRgbCache = new Map<string, [number, number, number]>();
@@ -762,7 +823,7 @@ export class VisualizerEngine {
         });
         whiteIndex++;
       } else {
-        const x = whiteIndex * whiteW - blackW * 0.5;
+        const x = Math.max(0, Math.min(1 - blackW, whiteIndex * whiteW - blackW * 0.5));
         keys.push({
           midi: m,
           isBlack: true,
@@ -780,26 +841,7 @@ export class VisualizerEngine {
     visualShift: number,
     parsedMidi?: ParsedMidi | null
   ): { minMidi: number; maxMidi: number } {
-    let minMidi = 21;
-    let maxMidi = 108;
-    if (config.keyRangeMode === 'keys76') {
-      minMidi = 28;
-      maxMidi = 103;
-    } else if (config.keyRangeMode === 'keys61') {
-      minMidi = 36;
-      maxMidi = 96;
-    } else if (config.keyRangeMode === 'auto' && parsedMidi) {
-      minMidi = Math.max(21, parsedMidi.minNote + visualShift - 5);
-      maxMidi = Math.min(108, parsedMidi.maxNote + visualShift + 5);
-      if (maxMidi - minMidi < 28) {
-        const center = Math.round((minMidi + maxMidi) / 2);
-        minMidi = Math.max(21, center - 16);
-        maxMidi = Math.min(108, center + 16);
-      }
-      while (minMidi > 21 && isBlackKey(minMidi)) minMidi--;
-      while (maxMidi < 108 && isBlackKey(maxMidi)) maxMidi++;
-    }
-    return { minMidi, maxMidi };
+    return resolveKeyboardMidiRange(config, visualShift, parsedMidi);
   }
 
   private getLayoutGeometry(

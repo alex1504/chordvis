@@ -82,6 +82,7 @@ import {
   VisualizerPreset,
 } from '../types/visualizer';
 import { InstrumentSelector } from './InstrumentSelector';
+import { KeyboardRangeHeightControl } from './KeyboardRangeHeightControl';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 import { StageTeachingToolbar, TeachingWidgetHandles } from './TeachingWidgetHandles';
 import { TopNavHeader } from './TopNavHeader';
@@ -1487,6 +1488,8 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       return {
         ...structuredClone(p.config),
         keyRangeMode: prev.keyRangeMode,
+        customKeyCount: prev.customKeyCount,
+        customKeyStartMidi: prev.customKeyStartMidi,
         keyboardHeightRatio: prev.keyboardHeightRatio,
         showKeyLabels: prev.showKeyLabels,
         keyLabelMode: prev.keyLabelMode,
@@ -3008,73 +3011,12 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                   )}
                 </div>
 
-                {/* Key Range */}
-                <div>
-                  <span className="block text-xs font-medium text-zinc-300 mb-2">
-                    {L('钢琴键数', 'Piano Key Range')}
-                  </span>
-                  <div className="grid grid-cols-3 gap-2">
-                    {(
-                      [
-                        { id: 'full88', cn: '88 键', en: '88 Keys' },
-                        { id: 'keys76', cn: '76 键', en: '76 Keys' },
-                        { id: 'keys61', cn: '61 键', en: '61 Keys' },
-                      ] as { id: KeyRangeMode; cn: string; en: string }[]
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setConfig((prev) => ({ ...prev, keyRangeMode: opt.id }))}
-                        className={`py-2 rounded-lg border text-xs font-medium transition-colors ${
-                          config.keyRangeMode === opt.id
-                            ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
-                            : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:border-white/20'
-                        }`}
-                      >
-                        {L(opt.cn, opt.en)}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Keyboard Height */}
-                <div>
-                  <div className="flex items-center justify-between text-xs mb-1.5">
-                    <span className="text-zinc-300 font-medium">
-                      {L('底部钢琴高度', 'Keyboard Height')}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[#F2B705]">
-                        {Math.round(config.keyboardHeightRatio * 100)}%
-                      </span>
-                      {Math.abs(config.keyboardHeightRatio - 0.19) > 0.005 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setConfig((prev) => ({ ...prev, keyboardHeightRatio: 0.19 }))
-                          }
-                          className="text-[11px] text-zinc-400 hover:text-white underline"
-                        >
-                          {L('默认', 'Reset')}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.08}
-                    max={0.38}
-                    step={0.01}
-                    value={config.keyboardHeightRatio}
-                    onChange={(e) =>
-                      setConfig((prev) => ({
-                        ...prev,
-                        keyboardHeightRatio: parseFloat(e.target.value),
-                      }))
-                    }
-                    className="studio-slider w-full"
-                  />
-                </div>
+                {/* Key Count, Custom Range & Keyboard Height */}
+                <KeyboardRangeHeightControl
+                  config={config}
+                  onChange={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+                  compact
+                />
 
                 {/* Live Webcam Hand PiP */}
                 <div className="pt-3 border-t border-white/[0.08] space-y-2.5">

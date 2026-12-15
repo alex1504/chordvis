@@ -2668,14 +2668,22 @@ const KEY_RANGE_NAMES: Record<VisualizerPreset['config']['keyRangeMode'], string
   full88: '88键',
   keys76: '76键',
   keys61: '61键',
+  keys49: '49键',
+  keys37: '37键',
+  keys25: '25键',
   auto: '智能音域',
+  custom: '自定义键数',
 };
 
 export function buildPresetStyleLabel(config: VisualizerPreset['config']): string {
   const shift = getVisualSemitoneShift(config);
   const shiftText = shift !== 0 ? ` · 指法${shift > 0 ? `+${shift}` : shift}` : '';
   const shapeText = config.particleShape ? ` · ${PARTICLE_SHAPE_NAMES[config.particleShape]}` : '';
-  return `${LAYOUT_NAMES[config.layoutMode]} · ${COLOR_MODE_NAMES[config.colorMode]}${shapeText} · ${KEY_RANGE_NAMES[config.keyRangeMode]}${shiftText}`;
+  const rangeText =
+    config.keyRangeMode === 'custom'
+      ? `自定义${Math.max(12, Math.min(88, Math.round(config.customKeyCount ?? 61)))}键`
+      : KEY_RANGE_NAMES[config.keyRangeMode];
+  return `${LAYOUT_NAMES[config.layoutMode]} · ${COLOR_MODE_NAMES[config.colorMode]}${shapeText} · ${rangeText}${shiftText}`;
 }
 
 export const KEY_SIGNATURE_OPTIONS: { value: number; label: string; shortLabel: string }[] = [
@@ -2820,9 +2828,18 @@ export function parseImportedPresetJson(
     'helix',
   ];
   const validColors = ['dual-hand', 'pitch-spectrum', 'monochrome-glow', 'velocity-heat'];
-  const validRanges = ['full88', 'keys76', 'keys61', 'auto'];
+  const validRanges = ['full88', 'keys76', 'keys61', 'keys49', 'keys37', 'keys25', 'auto', 'custom'];
   const validShapes: ParticleShape[] = ['glow', 'star', 'shard', 'petal', 'ring'];
   const validNoteStyles: NoteStyle[] = ['solid-glow', 'hollow-neon', 'capsule', 'led-bar'];
+
+  const sanitizedCustomKeyCount =
+    typeof incoming.customKeyCount === 'number' && Number.isFinite(incoming.customKeyCount)
+      ? Math.max(12, Math.min(88, Math.round(incoming.customKeyCount)))
+      : undefined;
+  const sanitizedCustomKeyStartMidi =
+    typeof incoming.customKeyStartMidi === 'number' && Number.isFinite(incoming.customKeyStartMidi)
+      ? Math.max(21, Math.min(96, Math.round(incoming.customKeyStartMidi)))
+      : undefined;
 
   const mergedConfig: VisualizerPreset['config'] = {
     ...baseConfig,
@@ -2836,6 +2853,12 @@ export function parseImportedPresetJson(
     keyRangeMode: validRanges.includes(String(incoming.keyRangeMode))
       ? (incoming.keyRangeMode as VisualizerPreset['config']['keyRangeMode'])
       : 'full88',
+    customKeyCount: sanitizedCustomKeyCount,
+    customKeyStartMidi: sanitizedCustomKeyStartMidi,
+    keyboardHeightRatio:
+      typeof incoming.keyboardHeightRatio === 'number' && Number.isFinite(incoming.keyboardHeightRatio)
+        ? Math.max(0.08, Math.min(0.38, incoming.keyboardHeightRatio))
+        : baseConfig.keyboardHeightRatio,
     particleShape: validShapes.includes(incoming.particleShape as ParticleShape)
       ? (incoming.particleShape as ParticleShape)
       : 'glow',

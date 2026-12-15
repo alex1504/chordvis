@@ -30,7 +30,15 @@ export type NoteStyle = 'solid-glow' | 'hollow-neon' | 'capsule' | 'led-bar';
 
 export type ColorMode = 'dual-hand' | 'pitch-spectrum' | 'monochrome-glow' | 'velocity-heat';
 
-export type KeyRangeMode = 'full88' | 'keys76' | 'keys61' | 'auto';
+export type KeyRangeMode =
+  | 'full88'
+  | 'keys76'
+  | 'keys61'
+  | 'keys49'
+  | 'keys37'
+  | 'keys25'
+  | 'auto'
+  | 'custom';
 
 export interface MidiNote {
   id: number;
@@ -176,6 +184,8 @@ export interface VisualizerConfig {
   showKeyboard: boolean;
   keyboardHeightRatio: number;
   keyRangeMode: KeyRangeMode;
+  customKeyCount?: number; // 12..88 total chromatic keys when keyRangeMode === 'custom'
+  customKeyStartMidi?: number; // 21..96 starting MIDI note when keyRangeMode === 'custom'
   noteFallSpeed: number;
   noteCornerRadius: number;
   noteGlowIntensity: number;

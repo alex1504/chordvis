@@ -44,7 +44,7 @@ import {
   getAllDrillStats,
   recordDrillAttemptsBatch,
 } from '../lib/storage';
-import { VisualizerEngine } from '../lib/visualizerEngine';
+import { VisualizerEngine, resolveKeyboardMidiRange } from '../lib/visualizerEngine';
 import {
   DrillWeakStat,
   IntervalDrillConfig,
@@ -82,6 +82,7 @@ interface DrillPracticeStageProps {
   onKeyboardPointerDown: (midi: number, pointerId?: number) => void;
   onKeyboardPointerMove: (midi: number | null, pointerId?: number) => void;
   onKeyboardPointerUp: (pointerId?: number) => void;
+  onChangeKeyboardHeight?: (ratio: number) => void;
 }
 
 interface StaffDrawableNote {
@@ -106,6 +107,7 @@ interface DrillStaffSvgProps {
   hideTargetHint?: boolean;
   userWrongMidis?: number[];
   showNoteNames?: boolean;
+  headerSlot?: React.ReactNode;
 }
 
 const DrillStaffSvg: React.FC<DrillStaffSvgProps> = ({
@@ -120,6 +122,7 @@ const DrillStaffSvg: React.FC<DrillStaffSvgProps> = ({
   hideTargetHint = false,
   userWrongMidis = [],
   showNoteNames = false,
+  headerSlot,
 }) => {
   const { L } = useI18n();
   const showTreble = clef === 'grand' || clef === 'treble';
@@ -259,10 +262,16 @@ const DrillStaffSvg: React.FC<DrillStaffSvgProps> = ({
   };
 
   return (
-    <div className="w-full rounded-xl bg-[#08090D] border border-white/[0.08] px-3 py-2.5 overflow-hidden">
+    <div className="w-full rounded-xl bg-[#08090D] border border-white/[0.08] overflow-hidden">
+      {headerSlot && (
+        <div className="px-3.5 py-2 bg-[#0D1018] border-b border-white/[0.06]">
+          {headerSlot}
+        </div>
+      )}
+      <div className="px-3 py-1.5 [@media(max-height:820px)]:py-1">
       <svg
         viewBox={`0 0 ${svgW} ${svgH}`}
-        className="w-full h-auto max-h-[250px] select-none"
+        className="w-full h-auto max-h-[210px] [@media(max-height:820px)]:max-h-[164px] [@media(max-height:720px)]:max-h-[140px] select-none"
         aria-label={L('五线谱训练谱面', 'Staff sight-reading sheet')}
       >
         {/* Treble 5 lines */}
@@ -586,6 +595,7 @@ const DrillStaffSvg: React.FC<DrillStaffSvgProps> = ({
           </>
         )}
       </svg>
+      </div>
     </div>
   );
 };
@@ -605,8 +615,12 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
   onKeyboardPointerDown,
   onKeyboardPointerMove,
   onKeyboardPointerUp,
+  onChangeKeyboardHeight,
 }) => {
   const { locale, L } = useI18n();
+  const stageRootRef = useRef<HTMLDivElement | null>(null);
+  const [draggingKbHeight, setDraggingKbHeight] = useState(false);
+  const kbDragRef = useRef<{ startY: number; origRatio: number } | null>(null);
 
   // Persistent weak stats loaded from IndexedDB
   const [weakStats, setWeakStats] = useState<DrillWeakStat[]>([]);
@@ -1478,11 +1492,17 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
   const drillKeyboardConfig = useMemo<VisualizerConfig>(
     () => ({
       ...config,
+      keyRangeMode: config.keyRangeMode === 'auto' ? 'keys61' : config.keyRangeMode,
       showKeyboard: true,
       midiOriginalKey: 0,
       fingeringDisplayKey: 0,
     }),
     [config]
+  );
+
+  const visibleKeyRange = useMemo(
+    () => resolveKeyboardMidiRange(drillKeyboardConfig, 0, null),
+    [drillKeyboardConfig]
   );
 
   // Render Zero-Particle Piano Keyboard Canvas
@@ -1690,9 +1710,53 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
   );
 
   const activeKeyName = getKeySignatureLabel(sightConfig.keyTonicPc, locale);
-  const kbPercentHeight = Math.round(
-    Math.max(18, Math.min(34, config.keyboardHeightRatio * 145))
-  );
+  const clampedKbRatio = Math.max(0.08, Math.min(0.38, config.keyboardHeightRatio));
+  const kbPercentHeight = Math.round(Math.max(10, Math.min(42, clampedKbRatio * 118)) * 10) / 10;
+
+  const outOfRangePromptMidis = useMemo(() => {
+    let checkMidis: number[] = [];
+    if (mode === 'intervals' && intervalQuestion) {
+      checkMidis = [intervalQuestion.rootMidi, intervalQuestion.targetMidi];
+    } else if (mode === 'sight-reading') {
+      if (sightConfig.subMode === 'flash' && flashQuestion) {
+        checkMidis = flashQuestion.midis;
+      } else if (phrase) {
+        checkMidis = phrase.steps[phraseStepIdx]?.midis ?? [];
+      }
+    }
+    return checkMidis.filter(
+      (m) => m < visibleKeyRange.minMidi || m > visibleKeyRange.maxMidi
+    );
+  }, [
+    mode,
+    intervalQuestion,
+    sightConfig.subMode,
+    flashQuestion,
+    phrase,
+    phraseStepIdx,
+    visibleKeyRange,
+  ]);
+
+  const handleKbResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onChangeKeyboardHeight) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    kbDragRef.current = { startY: e.clientY, origRatio: clampedKbRatio };
+    setDraggingKbHeight(true);
+  };
+
+  const handleKbResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!kbDragRef.current || !onChangeKeyboardHeight) return;
+    const containerH = stageRootRef.current?.getBoundingClientRect().height || 640;
+    const deltaRatio = (kbDragRef.current.startY - e.clientY) / Math.max(240, containerH);
+    const next = Math.max(0.08, Math.min(0.38, Number((kbDragRef.current.origRatio + deltaRatio).toFixed(2))));
+    onChangeKeyboardHeight(next);
+  };
+
+  const handleKbResizePointerUp = () => {
+    kbDragRef.current = null;
+    setDraggingKbHeight(false);
+  };
 
   const isFocusWeakActive =
     mode === 'intervals' ? intervalConfig.focusWeak : sightConfig.focusWeak;
@@ -1705,312 +1769,43 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
     }
   };
 
-  return (
-    <div className="flex-1 flex flex-col min-h-0 bg-[#07080D] select-none overflow-hidden relative">
-      {/* Top Drill Status & Telemetry HUD */}
-      <div className="px-4 py-2.5 bg-[#0E1017] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          {feedbackTone === 'good' ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          ) : feedbackTone === 'warn' ? (
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-          ) : (
-            <Target className="w-4 h-4 text-[#F2B705] shrink-0" />
-          )}
-          <span
-            className={`text-xs font-medium truncate max-w-[440px] ${
-              feedbackTone === 'good'
-                ? 'text-emerald-400'
-                : feedbackTone === 'warn'
-                ? 'text-rose-400'
-                : 'text-zinc-200'
-            }`}
-          >
-            {L(feedbackMsg.cn, feedbackMsg.en)}
-          </span>
-        </div>
+  const modeMetaBadge =
+    mode === 'intervals'
+      ? `${
+          intervalConfig.direction === 'up'
+            ? L('上行', 'Asc')
+            : intervalConfig.direction === 'down'
+            ? L('下行', 'Desc')
+            : L('和声', 'Harm')
+        } · ${
+          intervalConfig.tier === 'basic'
+            ? L('基础', 'Basic')
+            : intervalConfig.tier === 'diatonic'
+            ? L('自然', 'Diatonic')
+            : L('全12音程', 'Chromatic')
+        }`
+      : `${
+          sightConfig.clef === 'grand'
+            ? L('大谱表', 'Grand')
+            : sightConfig.clef === 'treble'
+            ? L('高音谱', 'Treble')
+            : L('低音谱', 'Bass')
+        } · ${activeKeyName}`;
 
-        {/* Clean Tabular Metrics + Weak Analysis Toggle */}
-        <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums shrink-0">
-          <span className="text-zinc-400">
-            {mode === 'sight-reading' && sightConfig.subMode !== 'flash' ? (
-              <>
-                {L('步骤', 'Step')}{' '}
-                <span className="text-white font-semibold">
-                  {Math.min(phraseStepIdx + 1, phrase?.steps.length ?? 1)} /{' '}
-                  {phrase?.steps.length ?? 1}
-                </span>
-              </>
-            ) : (
-              <>
-                {L('题次', 'Q')}{' '}
-                <span className="text-white font-semibold">
-                  {activeRoundLimit > 0
-                    ? `${questionIdx} / ${activeRoundLimit}`
-                    : L(`第 ${questionIdx} 题`, `#${questionIdx}`)}
-                </span>
-              </>
-            )}
-          </span>
-
-          <span className="text-zinc-400">
-            {L('准确率', 'Acc')}{' '}
-            <span
-              className={`font-semibold ${
-                accuracyPct >= 90
-                  ? 'text-emerald-400'
-                  : accuracyPct >= 70
-                  ? 'text-[#F2B705]'
-                  : 'text-rose-400'
-              }`}
-            >
-              {accuracyPct}%
-            </span>
-          </span>
-
-          <span className="text-zinc-400">
-            {L('均时', 'Avg')}{' '}
-            <span className="text-white font-semibold">
-              {avgReactionMs !== null ? `${avgReactionMs}ms` : '--'}
-            </span>
-          </span>
-
-          <span className="text-zinc-400 flex items-center gap-1">
-            <Flame className="w-3.5 h-3.5 text-[#F2B705]" />
-            {L('连击', 'Streak')} <span className="text-[#F2B705] font-semibold">{streak}</span>
-          </span>
-
-          <button
-            type="button"
-            onClick={() => setShowWeakDrawer((v) => !v)}
-            className={`px-2.5 py-1 rounded-md border text-[11px] font-sans font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              showWeakDrawer || isFocusWeakActive
-                ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
-                : 'bg-[#08090D] border-white/[0.1] text-zinc-300 hover:text-white'
-            }`}
-          >
-            <BarChart3 className="w-3.5 h-3.5" />
-            {L('薄弱分析', 'Weak Spots')} ({mode === 'intervals' ? weakIntervalsCount : weakNotesCount})
-          </button>
-        </div>
-      </div>
-
-      {/* Main Drill Workspace */}
-      <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-4 sm:p-5 flex flex-col justify-center gap-4 relative">
-        {/* Mode Sub-header & Action Controls */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400 font-mono">
-            {mode === 'intervals' ? (
-              <>
-                <span className="text-zinc-100 font-sans font-semibold">
-                  {intervalConfig.subMode === 'ear-play'
-                    ? L('听音构音弹奏', 'Ear → Play Interval')
-                    : intervalConfig.subMode === 'read-play'
-                    ? L('读谱理论构音', 'Theory → Play Interval')
-                    : L('听音选择音程名', 'Ear → Name Interval')}
-                </span>
-                <span>·</span>
-                <span>
-                  {intervalConfig.direction === 'up'
-                    ? L('上行', 'Ascending')
-                    : intervalConfig.direction === 'down'
-                    ? L('下行', 'Descending')
-                    : L('和声同时', 'Harmonic')}
-                </span>
-                <span>·</span>
-                <span>
-                  {intervalConfig.tier === 'basic'
-                    ? L('基础常用', 'Basic')
-                    : intervalConfig.tier === 'diatonic'
-                    ? L('自然音程', 'Diatonic')
-                    : L('全十二音程', 'Chromatic (12)')}
-                </span>
-                {isFocusWeakActive && (
-                  <>
-                    <span>·</span>
-                    <span className="text-[#F2B705] font-sans font-medium">
-                      {L('薄弱音程强化中', 'Weak-Interval Focus')}
-                    </span>
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                <span className="text-zinc-100 font-sans font-semibold">
-                  {sightConfig.subMode === 'flash'
-                    ? L('闪卡敏捷识谱', 'Flashcard Sight-Reading')
-                    : sightConfig.subMode === 'phrase-wait'
-                    ? L('乐句连续视奏 (跟弹等待)', 'Phrase Sight-Reading (Wait)')
-                    : L('节拍器推进视奏', 'Metronome Sight-Reading')}
-                </span>
-                <span>·</span>
-                <span>
-                  {sightConfig.clef === 'grand'
-                    ? L('大谱表', 'Grand Staff')
-                    : sightConfig.clef === 'treble'
-                    ? L('高音谱表', 'Treble Clef')
-                    : L('低音谱表', 'Bass Clef')}
-                </span>
-                <span>·</span>
-                <span>{activeKeyName}</span>
-                {isFocusWeakActive && (
-                  <>
-                    <span>·</span>
-                    <span className="text-[#F2B705] font-sans font-medium">
-                      {L('薄弱音符强化中', 'Weak-Note Focus')}
-                    </span>
-                  </>
-                )}
-              </>
-            )}
-          </div>
-
-          {/* Direct Drill Action Buttons */}
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {mode === 'intervals' && intervalQuestion && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleReplayInterval}
-                  className="px-3 py-1.5 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                  title={L('重听当前音程（快捷键 Space）', 'Replay current interval (Space)')}
-                >
-                  <Volume2 className="w-3.5 h-3.5" />
-                  {L('重听音程 (Space)', 'Replay (Space)')}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIntervalSlowPlay((v) => !v)}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 ${
-                    intervalSlowPlay
-                      ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
-                      : 'bg-[#0E1017] border-white/[0.1] text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  {intervalSlowPlay ? L('慢速分解: 开', 'Slow Split: On') : L('慢速分解', 'Slow Split')}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setHintRevealed(true)}
-                  className="px-2.5 py-1.5 rounded-lg border border-white/[0.1] bg-[#0E1017] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  {L('看提示', 'Hint')}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => spawnNextInterval(true, intervalQuestion.semitones)}
-                  className="px-2.5 py-1.5 rounded-lg border border-white/[0.1] bg-[#0E1017] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
-                >
-                  <SkipForward className="w-3.5 h-3.5" />
-                  {L('换一题', 'Next')}
-                </button>
-              </>
-            )}
-
-            {mode === 'sight-reading' && sightConfig.subMode === 'flash' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setHintRevealed((v) => !v)}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                    hintRevealed
-                      ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
-                      : 'border-white/[0.1] bg-[#0E1017] text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  <HelpCircle className="w-3.5 h-3.5" />
-                  {hintRevealed ? L('隐藏键位提示', 'Hide Key Hint') : L('显示键位提示', 'Show Key Hint')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => spawnNextFlash(flashQuestion?.midis)}
-                  className="px-2.5 py-1.5 rounded-lg border border-white/[0.1] bg-[#0E1017] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
-                >
-                  <SkipForward className="w-3.5 h-3.5" />
-                  {L('换一张', 'Next Card')}
-                </button>
-              </>
-            )}
-
-            {mode === 'sight-reading' && sightConfig.subMode === 'phrase-wait' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setHintRevealed((v) => !v)}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                    hintRevealed
-                      ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
-                      : 'border-white/[0.1] bg-[#0E1017] text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  <HelpCircle className="w-3.5 h-3.5" />
-                  {hintRevealed ? L('隐藏键位提示', 'Hide Key Hint') : L('提示当前音', 'Hint Note')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => spawnNextPhrase(true)}
-                  className="px-3 py-1.5 rounded-lg border border-white/[0.1] bg-[#0E1017] text-xs text-zinc-200 hover:text-white flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  {L('生成新乐句', 'New Phrase')}
-                </button>
-              </>
-            )}
-
-            {mode === 'sight-reading' && sightConfig.subMode === 'phrase-metro' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (metroRunning) {
-                      setMetroRunning(false);
-                      setMetroPhase('idle');
-                      setMetroBeatPos(null);
-                    } else {
-                      spawnNextPhrase(false);
-                      setMetroRunning(true);
-                    }
-                  }}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                >
-                  {metroRunning ? (
-                    <>
-                      <Pause className="w-3.5 h-3.5 fill-current" />
-                      {L('停止节拍器', 'Stop Metronome')}
-                    </>
-                  ) : (
-                    <>
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                      {L('开始节拍器视奏 (Space)', 'Start Metronome (Space)')}
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => spawnNextPhrase(true)}
-                  className="px-2.5 py-1.5 rounded-lg border border-white/[0.1] bg-[#0E1017] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  {L('换乐句', 'New Phrase')}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Interval Prompt Callout Card */}
-        {mode === 'intervals' && intervalQuestion && (
-          <div className="rounded-xl bg-[#0E1017] border border-white/[0.08] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="text-[11px] font-mono text-zinc-400">
-                {L('当前题目要求', 'Current Prompt')}
-              </div>
-              <div className="font-display text-lg sm:text-xl font-semibold text-white mt-0.5">
+  const staffHeaderNode = (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center gap-2 min-w-0 flex-1">
+        {feedbackTone === 'good' ? (
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+        ) : feedbackTone === 'warn' ? (
+          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+        ) : (
+          <Target className="w-4 h-4 text-[#F2B705] shrink-0" />
+        )}
+        <div className="min-w-0 flex-1">
+          {mode === 'intervals' && intervalQuestion ? (
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="font-display text-sm sm:text-base font-semibold text-white">
                 {intervalConfig.subMode === 'read-play' ? (
                   locale === 'en' ? (
                     <>
@@ -2047,14 +1842,10 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
                   )
                 ) : intervalConfig.subMode === 'ear-choice' ? (
                   <>
-                    {L(
-                      '仔细聆听两个音，从下方选择正确的音程名称',
-                      'Listen carefully to both notes and pick the interval name below'
-                    )}
+                    {L('听辨两个音，从下方选出正确音程', 'Listen and pick the interval name below')}
                     {intervalSolved && (
-                      <span className="ml-2 text-emerald-400">
-                        · {L('答案：', 'Answer: ')}
-                        {getIntervalName(intervalQuestion.spec, locale)}
+                      <span className="ml-1.5 text-emerald-400">
+                        · {getIntervalName(intervalQuestion.spec, locale)}
                       </span>
                     )}
                   </>
@@ -2066,7 +1857,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
                         <span className="text-[#F2B705] font-mono">
                           {midiToNoteName(intervalQuestion.rootMidi)}
                         </span>
-                        , identify by ear and play the target note below
+                        , play the target note by ear
                       </>
                     ) : (
                       <>
@@ -2074,64 +1865,63 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
                         <span className="text-[#F2B705] font-mono">
                           {midiToNoteName(intervalQuestion.rootMidi)}
                         </span>{' '}
-                        听辨目标音高并在下方琴键弹出
+                        听辨目标音高并弹出
                       </>
                     )}
                     {(intervalSolved || hintRevealed) && (
-                      <span className="ml-2 text-emerald-400 font-mono">
+                      <span className="ml-1.5 text-emerald-400 font-mono text-xs sm:text-sm">
                         ({midiToNoteName(intervalQuestion.targetMidi)} ·{' '}
                         {getIntervalName(intervalQuestion.spec, locale)})
                       </span>
                     )}
                   </>
                 )}
-              </div>
-            </div>
-
-            <div className="text-right font-mono text-xs text-zinc-400">
-              <div>
-                {L('当前手弹：', 'Held keys:')}
-                <span className="text-zinc-100 font-semibold ml-1">
-                  {userHeldMidisList.length > 0
-                    ? userHeldMidisList.map((m) => midiToNoteName(m)).join(' · ')
-                    : L('等待按键', 'Waiting...')}
+              </span>
+              {feedbackTone !== 'neutral' && (
+                <span
+                  className={`text-xs font-medium truncate ${
+                    feedbackTone === 'good' ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {L(feedbackMsg.cn, feedbackMsg.en)}
                 </span>
-              </div>
+              )}
             </div>
-          </div>
-        )}
+          ) : (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span
+                className={`text-xs sm:text-sm font-medium truncate ${
+                  feedbackTone === 'good'
+                    ? 'text-emerald-400'
+                    : feedbackTone === 'warn'
+                    ? 'text-rose-400'
+                    : 'text-zinc-100'
+                }`}
+              >
+                {L(feedbackMsg.cn, feedbackMsg.en)}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
 
-        {/* Metronome 4-Beat Visual Strip when in phrase-metro */}
-        {mode === 'sight-reading' && sightConfig.subMode === 'phrase-metro' && (
-          <div className="rounded-xl bg-[#0E1017] border border-white/[0.08] px-4 py-2.5 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3 text-xs">
-              <span className="font-mono font-semibold text-zinc-200 tabular-nums">
-                {sightConfig.bpm} BPM
-              </span>
-              <span className="text-zinc-500">·</span>
-              <span className="text-zinc-300">
-                {metroPhase === 'count-in'
-                  ? L(`预备拍倒数 ${metroCountInBeat} / 4`, `Count-in ${metroCountInBeat} / 4`)
-                  : metroPhase === 'playing'
-                  ? L('跟随金色竖线同步视奏', 'Play along with the golden playhead')
-                  : L(
-                      '点击「开始节拍器视奏」或按空格键起拍',
-                      'Click "Start Metronome" or press Space to begin'
-                    )}
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
+      {/* Right side of embedded staff header: inline metronome beats (phrase-metro) OR mode tag + held keys */}
+      <div className="flex items-center gap-2.5 shrink-0 text-[11px] font-mono">
+        {mode === 'sight-reading' && sightConfig.subMode === 'phrase-metro' ? (
+          <div className="flex items-center gap-1.5">
+            <span className="text-zinc-300 font-semibold tabular-nums">{sightConfig.bpm} BPM</span>
+            <div className="flex items-center gap-1">
               {[1, 2, 3, 4].map((b) => {
                 const isActive = metroRunning && metroCurrentBeatNum === b;
                 return (
                   <div
                     key={b}
-                    className={`w-7 h-7 rounded-lg border font-mono text-xs font-bold flex items-center justify-center transition-colors ${
+                    className={`w-5 h-5 rounded border text-[10px] font-bold flex items-center justify-center transition-colors ${
                       isActive
                         ? b === 1
                           ? 'bg-[#F2B705] border-[#F2B705] text-[#08090D]'
                           : 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
-                        : 'bg-[#08090D] border-white/[0.08] text-zinc-500'
+                        : 'bg-[#08090D] border-white/[0.1] text-zinc-500'
                     }`}
                   >
                     {b}
@@ -2140,9 +1930,234 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
               })}
             </div>
           </div>
+        ) : (
+          <span className="hidden sm:inline px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-zinc-400">
+            {modeMetaBadge}
+            {isFocusWeakActive ? ` · ${L('薄弱强化', 'Weak Focus')}` : ''}
+          </span>
         )}
+        <span className="text-zinc-400">
+          {L('手弹', 'Held')}:{' '}
+          <span className="text-zinc-100 font-semibold">
+            {userHeldMidisList.length > 0
+              ? userHeldMidisList.map((m) => midiToNoteName(m)).join(' ')
+              : '--'}
+          </span>
+        </span>
+      </div>
+    </div>
+  );
 
-        {/* Conservatory SVG Staff */}
+  return (
+    <div
+      ref={stageRootRef}
+      className="flex-1 flex flex-col min-h-0 bg-[#07080D] select-none overflow-hidden relative"
+    >
+      {/* Unified Single-Row Compact Control + Telemetry Bar (Merges former HUD & Action Bars) */}
+      <div className="px-3.5 py-1.5 bg-[#0E1017] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        {/* Left: Compact Tabular Metrics + Weak Analysis Toggle */}
+        <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
+          <span className="text-zinc-400">
+            {mode === 'sight-reading' && sightConfig.subMode !== 'flash' ? (
+              <>
+                {L('步骤', 'Step')}{' '}
+                <span className="text-white font-semibold">
+                  {Math.min(phraseStepIdx + 1, phrase?.steps.length ?? 1)}/{phrase?.steps.length ?? 1}
+                </span>
+              </>
+            ) : (
+              <>
+                {L('题次', 'Q')}{' '}
+                <span className="text-white font-semibold">
+                  {activeRoundLimit > 0 ? `${questionIdx}/${activeRoundLimit}` : `#${questionIdx}`}
+                </span>
+              </>
+            )}
+          </span>
+
+          <span className="text-zinc-400">
+            {L('准确', 'Acc')}{' '}
+            <span
+              className={`font-semibold ${
+                accuracyPct >= 90
+                  ? 'text-emerald-400'
+                  : accuracyPct >= 70
+                  ? 'text-[#F2B705]'
+                  : 'text-rose-400'
+              }`}
+            >
+              {accuracyPct}%
+            </span>
+          </span>
+
+          <span className="text-zinc-400 hidden sm:inline">
+            {L('均时', 'Avg')}{' '}
+            <span className="text-white font-semibold">
+              {avgReactionMs !== null ? `${avgReactionMs}ms` : '--'}
+            </span>
+          </span>
+
+          <span className="text-zinc-400 flex items-center gap-0.5">
+            <Flame className="w-3.5 h-3.5 text-[#F2B705]" />
+            <span className="text-[#F2B705] font-semibold">{streak}</span>
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setShowWeakDrawer((v) => !v)}
+            className={`px-2 py-1 rounded-md border text-[11px] font-sans font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+              showWeakDrawer || isFocusWeakActive
+                ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
+                : 'bg-[#08090D] border-white/[0.1] text-zinc-300 hover:text-white'
+            }`}
+          >
+            <BarChart3 className="w-3 h-3" />
+            {L('薄弱', 'Weak')} ({mode === 'intervals' ? weakIntervalsCount : weakNotesCount})
+          </button>
+        </div>
+
+        {/* Right: Direct Drill Action Buttons */}
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {mode === 'intervals' && intervalQuestion && (
+            <>
+              <button
+                type="button"
+                onClick={handleReplayInterval}
+                className="px-2.5 py-1 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] text-xs font-semibold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
+                title={L('重听当前音程（快捷键 Space）', 'Replay current interval (Space)')}
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                {L('重听 (Space)', 'Replay (Space)')}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIntervalSlowPlay((v) => !v)}
+                className={`px-2 py-1 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 ${
+                  intervalSlowPlay
+                    ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
+                    : 'bg-[#08090D] border-white/[0.1] text-zinc-300 hover:text-white'
+                }`}
+              >
+                {intervalSlowPlay ? L('慢速:开', 'Slow:On') : L('慢速分解', 'Slow')}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setHintRevealed(true)}
+                className="px-2 py-1 rounded-lg border border-white/[0.1] bg-[#08090D] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                {L('提示', 'Hint')}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => spawnNextInterval(true, intervalQuestion.semitones)}
+                className="px-2 py-1 rounded-lg border border-white/[0.1] bg-[#08090D] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+                {L('换题', 'Next')}
+              </button>
+            </>
+          )}
+
+          {mode === 'sight-reading' && sightConfig.subMode === 'flash' && (
+            <>
+              <button
+                type="button"
+                onClick={() => setHintRevealed((v) => !v)}
+                className={`px-2.5 py-1 rounded-lg border text-xs flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                  hintRevealed
+                    ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
+                    : 'border-white/[0.1] bg-[#08090D] text-zinc-300 hover:text-white'
+                }`}
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
+                {hintRevealed ? L('隐藏提示', 'Hide Hint') : L('键位提示', 'Key Hint')}
+              </button>
+              <button
+                type="button"
+                onClick={() => spawnNextFlash(flashQuestion?.midis)}
+                className="px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#08090D] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+                {L('换一张', 'Next')}
+              </button>
+            </>
+          )}
+
+          {mode === 'sight-reading' && sightConfig.subMode === 'phrase-wait' && (
+            <>
+              <button
+                type="button"
+                onClick={() => setHintRevealed((v) => !v)}
+                className={`px-2.5 py-1 rounded-lg border text-xs flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                  hintRevealed
+                    ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
+                    : 'border-white/[0.1] bg-[#08090D] text-zinc-300 hover:text-white'
+                }`}
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
+                {hintRevealed ? L('隐藏提示', 'Hide Hint') : L('提示当前音', 'Hint')}
+              </button>
+              <button
+                type="button"
+                onClick={() => spawnNextPhrase(true)}
+                className="px-2.5 py-1 rounded-lg border border-white/[0.1] bg-[#08090D] text-xs text-zinc-200 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                {L('新乐句', 'New Phrase')}
+              </button>
+            </>
+          )}
+
+          {mode === 'sight-reading' && sightConfig.subMode === 'phrase-metro' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  if (metroRunning) {
+                    setMetroRunning(false);
+                    setMetroPhase('idle');
+                    setMetroBeatPos(null);
+                  } else {
+                    spawnNextPhrase(false);
+                    setMetroRunning(true);
+                  }
+                }}
+                className="px-3 py-1 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                {metroRunning ? (
+                  <>
+                    <Pause className="w-3.5 h-3.5 fill-current" />
+                    {L('停止节拍器', 'Stop')}
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    {L('开始视奏 (Space)', 'Start (Space)')}
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => spawnNextPhrase(true)}
+                className="px-2 py-1 rounded-lg border border-white/[0.1] bg-[#08090D] text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                {L('换乐句', 'New')}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Main Drill Workspace (my-auto prevents Flexbox top clipping on short laptop viewports!) */}
+      <div className="flex-1 min-h-0 overflow-y-auto studio-scroll px-3.5 py-2.5 sm:px-4 [@media(max-height:820px)]:py-2 flex flex-col relative">
+        <div className="my-auto w-full flex flex-col gap-2.5 [@media(max-height:820px)]:gap-2">
+        {/* Conservatory SVG Staff with Integrated Prompt & Feedback Header */}
         <DrillStaffSvg
           clef={mode === 'intervals' ? 'treble' : sightConfig.clef}
           keyTonicPc={mode === 'intervals' ? 0 : sightConfig.keyTonicPc}
@@ -2164,27 +2179,28 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
             (mode === 'intervals' && intervalSolved) ||
             (mode === 'sight-reading' && sightConfig.subMode === 'flash' && hintRevealed)
           }
+          headerSlot={staffHeaderNode}
         />
 
-        {/* Interval Multiple-Choice Grid (Always available in ear-choice, or as optional clickable buttons in ear-play) */}
+        {/* Compact Interval Multiple-Choice Grid */}
         {mode === 'intervals' &&
           intervalQuestion &&
           (intervalConfig.subMode === 'ear-choice' || intervalConfig.subMode === 'ear-play') && (
-            <div className="rounded-xl bg-[#0E1017] border border-white/[0.08] p-3.5 space-y-2">
+            <div className="rounded-xl bg-[#0E1017] border border-white/[0.08] p-2.5 [@media(max-height:820px)]:p-2 space-y-1.5">
               <div className="flex items-center justify-between text-[11px] text-zinc-400">
                 <span>
                   {intervalConfig.subMode === 'ear-choice'
-                    ? L('点击选择你听到的音程名称', 'Click the interval name you heard')
+                    ? L('选择你听到的音程名称', 'Pick the interval name you heard')
                     : L(
-                        '有硬件/电脑键盘可直接弹奏目标音，也可点击下方音程按钮验证理论名称',
-                        'Play the target key on MIDI/keyboard, or click an interval button to verify its name'
+                        '可直接弹奏目标音，或点击下方音程按钮验证名称',
+                        'Play the target key or click an interval name below'
                       )}
                 </span>
-                <span className="font-mono tabular-nums">
-                  {L(`${allowedIntervals.length} 项可选`, `${allowedIntervals.length} options`)}
+                <span className="font-mono tabular-nums text-[10px]">
+                  {L(`${allowedIntervals.length} 项`, `${allowedIntervals.length} opts`)}
                 </span>
               </div>
-              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-1.5">
                 {allowedIntervals.map((spec) => {
                   const isAnswer = intervalSolved && spec.semitones === intervalQuestion.semitones;
                   return (
@@ -2192,15 +2208,19 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
                       key={spec.semitones}
                       type="button"
                       onClick={() => handleSelectIntervalChoice(spec.semitones)}
-                      className={`px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                      className={`px-2 py-1.5 [@media(max-height:820px)]:py-1 rounded-lg border text-left transition-colors ${
                         isAnswer
                           ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
                           : 'bg-[#08090D] border-white/[0.09] text-zinc-200 hover:border-[#F2B705]/60 hover:text-white'
                       }`}
                     >
-                      <div className="text-xs font-semibold">{getIntervalName(spec, locale)}</div>
-                      <div className="text-[10px] font-mono text-zinc-500 mt-0.5">
-                        {spec.shortName} · {spec.semitones} {L('半音', 'st')}
+                      <div className="flex items-baseline justify-between gap-1">
+                        <span className="text-xs font-semibold truncate">
+                          {getIntervalName(spec, locale)}
+                        </span>
+                        <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                          {spec.shortName}
+                        </span>
                       </div>
                     </button>
                   );
@@ -2309,6 +2329,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
             )}
           </div>
         )}
+        </div>
       </div>
 
       {/* Round / Phrase Completion Overlay */}
@@ -2405,11 +2426,51 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
         </div>
       )}
 
-      {/* Bottom Clean Interactive Zero-Particle Piano Keyboard */}
+      {/* Bottom Clean Interactive Zero-Particle Piano Keyboard with Drag-Resize Top Edge */}
       <div
         className="border-t border-white/[0.08] bg-[#08090D] shrink-0 relative"
-        style={{ height: `${kbPercentHeight}%`, minHeight: '122px', maxHeight: '240px' }}
+        style={{ height: `${kbPercentHeight}%`, minHeight: '86px', maxHeight: '280px' }}
       >
+        {onChangeKeyboardHeight && (
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label={L('拖动调节钢琴键盘高度', 'Drag to resize piano keyboard height')}
+            aria-valuenow={Math.round(clampedKbRatio * 100)}
+            onPointerDown={handleKbResizePointerDown}
+            onPointerMove={handleKbResizePointerMove}
+            onPointerUp={handleKbResizePointerUp}
+            onPointerCancel={handleKbResizePointerUp}
+            className="absolute -top-1.5 inset-x-0 h-3 z-20 cursor-ns-resize group flex items-center justify-center"
+            title={L('上下拖拽调节钢琴高度', 'Drag vertically to resize keyboard height')}
+          >
+            <div
+              className={`h-0.5 w-14 rounded-full transition-colors ${
+                draggingKbHeight
+                  ? 'bg-[#F2B705]'
+                  : 'bg-white/20 group-hover:bg-[#F2B705]/80'
+              }`}
+            />
+            {draggingKbHeight && (
+              <span className="absolute -top-6 px-2 py-0.5 rounded bg-[#0E1017]/95 border border-[#F2B705]/60 text-[10px] font-mono font-semibold text-[#F2B705] shadow-lg pointer-events-none whitespace-nowrap">
+                {L(
+                  `↕ 钢琴高度 ${Math.round(clampedKbRatio * 100)}%`,
+                  `↕ Piano Height ${Math.round(clampedKbRatio * 100)}%`
+                )}
+              </span>
+            )}
+          </div>
+        )}
+
+        {outOfRangePromptMidis.length > 0 && (
+          <div className="absolute top-1.5 right-2 z-10 px-2 py-0.5 rounded bg-amber-950/90 border border-amber-500/40 text-[10px] text-amber-200 pointer-events-none">
+            {L(
+              `题中 ${outOfRangePromptMidis.map((m) => midiToNoteName(m)).join('/')} 超出当前键盘范围，可调宽键数或用 MIDI 弹奏`,
+              `${outOfRangePromptMidis.map((m) => midiToNoteName(m)).join('/')} outside visible keys — widen range or use MIDI`
+            )}
+          </div>
+        )}
+
         <canvas
           ref={kbCanvasRef}
           onPointerDown={(e) => {

@@ -106,6 +106,7 @@ import {
 import { ChordDrillStage } from './ChordDrillStage';
 import { DrillPracticeStage } from './DrillPracticeStage';
 import { InstrumentSelector } from './InstrumentSelector';
+import { KeyboardRangeHeightControl } from './KeyboardRangeHeightControl';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 import {
   StageTeachingToolbar,
@@ -132,6 +133,8 @@ interface PracticeVisualPrefs {
   keyLabelMode: KeyLabelMode;
   keyLabelScale: number;
   keyRangeMode: KeyRangeMode;
+  customKeyCount?: number;
+  customKeyStartMidi?: number;
   keyboardHeightRatio: number;
   midiOriginalKey: number;
   fingeringDisplayKey: number;
@@ -371,6 +374,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       keyLabelMode: initialVisualPrefs.keyLabelMode ?? 'fixed',
       keyLabelScale: initialVisualPrefs.keyLabelScale ?? 1,
       keyRangeMode: initialVisualPrefs.keyRangeMode ?? basePreset.config.keyRangeMode,
+      customKeyCount: initialVisualPrefs.customKeyCount ?? basePreset.config.customKeyCount,
+      customKeyStartMidi:
+        initialVisualPrefs.customKeyStartMidi ?? basePreset.config.customKeyStartMidi,
       keyboardHeightRatio:
         initialVisualPrefs.keyboardHeightRatio ?? basePreset.config.keyboardHeightRatio,
       midiOriginalKey: initialVisualPrefs.midiOriginalKey ?? 0,
@@ -382,12 +388,18 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   // Right inspector tab & collapse state
   const [rightTab, setRightTab] = useState<'mode' | 'loop' | 'device'>('mode');
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
+  const [compactHeader, setCompactHeader] = useState(false);
   const [projectActionNotice, setProjectActionNotice] = useState<{ cn: string; en: string } | null>(
     null
   );
 
   // Practice Core State
   const [practiceMode, setPracticeMode] = useState<PracticeModeType>('wait');
+  useEffect(() => {
+    if (isDrillPracticeMode(practiceMode) && rightTab === 'loop') {
+      setRightTab('mode');
+    }
+  }, [practiceMode, rightTab]);
   const [handMode, setHandMode] = useState<PracticeHandMode>('both');
   const [autoAccompaniment, setAutoAccompaniment] = useState(true);
   const [speed, setSpeed] = useState(1.0);
@@ -580,6 +592,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         keyLabelMode: config.keyLabelMode ?? 'fixed',
         keyLabelScale: config.keyLabelScale ?? 1,
         keyRangeMode: config.keyRangeMode,
+        customKeyCount: config.customKeyCount,
+        customKeyStartMidi: config.customKeyStartMidi,
         keyboardHeightRatio: config.keyboardHeightRatio,
         midiOriginalKey: config.midiOriginalKey ?? 0,
         fingeringDisplayKey: config.fingeringDisplayKey ?? 0,
@@ -601,6 +615,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     config.keyLabelMode,
     config.keyLabelScale,
     config.keyRangeMode,
+    config.customKeyCount,
+    config.customKeyStartMidi,
     config.keyboardHeightRatio,
     config.midiOriginalKey,
     config.fingeringDisplayKey,
@@ -1885,6 +1901,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       layoutMode:
         preset.config.layoutMode === 'teaching' ? 'waterfall' : preset.config.layoutMode,
       keyRangeMode: prev.keyRangeMode,
+      customKeyCount: prev.customKeyCount,
+      customKeyStartMidi: prev.customKeyStartMidi,
       keyboardHeightRatio: prev.keyboardHeightRatio,
       showKeyLabels: prev.showKeyLabels,
       keyLabelMode: prev.keyLabelMode,
@@ -1965,7 +1983,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         }}
         className="hidden"
       />
-      {!isFullscreen && (
+      {!isFullscreen && !compactHeader && (
         <TopNavHeader
           currentView="practice"
           projectCount={projects.length}
@@ -1983,77 +2001,92 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               : undefined
           }
           rightSlot={
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <FileUp className="w-3.5 h-3.5" />
-              {L('导入本地 MIDI', 'Import Local MIDI')}
-            </button>
+            isDrillPracticeMode(practiceMode) ? undefined : (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <FileUp className="w-3.5 h-3.5" />
+                {L('导入本地 MIDI', 'Import Local MIDI')}
+              </button>
+            )
           }
         />
       )}
 
-      {/* Top-level 3-Pillar Practice Workspace Bar */}
-      <div className="px-4 py-2 bg-[#0B0D14] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08]">
-          {(
-            [
-              {
-                id: 'song',
-                active: practiceMode === 'wait' || practiceMode === 'flow' || practiceMode === 'watch',
-                label: L('曲目跟弹', 'Song Follow-Along'),
-                onClick: () => setPracticeMode(lastSongPracticeMode),
-              },
-              {
-                id: 'sheet',
-                active: practiceMode === 'sheet',
-                label: L('乐谱精学', 'Score Teaching'),
-                onClick: () => setPracticeMode('sheet'),
-              },
-              {
-                id: 'drill',
-                active: isDrillPracticeMode(practiceMode),
-                label: L('基本功特训', 'Skill Drills'),
-                onClick: () => setPracticeMode(lastDrillMode),
-              },
-            ] as const
-          ).map((pillar) => (
+      {/* Top-level 3-Pillar Practice Workspace Bar (Strictly Single-Row on Laptop) */}
+      <div className="px-3 sm:px-4 py-1.5 bg-[#0B0D14] border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0 overflow-x-auto studio-scroll">
+        <div className="flex items-center gap-2 shrink-0">
+          {compactHeader && !isFullscreen && (
             <button
-              key={pillar.id}
               type="button"
-              onClick={pillar.onClick}
-              className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                pillar.active
-                  ? 'bg-[#F2B705] text-[#08090D]'
-                  : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
-              }`}
+              onClick={() => setCompactHeader(false)}
+              className="px-2 py-1 rounded-md border border-white/[0.1] bg-[#08090D] text-[11px] font-medium text-zinc-300 hover:text-white hover:border-white/20 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+              title={L('展开顶部全局导航栏', 'Show top navigation bar')}
             >
-              {pillar.label}
+              <ChevronDown className="w-3.5 h-3.5 text-[#F2B705]" />
+              <span>{L('导航', 'Nav')}</span>
             </button>
-          ))}
-        </div>
+          )}
 
-        {/* Contextual sub-mode quick switchers */}
-        <div className="flex items-center gap-2 text-xs">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08] shrink-0">
+            {(
+              [
+                {
+                  id: 'song',
+                  active: practiceMode === 'wait' || practiceMode === 'flow' || practiceMode === 'watch',
+                  label: L('曲目跟弹', 'Songs'),
+                  onClick: () => setPracticeMode(lastSongPracticeMode),
+                },
+                {
+                  id: 'sheet',
+                  active: practiceMode === 'sheet',
+                  label: L('乐谱精学', 'Score'),
+                  onClick: () => setPracticeMode('sheet'),
+                },
+                {
+                  id: 'drill',
+                  active: isDrillPracticeMode(practiceMode),
+                  label: L('基本功特训', 'Skill Drills'),
+                  onClick: () => setPracticeMode(lastDrillMode),
+                },
+              ] as const
+            ).map((pillar) => (
+              <button
+                key={pillar.id}
+                type="button"
+                onClick={pillar.onClick}
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                  pillar.active
+                    ? 'bg-[#F2B705] text-[#08090D]'
+                    : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
+                }`}
+              >
+                {pillar.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Contextual sub-mode quick switchers (compact labels prevent wrapping on 1280px laptops) */}
           {(practiceMode === 'wait' || practiceMode === 'flow' || practiceMode === 'watch') && (
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5 shrink-0">
               {(
                 [
-                  { id: 'wait', label: L('等待跟弹', 'Wait') },
-                  { id: 'flow', label: L('节奏实战', 'Rhythm') },
-                  { id: 'watch', label: L('示范演示', 'Demo') },
+                  { id: 'wait', label: L('等待', 'Wait'), title: L('等待跟弹模式', 'Wait Mode') },
+                  { id: 'flow', label: L('节奏', 'Rhythm'), title: L('节奏实战模式', 'Rhythm Mode') },
+                  { id: 'watch', label: L('示范', 'Demo'), title: L('示范演示模式', 'Demo Mode') },
                 ] as const
               ).map((sub) => (
                 <button
                   key={sub.id}
                   type="button"
+                  title={sub.title}
                   onClick={() => {
                     setLastSongPracticeMode(sub.id);
                     setPracticeMode(sub.id);
                   }}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                  className={`px-2 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                     practiceMode === sub.id
                       ? 'bg-white/[0.12] text-white'
                       : 'text-zinc-400 hover:text-zinc-200'
@@ -2066,22 +2099,35 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           )}
 
           {isDrillPracticeMode(practiceMode) && (
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5 shrink-0">
               {(
                 [
-                  { id: 'intervals', label: L('音程听辨与构音', 'Interval Drill') },
-                  { id: 'sight-reading', label: L('五线谱视奏', 'Sight-Reading') },
-                  { id: 'chords', label: L('和弦弹奏与听辨', 'Chord Drill') },
+                  {
+                    id: 'intervals',
+                    label: L('音程', 'Intervals'),
+                    title: L('音程听辨与构音训练', 'Interval Ear & Build Drill'),
+                  },
+                  {
+                    id: 'sight-reading',
+                    label: L('视奏', 'Sight-Read'),
+                    title: L('五线谱视奏训练', 'Staff Sight-Reading Drill'),
+                  },
+                  {
+                    id: 'chords',
+                    label: L('和弦', 'Chords'),
+                    title: L('和弦弹奏与听辨训练', 'Chord Build & Ear Drill'),
+                  },
                 ] as const
               ).map((sub) => (
                 <button
                   key={sub.id}
                   type="button"
+                  title={sub.title}
                   onClick={() => {
                     setLastDrillMode(sub.id);
                     setPracticeMode(sub.id);
                   }}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                     practiceMode === sub.id
                       ? 'bg-white/[0.12] text-white'
                       : 'text-zinc-400 hover:text-zinc-200'
@@ -2094,11 +2140,14 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           )}
 
           {practiceMode === 'sheet' && (
-            <span className="text-[11px] text-zinc-400 hidden sm:inline">
-              {L('大谱表 + 双行简谱 + 和弦同步精学视图', 'Grand Staff + Two-Line Jianpu + Chords Teaching Stage')}
+            <span className="text-[11px] text-zinc-400 hidden xl:inline whitespace-nowrap">
+              {L('大谱表 + 双行简谱 + 和弦精学', 'Grand Staff + Jianpu + Chords')}
             </span>
           )}
+        </div>
 
+        {/* Right Compact Workspace Utilities */}
+        <div className="flex items-center gap-1.5 text-xs shrink-0">
           <InstrumentSelector
             value={instrumentId}
             compact
@@ -2113,10 +2162,31 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             }}
           />
 
+          {!isFullscreen && (
+            <button
+              type="button"
+              onClick={() => setCompactHeader((v) => !v)}
+              className={`flex items-center gap-1 px-2 h-7 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                compactHeader
+                  ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
+                  : 'border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06]'
+              }`}
+              title={
+                compactHeader
+                  ? L('恢复顶部全局导航栏', 'Show top navigation bar')
+                  : L('专注顶栏：收起全局导航栏，释放更多垂直空间', 'Focus header: hide top nav to gain vertical space')
+              }
+              aria-label={compactHeader ? L('恢复顶部导航栏', 'Show top nav') : L('收起顶部导航栏', 'Hide top nav')}
+            >
+              {compactHeader ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">{compactHeader ? L('展顶栏', 'Show Nav') : L('收顶栏', 'Focus')}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setIsShortcutsOpen(true)}
-            className="flex items-center justify-center w-8 h-8 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
+            className="flex items-center justify-center w-7 h-7 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
             title={L('快捷键指南 (?)', 'Keyboard Shortcuts (?)')}
             aria-label={L('快捷键指南', 'Keyboard Shortcuts')}
           >
@@ -2126,7 +2196,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           <button
             type="button"
             onClick={toggleFullscreen}
-            className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors shrink-0 ${
+            className={`flex items-center justify-center w-7 h-7 rounded-lg border transition-colors shrink-0 ${
               isFullscreen
                 ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
                 : 'border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06]'
@@ -2145,7 +2215,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           <button
             type="button"
             onClick={() => setRightPanelCollapsed((v) => !v)}
-            className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors shrink-0 ${
+            className={`flex items-center justify-center w-7 h-7 rounded-lg border transition-colors shrink-0 ${
               rightPanelCollapsed
                 ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
                 : 'border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.06]'
@@ -2194,6 +2264,12 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               onKeyboardPointerDown={handleMultiTouchDown}
               onKeyboardPointerMove={handleMultiTouchMove}
               onKeyboardPointerUp={handleMultiTouchUp}
+              onChangeKeyboardHeight={(ratio) =>
+                setConfig((prev) => ({
+                  ...prev,
+                  keyboardHeightRatio: ratio,
+                }))
+              }
             />
           ) : practiceMode === 'intervals' || practiceMode === 'sight-reading' ? (
             <DrillPracticeStage
@@ -2211,6 +2287,12 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               onKeyboardPointerDown={handleMultiTouchDown}
               onKeyboardPointerMove={handleMultiTouchMove}
               onKeyboardPointerUp={handleMultiTouchUp}
+              onChangeKeyboardHeight={(ratio) =>
+                setConfig((prev) => ({
+                  ...prev,
+                  keyboardHeightRatio: ratio,
+                }))
+              }
             />
           ) : (
             <>
@@ -2601,11 +2683,10 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         <button
           type="button"
           onClick={() => setRightPanelCollapsed((v) => !v)}
-          style={{ right: rightPanelCollapsed ? 0 : 360 }}
           className={`hidden lg:flex items-center justify-center absolute top-1/2 -translate-y-1/2 z-30 h-14 rounded-l-xl border border-r-0 backdrop-blur-md shadow-lg transition-[right,background-color,border-color,color,width] duration-300 ease-out group ${
             rightPanelCollapsed
-              ? 'w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
-              : 'w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
+              ? 'right-0 w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
+              : 'lg:right-[304px] 2xl:right-[344px] w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
           }`}
           title={
             rightPanelCollapsed
@@ -2626,30 +2707,38 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           )}
         </button>
 
-        {/* Right Panel: 3-Tab Practice Control Dock (Smooth Rightward Collapse on Desktop, Split Scroll on < lg) */}
+        {/* Right Panel: Practice Control Dock (304px on laptops, 344px on wide desktops; hides song-only Loop tab in drills) */}
         <div
           className={`transition-[width] duration-300 ease-out ${
             rightPanelCollapsed
               ? 'hidden lg:block lg:w-0 lg:shrink-0 overflow-hidden'
-              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[360px] lg:h-full overflow-hidden lg:overflow-visible'
+              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[304px] 2xl:w-[344px] lg:h-full overflow-hidden lg:overflow-visible'
           }`}
         >
         <aside
           aria-hidden={rightPanelCollapsed}
-          className={`w-full lg:w-[360px] h-full bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
+          className={`w-full lg:w-[304px] 2xl:w-[344px] h-full bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
             rightPanelCollapsed
               ? 'lg:translate-x-full lg:opacity-0 lg:pointer-events-none'
               : 'translate-x-0 opacity-100'
           }`}
         >
-          {/* 3 Clean Practice Tabs */}
-          <div className="grid grid-cols-3 border-b border-white/[0.08] shrink-0">
-            {(
-              [
-                { id: 'mode', cn: '练琴与模式', en: 'Modes', icon: Target },
-                { id: 'loop', cn: '节拍与循环', en: 'Tempo & Loop', icon: Repeat },
-                { id: 'device', cn: '设备与视觉', en: 'Device & Visual', icon: Sliders },
-              ] as const
+          {/* Context-aware Practice Tabs (2 tabs in Skill Drills, 3 tabs in Song/Score) */}
+          <div
+            className={`grid border-b border-white/[0.08] shrink-0 ${
+              isDrillPracticeMode(practiceMode) ? 'grid-cols-2' : 'grid-cols-3'
+            }`}
+          >
+            {(isDrillPracticeMode(practiceMode)
+              ? ([
+                  { id: 'mode', cn: '训练设置', en: 'Drill Settings', icon: Target },
+                  { id: 'device', cn: '设备与视觉', en: 'Device & Visual', icon: Sliders },
+                ] as const)
+              : ([
+                  { id: 'mode', cn: '练琴与模式', en: 'Modes', icon: Target },
+                  { id: 'loop', cn: '节拍与循环', en: 'Tempo & Loop', icon: Repeat },
+                  { id: 'device', cn: '设备与视觉', en: 'Device & Visual', icon: Sliders },
+                ] as const)
             ).map((tab) => {
               const Icon = tab.icon;
               const active = rightTab === tab.id;
@@ -2658,7 +2747,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => setRightTab(tab.id)}
-                  className={`py-3 flex items-center justify-center gap-1.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+                  className={`py-2.5 flex items-center justify-center gap-1.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
                     active
                       ? 'text-[#F2B705] border-[#F2B705] bg-white/[0.03]'
                       : 'text-zinc-400 border-transparent hover:text-zinc-200'
@@ -2671,7 +2760,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             })}
           </div>
 
-          <div className="flex-1 lg:overflow-y-auto studio-scroll p-5 space-y-5">
+          <div className="flex-1 lg:overflow-y-auto studio-scroll p-4 space-y-4">
             {/* TAB 1: Track + Practice Mode + Mode Settings */}
             {rightTab === 'mode' && (
               <>
@@ -4714,50 +4803,12 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-1.5 pt-1">
-                    {(
-                      [
-                        { id: 'full88', cn: '88 键', en: '88 Keys' },
-                        { id: 'keys76', cn: '76 键', en: '76 Keys' },
-                        { id: 'keys61', cn: '61 键', en: '61 Keys' },
-                      ] as { id: KeyRangeMode; cn: string; en: string }[]
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setConfig((prev) => ({ ...prev, keyRangeMode: opt.id }))}
-                        className={`py-1.5 rounded-lg border text-xs font-medium ${
-                          config.keyRangeMode === opt.id
-                            ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
-                            : 'bg-[#08090D] border-white/[0.08] text-zinc-400'
-                        }`}
-                      >
-                        {L(opt.cn, opt.en)}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="pt-1">
-                    <div className="flex items-center justify-between text-[11px] mb-1">
-                      <span className="text-zinc-400">{L('琴键区域高度', 'Keyboard Height')}</span>
-                      <span className="font-mono text-zinc-300">
-                        {Math.round(config.keyboardHeightRatio * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.08}
-                      max={0.36}
-                      step={0.01}
-                      value={config.keyboardHeightRatio}
-                      onChange={(e) =>
-                        setConfig((prev) => ({
-                          ...prev,
-                          keyboardHeightRatio: parseFloat(e.target.value),
-                        }))
-                      }
-                      className="studio-slider w-full"
-                      aria-label={L('调整琴键区域高度', 'Adjust keyboard height')}
+                  <div className="pt-2 border-t border-white/[0.08]">
+                    <KeyboardRangeHeightControl
+                      config={config}
+                      onChange={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+                      showAutoOption={!isDrillPracticeMode(practiceMode)}
+                      compact
                     />
                   </div>
 

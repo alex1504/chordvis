@@ -87,14 +87,22 @@ export const KEY_RANGE_NAMES_CN: Record<KeyRangeMode, string> = {
   full88: '88键',
   keys76: '76键',
   keys61: '61键',
+  keys49: '49键',
+  keys37: '37键',
+  keys25: '25键',
   auto: '智能音域',
+  custom: '自定义键数',
 };
 
 export const KEY_RANGE_NAMES_EN: Record<KeyRangeMode, string> = {
   full88: '88-Key',
   keys76: '76-Key',
   keys61: '61-Key',
+  keys49: '49-Key',
+  keys37: '37-Key',
+  keys25: '25-Key',
   auto: 'Auto Range',
+  custom: 'Custom Keys',
 };
 
 const FAMILY_DESC_EN: Record<string, string> = {
@@ -251,7 +259,12 @@ export function buildLocalizedPresetStyleLabel(
   const shapeText = config.particleShape
     ? ` · ${getParticleShapeName(config.particleShape, loc)}`
     : '';
-  const rangeText = getKeyRangeName(config.keyRangeMode, loc);
+  const rangeText =
+    config.keyRangeMode === 'custom'
+      ? loc === 'cn'
+        ? `自定义${Math.max(12, Math.min(88, Math.round(config.customKeyCount ?? 61)))}键`
+        : `Custom ${Math.max(12, Math.min(88, Math.round(config.customKeyCount ?? 61)))}-Key`
+      : getKeyRangeName(config.keyRangeMode, loc);
   return `${layoutText} · ${colorText}${shapeText} · ${rangeText}${shiftText}`;
 }
 

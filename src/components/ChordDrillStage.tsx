@@ -13,7 +13,7 @@ import { LivePianoAudioEngine } from '../lib/audioEngine';
 import { useI18n } from '../lib/i18n';
 import { midiToNoteName } from '../lib/midiInput';
 import { recordDrillAttemptsBatch } from '../lib/storage';
-import { VisualizerEngine } from '../lib/visualizerEngine';
+import { VisualizerEngine, resolveKeyboardMidiRange } from '../lib/visualizerEngine';
 import {
   ChordDrillConfig,
   ChordDrillTier,
@@ -147,6 +147,7 @@ interface ChordDrillStageProps {
   onKeyboardPointerDown: (midi: number, pointerId?: number) => void;
   onKeyboardPointerMove: (midi: number | null, pointerId?: number) => void;
   onKeyboardPointerUp: (pointerId?: number) => void;
+  onChangeKeyboardHeight?: (ratio: number) => void;
 }
 
 export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
@@ -161,14 +162,18 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
   onKeyboardPointerDown,
   onKeyboardPointerMove,
   onKeyboardPointerUp,
+  onChangeKeyboardHeight,
 }) => {
   const { L } = useI18n();
+  const stageRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<VisualizerEngine | null>(null);
   const seqRef = useRef(1);
   const questionStartMsRef = useRef<number>(Date.now());
   const autoAdvanceTimerRef = useRef<number | null>(null);
   const arpeggioTimersRef = useRef<number[]>([]);
+  const [draggingKbHeight, setDraggingKbHeight] = useState(false);
+  const kbDragRef = useRef<{ startY: number; origRatio: number } | null>(null);
 
   const [question, setQuestion] = useState<ChordQuestion>(() =>
     generateChordQuestion(chordConfig, '', 1)
@@ -422,19 +427,29 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
     }
   };
 
-  // Interactive Piano Canvas setup
+  // Interactive Piano Canvas setup (respects user's keyRangeMode, customKeyCount & customKeyStartMidi)
   const drillVisualizerConfig = useMemo<VisualizerConfig>(
     () => ({
       ...config,
-      layoutMode: 'waterfall',
-      keyRangeMode: 'keys61',
-      keyboardHeightRatio: 0.82,
-      showKeyLabels: true,
-      showBeatGrid: false,
-      particleIntensity: 0,
-      teachingWidgets: undefined,
+      keyRangeMode: config.keyRangeMode === 'auto' ? 'keys61' : config.keyRangeMode,
+      showKeyboard: true,
+      midiOriginalKey: 0,
+      fingeringDisplayKey: 0,
     }),
     [config]
+  );
+
+  const visibleKeyRange = useMemo(
+    () => resolveKeyboardMidiRange(drillVisualizerConfig, 0, null),
+    [drillVisualizerConfig]
+  );
+
+  const outOfRangeChordMidis = useMemo(
+    () =>
+      question.targetMidis.filter(
+        (m) => m < visibleKeyRange.minMidi || m > visibleKeyRange.maxMidi
+      ),
+    [question.targetMidis, visibleKeyRange]
   );
 
   useEffect(() => {
@@ -464,15 +479,13 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
       dimAccompanimentHand: false,
     };
 
-    engine.renderFrame(
+    engine.renderCleanKeyboardFrame(
       ctx,
       canvas.width,
       canvas.height,
       DUMMY_CHORD_MIDI,
       drillVisualizerConfig,
       0,
-      0.016,
-      true,
       overlay
     );
   }, [
@@ -526,34 +539,84 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
     const rect = canvas.getBoundingClientRect();
     const normX = (e.clientX - rect.left) / Math.max(1, rect.width);
     const normY = (e.clientY - rect.top) / Math.max(1, rect.height);
-    return engine.hitTestKeyboard(normX, normY, drillVisualizerConfig, DUMMY_CHORD_MIDI);
+    return engine.hitTestCleanKeyboard(normX, normY, drillVisualizerConfig, DUMMY_CHORD_MIDI);
   };
 
   const accuracyPct =
     hits + mistakes > 0 ? Math.round((hits / (hits + mistakes)) * 100) : 100;
 
+  const clampedKbRatio = Math.max(0.08, Math.min(0.38, config.keyboardHeightRatio));
+  const kbPercentHeight = Math.round(Math.max(10, Math.min(42, clampedKbRatio * 118)) * 10) / 10;
+
+  const handleKbResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onChangeKeyboardHeight) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    kbDragRef.current = { startY: e.clientY, origRatio: clampedKbRatio };
+    setDraggingKbHeight(true);
+  };
+
+  const handleKbResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!kbDragRef.current || !onChangeKeyboardHeight) return;
+    const containerH = stageRootRef.current?.getBoundingClientRect().height || 640;
+    const deltaRatio = (kbDragRef.current.startY - e.clientY) / Math.max(240, containerH);
+    const next = Math.max(0.08, Math.min(0.38, Number((kbDragRef.current.origRatio + deltaRatio).toFixed(2))));
+    onChangeKeyboardHeight(next);
+  };
+
+  const handleKbResizePointerUp = () => {
+    kbDragRef.current = null;
+    setDraggingKbHeight(false);
+  };
+
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-[#05060A]">
-      {/* Top HUD */}
-      <div className="px-4 py-2.5 bg-[#0E1017] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div
-          className={`text-xs font-medium truncate max-w-[420px] ${
-            status === 'correct'
-              ? 'text-emerald-400'
-              : status === 'wrong'
-              ? 'text-rose-400'
-              : 'text-zinc-200'
-          }`}
-        >
-          {L(feedback.cn, feedback.en)}
+    <div ref={stageRootRef} className="flex-1 flex flex-col min-h-0 bg-[#05060A]">
+      {/* Unified Compact Top HUD + Sub-mode Switcher */}
+      <div className="px-3.5 py-1.5 bg-[#0E1017] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08] shrink-0">
+            {(
+              [
+                { id: 'read-play', cn: '看和弦弹奏', en: 'Build & Play' },
+                { id: 'ear-choice', cn: '听和弦辨性质', en: 'Ear Quiz' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() =>
+                  onUpdateChordConfig((prev) => ({ ...prev, subMode: m.id }))
+                }
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  chordConfig.subMode === m.id
+                    ? 'bg-[#F2B705] text-[#08090D]'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                {L(m.cn, m.en)}
+              </button>
+            ))}
+          </div>
+
+          <div
+            className={`text-xs font-medium truncate max-w-[340px] hidden sm:block ${
+              status === 'correct'
+                ? 'text-emerald-400'
+                : status === 'wrong'
+                ? 'text-rose-400'
+                : 'text-zinc-300'
+            }`}
+          >
+            {L(feedback.cn, feedback.en)}
+          </div>
         </div>
 
-        <div className="flex items-center gap-4 text-xs font-mono tabular-nums shrink-0">
+        <div className="flex items-center gap-3 text-xs font-mono tabular-nums shrink-0">
           <div className="text-zinc-400">
-            {L('已通过', 'Passed')} <span className="text-white font-semibold">{hits}</span>
+            {L('通过', 'Pass')} <span className="text-white font-semibold">{hits}</span>
           </div>
           <div className="text-zinc-400">
-            {L('准确率', 'Accuracy')}{' '}
+            {L('准确', 'Acc')}{' '}
             <span
               className={`font-semibold ${
                 accuracyPct >= 90
@@ -566,51 +629,26 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
               {accuracyPct}%
             </span>
           </div>
-          <div className="text-zinc-400 flex items-center gap-1">
+          <div className="text-zinc-400 flex items-center gap-0.5">
             <Flame className="w-3.5 h-3.5 text-[#F2B705]" />
             <span className="text-[#F2B705] font-semibold">{streak}</span>
-            <span className="text-zinc-500">
+            <span className="text-zinc-500 hidden sm:inline">
               ({L(`最高 ${bestStreak}`, `Best ${bestStreak}`)})
             </span>
           </div>
         </div>
       </div>
 
-      {/* Main Prompt Card */}
-      <div className="flex-1 flex flex-col items-center justify-center p-5 sm:p-8 min-h-0 overflow-y-auto">
-        <div className="w-full max-w-2xl rounded-2xl border border-white/[0.08] bg-[#0B0D14] p-6 sm:p-8 flex flex-col items-center text-center shadow-2xl space-y-5">
-          {/* Sub-mode pills */}
-          <div className="flex items-center gap-1.5 p-1 rounded-xl bg-[#08090D] border border-white/[0.08]">
-            {(
-              [
-                { id: 'read-play', cn: '看和弦弹奏', en: 'Chord Build & Play' },
-                { id: 'ear-choice', cn: '听和弦辨性质', en: 'Chord Ear Quiz' },
-              ] as const
-            ).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() =>
-                  onUpdateChordConfig((prev) => ({ ...prev, subMode: m.id }))
-                }
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                  chordConfig.subMode === m.id
-                    ? 'bg-[#F2B705] text-[#08090D]'
-                    : 'text-zinc-400 hover:text-white'
-                }`}
-              >
-                {L(m.cn, m.en)}
-              </button>
-            ))}
-          </div>
-
+      {/* Main Prompt Card (my-auto prevents top clipping on compact laptop viewports) */}
+      <div className="flex-1 min-h-0 overflow-y-auto studio-scroll px-3.5 py-3 sm:px-6 sm:py-4 [@media(max-height:820px)]:py-2 flex flex-col">
+        <div className="my-auto mx-auto w-full max-w-2xl rounded-2xl border border-white/[0.08] bg-[#0B0D14] p-4 sm:p-6 [@media(max-height:820px)]:p-3.5 flex flex-col items-center text-center shadow-2xl space-y-3.5 [@media(max-height:820px)]:space-y-2.5">
           {chordConfig.subMode === 'read-play' ? (
             <>
-              <div className="space-y-1.5">
-                <div className="text-5xl sm:text-6xl font-bold tracking-tight text-white font-display">
+              <div className="space-y-1">
+                <div className="text-4xl sm:text-5xl [@media(max-height:820px)]:text-3xl font-bold tracking-tight text-white font-display">
                   {question.symbol}
                 </div>
-                <div className="text-sm text-zinc-400 flex items-center justify-center gap-2">
+                <div className="text-xs sm:text-sm text-zinc-400 flex items-center justify-center gap-2">
                   <span>{L(question.quality.cn, question.quality.en)}</span>
                   {question.inversion > 0 && (
                     <span className="px-2 py-0.5 rounded bg-[#F2B705]/15 border border-[#F2B705]/40 text-[#F2B705] text-xs font-semibold">
@@ -628,7 +666,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
                   return (
                     <div
                       key={`${m}-${idx}`}
-                      className={`min-w-[54px] px-3 py-2 rounded-xl border font-mono text-sm font-bold transition-all ${
+                      className={`min-w-[48px] px-2.5 py-1.5 [@media(max-height:820px)]:py-1 rounded-xl border font-mono text-sm font-bold transition-all ${
                         hit
                           ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 scale-105'
                           : 'bg-[#08090D] border-white/[0.1] text-zinc-400'
@@ -642,19 +680,19 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
             </>
           ) : (
             <>
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-[#F2B705]/10 border border-[#F2B705]/30 text-[#F2B705] text-xs font-semibold">
                   <Music2 className="w-3.5 h-3.5" />
                   {status === 'active'
                     ? L(`根音：${ROOT_LABELS[question.rootPc]}（听辨性质）`, `Root: ${ROOT_LABELS[question.rootPc]} (Identify Quality)`)
                     : `${question.symbol} · ${L(question.quality.cn, question.quality.en)}`}
                 </div>
-                <div className="text-2xl sm:text-3xl font-bold text-white">
+                <div className="text-2xl sm:text-3xl [@media(max-height:820px)]:text-xl font-bold text-white">
                   {status === 'active' ? '?' : question.symbol}
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 w-full max-w-md">
+              <div className="grid grid-cols-2 gap-2 w-full max-w-md">
                 {question.options.map((opt) => {
                   const isTarget = opt.id === question.quality.id;
                   const isPicked = selectedChoiceId === opt.id;
@@ -676,7 +714,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
                       type="button"
                       disabled={status !== 'active'}
                       onClick={() => handleEarChoice(opt)}
-                      className={`p-3 rounded-xl border text-left transition-all ${btnStyle}`}
+                      className={`p-2.5 [@media(max-height:820px)]:p-2 rounded-xl border text-left transition-all ${btnStyle}`}
                     >
                       <div className="text-sm font-bold flex items-center justify-between">
                         <span>
@@ -698,11 +736,11 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
           )}
 
           {/* Action Row */}
-          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
             <button
               type="button"
               onClick={() => playChordAudio(question.targetMidis, 'block')}
-              className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors"
+              className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-semibold text-white flex items-center gap-1.5 transition-colors"
             >
               <Volume2 className="w-3.5 h-3.5 text-[#F2B705]" />
               {L('齐奏试听', 'Play Block')}
@@ -710,7 +748,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
             <button
               type="button"
               onClick={() => playChordAudio(question.targetMidis, 'arpeggio')}
-              className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 transition-colors"
+              className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 transition-colors"
             >
               <Sparkles className="w-3.5 h-3.5 text-sky-400" />
               {L('分解琶音', 'Arpeggio')}
@@ -718,7 +756,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
             <button
               type="button"
               onClick={() => setRevealedHint((v) => !v)}
-              className={`px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+              className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors ${
                 revealedHint
                   ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
                   : 'bg-[#08090D] border-white/[0.1] text-zinc-300 hover:text-white'
@@ -730,7 +768,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
             <button
               type="button"
               onClick={() => nextQuestion(true)}
-              className="px-3.5 py-2 rounded-xl bg-[#F2B705] hover:bg-[#F5C531] text-[#08090D] text-xs font-bold flex items-center gap-1.5 transition-colors"
+              className="px-3 py-1.5 rounded-xl bg-[#F2B705] hover:bg-[#F5C531] text-[#08090D] text-xs font-bold flex items-center gap-1.5 transition-colors"
             >
               <SkipForward className="w-3.5 h-3.5" />
               {L('下一题', 'Next')}
@@ -743,7 +781,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
                 setStreak(0);
                 nextQuestion(true);
               }}
-              className="px-2.5 py-2 rounded-xl border border-white/[0.08] text-zinc-400 hover:text-white transition-colors"
+              className="px-2 py-1.5 rounded-xl border border-white/[0.08] text-zinc-400 hover:text-white transition-colors"
               title={L('重置计分', 'Reset Score')}
             >
               <RotateCcw className="w-3.5 h-3.5" />
@@ -752,8 +790,51 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
         </div>
       </div>
 
-      {/* Bottom Interactive Piano Keyboard */}
-      <div className="h-[150px] sm:h-[180px] shrink-0 border-t border-white/[0.08] bg-[#08090D] relative">
+      {/* Bottom Interactive Piano Keyboard with Drag-Resize Top Edge */}
+      <div
+        className="shrink-0 border-t border-white/[0.08] bg-[#08090D] relative"
+        style={{ height: `${kbPercentHeight}%`, minHeight: '86px', maxHeight: '280px' }}
+      >
+        {onChangeKeyboardHeight && (
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label={L('拖动调节钢琴键盘高度', 'Drag to resize piano keyboard height')}
+            aria-valuenow={Math.round(clampedKbRatio * 100)}
+            onPointerDown={handleKbResizePointerDown}
+            onPointerMove={handleKbResizePointerMove}
+            onPointerUp={handleKbResizePointerUp}
+            onPointerCancel={handleKbResizePointerUp}
+            className="absolute -top-1.5 inset-x-0 h-3 z-20 cursor-ns-resize group flex items-center justify-center"
+            title={L('上下拖拽调节钢琴高度', 'Drag vertically to resize keyboard height')}
+          >
+            <div
+              className={`h-0.5 w-14 rounded-full transition-colors ${
+                draggingKbHeight
+                  ? 'bg-[#F2B705]'
+                  : 'bg-white/20 group-hover:bg-[#F2B705]/80'
+              }`}
+            />
+            {draggingKbHeight && (
+              <span className="absolute -top-6 px-2 py-0.5 rounded bg-[#0E1017]/95 border border-[#F2B705]/60 text-[10px] font-mono font-semibold text-[#F2B705] shadow-lg pointer-events-none whitespace-nowrap">
+                {L(
+                  `↕ 钢琴高度 ${Math.round(clampedKbRatio * 100)}%`,
+                  `↕ Piano Height ${Math.round(clampedKbRatio * 100)}%`
+                )}
+              </span>
+            )}
+          </div>
+        )}
+
+        {outOfRangeChordMidis.length > 0 && (
+          <div className="absolute top-1.5 right-2 z-10 px-2 py-0.5 rounded bg-amber-950/90 border border-amber-500/40 text-[10px] text-amber-200 pointer-events-none">
+            {L(
+              `和弦音 ${outOfRangeChordMidis.map((m) => midiToNoteName(m)).join('/')} 超出当前键盘范围，可调宽键数或用 MIDI 弹奏`,
+              `${outOfRangeChordMidis.map((m) => midiToNoteName(m)).join('/')} outside visible keys — widen range or use MIDI`
+            )}
+          </div>
+        )}
+
         <canvas
           ref={canvasRef}
           onPointerDown={(e) => {

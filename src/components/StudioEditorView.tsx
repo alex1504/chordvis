@@ -109,6 +109,7 @@ import {
 } from '../types/visualizer';
 import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import { InstrumentSelector } from './InstrumentSelector';
+import { KeyboardRangeHeightControl } from './KeyboardRangeHeightControl';
 import { LanguageToggle } from './LanguageToggle';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 import { StudioTimelineBar, StudioTimelineBarHandle } from './StudioTimelineBar';
@@ -3308,23 +3309,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       />
                       {config.showKeyboard && (
                         <>
-                          <SliderControl
-                            label={
-                              config.layoutMode === 'scroll'
-                                ? L('钢琴键盘宽度', 'Keyboard Width')
-                                : L('底部钢琴高度', 'Keyboard Height')
-                            }
-                            value={config.keyboardHeightRatio}
-                            min={0.08}
-                            max={0.38}
-                            step={0.01}
-                            display={`${Math.round(config.keyboardHeightRatio * 100)}% (${Math.round(
-                              config.keyboardHeightRatio * 1080
-                            )}px)`}
-                            onChange={(v) => updateConfig('keyboardHeightRatio', v)}
-                          />
-
-                          <div className="pt-3 border-t border-white/[0.08] space-y-3">
+                          <div className="pt-2 border-t border-white/[0.08] space-y-3">
                             <ToggleControl
                               label={L('显示琴键标签', 'Show Key Labels')}
                               checked={config.showKeyLabels ?? true}
@@ -3394,36 +3379,29 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   )}
 
                 <div className="pt-3 border-t border-white/[0.08]">
-                  <span className="block text-xs font-medium text-zinc-300 mb-2">
-                    {L('键盘键数与音域范围', 'Keyboard Range')}
-                  </span>
-                  <div className="grid grid-cols-2 gap-2">
-                    {(
-                      [
-                        { id: 'full88', label: L('88 键全音域', '88-Key Full'), sub: L('A0 – C8 (默认)', 'A0 – C8 (Default)') },
-                        { id: 'keys76', label: L('76 键标准', '76-Key Standard'), sub: 'E1 – G7' },
-                        { id: 'keys61', label: L('61 键标准', '61-Key Compact'), sub: 'C2 – C7' },
-                        { id: 'auto', label: L('智能贴合曲目', 'Auto-Fit Song'), sub: L('自适应音域', 'Adaptive span') },
-                      ] as { id: KeyRangeMode; label: string; sub: string }[]
-                    ).map((opt) => {
-                      const active = config.keyRangeMode === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => updateConfig('keyRangeMode', opt.id)}
-                          className={`px-3 py-2 rounded-lg border text-left transition-colors ${
-                            active
-                              ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
-                              : 'bg-[#08090D] border-white/[0.08] text-zinc-300 hover:border-white/20'
-                          }`}
-                        >
-                          <div className="text-xs font-medium">{opt.label}</div>
-                          <div className="text-[11px] font-mono text-zinc-500 mt-0.5">{opt.sub}</div>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <KeyboardRangeHeightControl
+                    config={config}
+                    onChange={(patch) =>
+                      commitConfigChange((prev) => ({ ...prev, ...patch }), 'keyboardRangeHeight')
+                    }
+                    showAutoOption
+                    show1080pPxHint
+                    showHeightControl={
+                      config.showKeyboard &&
+                      config.layoutMode !== 'radial' &&
+                      config.layoutMode !== 'mirror' &&
+                      config.layoutMode !== 'orbit' &&
+                      config.layoutMode !== 'tunnel' &&
+                      config.layoutMode !== 'kaleidoscope' &&
+                      config.layoutMode !== 'vortex' &&
+                      config.layoutMode !== 'helix'
+                    }
+                    heightLabel={
+                      config.layoutMode === 'scroll'
+                        ? L('钢琴键盘宽度', 'Keyboard Width')
+                        : L('底部钢琴高度', 'Keyboard Height')
+                    }
+                  />
                 </div>
                 {/* Visual Fingering Offset integrated cleanly inside Keys tab */}
                 {(() => {
