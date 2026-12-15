@@ -1022,18 +1022,9 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       rafId = requestAnimationFrame(tick);
     };
 
-    wakeLoopRef.current = scheduleNextFrame;
-
-    syncCanvasSize();
-    const resizeObserver = new ResizeObserver(() => {
-      if (resizeRafId) return;
-      resizeRafId = requestAnimationFrame(syncCanvasSize);
-    });
-    resizeObserver.observe(canvas);
-
-    const tick = (now: number) => {
+    function tick(now: number) {
       rafId = 0;
-      if (disposed) return;
+      if (disposed || !canvas) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - lastPerf) / 1000));
       lastPerf = now;
 
@@ -1206,7 +1197,15 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       if (shouldKeepRunning()) {
         rafId = requestAnimationFrame(tick);
       }
-    };
+    }
+
+    wakeLoopRef.current = scheduleNextFrame;
+    syncCanvasSize();
+    const resizeObserver = new ResizeObserver(() => {
+      if (resizeRafId) return;
+      resizeRafId = requestAnimationFrame(syncCanvasSize);
+    });
+    resizeObserver.observe(canvas);
 
     scheduleNextFrame();
     return () => {

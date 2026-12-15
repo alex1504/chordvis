@@ -153,8 +153,6 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
       rafId = requestAnimationFrame(tick);
     };
 
-    wakeLoopRef.current = scheduleNextFrame;
-
     const syncCanvasSize = () => {
       resizeRafId = 0;
       if (!canvas || disposed) return;
@@ -170,31 +168,6 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
         scheduleNextFrame();
       }
     };
-    syncCanvasSize();
-    const resizeObserver = new ResizeObserver(() => {
-      if (resizeRafId) return;
-      resizeRafId = requestAnimationFrame(syncCanvasSize);
-    });
-    resizeObserver.observe(canvas);
-
-    let intersectionObserver: IntersectionObserver | null = null;
-    if (pauseWhenOffscreen && typeof IntersectionObserver !== 'undefined') {
-      intersectionObserver = new IntersectionObserver(
-        (entries) => {
-          const entry = entries[0];
-          if (entry) {
-            const becameVisible = !isVisible && entry.isIntersecting;
-            isVisible = entry.isIntersecting;
-            if (becameVisible) {
-              needsRenderRef.current = true;
-              scheduleNextFrame();
-            }
-          }
-        },
-        { rootMargin: '120px' }
-      );
-      intersectionObserver.observe(canvas);
-    }
 
     function tick(now: number) {
       rafId = 0;
@@ -292,7 +265,34 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
       if (!endedNow && shouldKeepRunning()) {
         rafId = requestAnimationFrame(tick);
       }
-    };
+    }
+
+    wakeLoopRef.current = scheduleNextFrame;
+    syncCanvasSize();
+    const resizeObserver = new ResizeObserver(() => {
+      if (resizeRafId) return;
+      resizeRafId = requestAnimationFrame(syncCanvasSize);
+    });
+    resizeObserver.observe(canvas);
+
+    let intersectionObserver: IntersectionObserver | null = null;
+    if (pauseWhenOffscreen && typeof IntersectionObserver !== 'undefined') {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry) {
+            const becameVisible = !isVisible && entry.isIntersecting;
+            isVisible = entry.isIntersecting;
+            if (becameVisible) {
+              needsRenderRef.current = true;
+              scheduleNextFrame();
+            }
+          }
+        },
+        { rootMargin: '120px' }
+      );
+      intersectionObserver.observe(canvas);
+    }
 
     scheduleNextFrame();
 

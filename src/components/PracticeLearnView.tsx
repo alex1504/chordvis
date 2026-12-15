@@ -1502,9 +1502,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       rafId = requestAnimationFrame(tick);
     };
 
-    wakeLoopRef.current = scheduleNextFrame;
-
-    const tick = (now: number) => {
+    function tick(now: number) {
       rafId = 0;
       if (disposed) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - lastPerf) / 1000));
@@ -1704,8 +1702,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       if (shouldKeepRunning()) {
         rafId = requestAnimationFrame(tick);
       }
-    };
+    }
 
+    wakeLoopRef.current = scheduleNextFrame;
     scheduleNextFrame();
     return () => {
       disposed = true;
