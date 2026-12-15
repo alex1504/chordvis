@@ -10,6 +10,7 @@ import {
   Pause,
   Play,
   Search,
+  Star,
   Trash2,
   Upload,
   Volume2,
@@ -19,6 +20,7 @@ import { MidiAudioEngine } from '../lib/audioEngine';
 import { DEMO_MIDI_TRACKS } from '../lib/demoMidis';
 import { useI18n } from '../lib/i18n';
 import { parseMidiFile } from '../lib/midiParser';
+import { getFavoritePresetIds, toggleFavoritePresetId } from '../lib/storage';
 import {
   getCategoryName,
   getDemoTrackDisplay,
@@ -64,7 +66,7 @@ interface PresetGalleryViewProps {
 }
 
 type LayoutFilter = 'all' | VisualizerLayoutMode;
-type SceneFilter = 'all' | 'latest' | 'teaching' | 'bottom-kb' | 'cosmic';
+type SceneFilter = 'all' | 'favorites' | 'latest' | 'teaching' | 'bottom-kb' | 'cosmic';
 type SortMode = 'recommended' | 'newest' | 'category' | 'variants' | 'name';
 
 const LATEST_COUNT = PRESET_FAMILIES.filter((f) => f.releaseOrder >= 3).length;
@@ -110,6 +112,17 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
   const [sceneFilter, setSceneFilter] = useState<SceneFilter>('all');
   const [sortBy, setSortBy] = useState<SortMode>('recommended');
   const [searchQuery, setSearchQuery] = useState('');
+  const [favoritePresetIds, setFavoritePresetIds] = useState<string[]>(() =>
+    getFavoritePresetIds()
+  );
+  const favoriteSet = useMemo(() => new Set(favoritePresetIds), [favoritePresetIds]);
+  const favoriteFamilyCount = useMemo(
+    () => PRESET_FAMILIES.filter((f) => f.variants.some((v) => favoriteSet.has(v.id))).length,
+    [favoriteSet]
+  );
+  const handleToggleFavorite = (presetId: string) => {
+    setFavoritePresetIds(toggleFavoritePresetId(presetId));
+  };
 
   const [isTheaterOpen, setIsTheaterOpen] = useState(false);
   const [stagePlaying, setStagePlaying] = useState(false);
@@ -266,6 +279,9 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
       if (layoutFilter !== 'all' && family.layoutMode !== layoutFilter) {
         return false;
       }
+      if (sceneFilter === 'favorites' && !family.variants.some((v) => favoriteSet.has(v.id))) {
+        return false;
+      }
       if (sceneFilter === 'latest' && family.releaseOrder < 3) return false;
       if (sceneFilter === 'teaching' && family.category !== 'teaching') return false;
       if (sceneFilter === 'bottom-kb' && !family.hasBottomKeyboard) return false;
@@ -313,7 +329,7 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
         locale === 'cn' ? 'zh-Hans-CN' : 'en-US'
       );
     });
-  }, [layoutFilter, sceneFilter, sortBy, searchQuery, locale]);
+  }, [layoutFilter, sceneFilter, sortBy, searchQuery, locale, favoriteSet]);
 
   const handlePageDragEnter = (e: React.DragEvent) => {
     if (!onQuickDropMidi || !e.dataTransfer.types.includes('Files')) return;
@@ -634,6 +650,7 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
                 {(
                   [
                     { id: 'all', label: L(`全部 ${PRESET_FAMILIES.length} 类`, `All ${PRESET_FAMILIES.length}`) },
+                    { id: 'favorites', label: L(`★ 收藏 (${favoriteFamilyCount})`, `★ Favorites (${favoriteFamilyCount})`) },
                     { id: 'latest', label: L(`最新上线 (${LATEST_COUNT})`, `New (${LATEST_COUNT})`) },
                     { id: 'teaching', label: L('教学专用', 'Teaching') },
                     { id: 'bottom-kb', label: L(`带底部钢琴 (${BOTTOM_KB_COUNT})`, `With Piano (${BOTTOM_KB_COUNT})`) },
@@ -806,17 +823,41 @@ export const PresetGalleryView: React.FC<PresetGalleryViewProps> = ({
                           <h3 className="font-display text-lg font-semibold text-white truncate">
                             {familyName}
                           </h3>
-                          <span
-                            className={`text-[11px] font-mono shrink-0 ${
-                              isLatest
-                                ? 'text-[#F2B705]'
-                                : isTeaching
-                                ? 'text-sky-400'
-                                : 'text-zinc-500'
-                            }`}
-                          >
-                            {badgeText}
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`text-[11px] font-mono ${
+                                isLatest
+                                  ? 'text-[#F2B705]'
+                                  : isTeaching
+                                  ? 'text-sky-400'
+                                  : 'text-zinc-500'
+                              }`}
+                            >
+                              {badgeText}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleFavorite(activeVariant.id)}
+                              className={`p-1 rounded-md transition-colors ${
+                                favoriteSet.has(activeVariant.id)
+                                  ? 'text-[#F2B705] bg-[#F2B705]/15'
+                                  : 'text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]'
+                              }`}
+                              title={
+                                favoriteSet.has(activeVariant.id)
+                                  ? L('取消收藏此预设变体', 'Remove from favorites')
+                                  : L('收藏此预设变体（可在工作室顶部快速选用）', 'Favorite this preset variant')
+                              }
+                              aria-label={L('收藏预设', 'Favorite preset')}
+                              aria-pressed={favoriteSet.has(activeVariant.id)}
+                            >
+                              <Star
+                                className={`w-3.5 h-3.5 ${
+                                  favoriteSet.has(activeVariant.id) ? 'fill-[#F2B705]' : ''
+                                }`}
+                              />
+                            </button>
+                          </div>
                         </div>
 
                         <div className="text-xs text-[#F2B705]/90 mt-1 truncate">

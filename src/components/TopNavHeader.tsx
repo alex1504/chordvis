@@ -5,6 +5,7 @@ import { buildAppHref } from '../lib/seoData';
 import { AppView, SavedProject } from '../types/visualizer';
 import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import { LanguageToggle } from './LanguageToggle';
+import { PWAInstallButton } from './PwaControls';
 
 interface TopNavHeaderProps {
   currentView: Exclude<AppView, 'editor'>;
@@ -131,6 +132,8 @@ export const TopNavHeader: React.FC<TopNavHeaderProps> = ({
           >
             <GitHubIcon className="w-4 h-4" />
           </a>
+
+          <PWAInstallButton />
 
           <LanguageToggle compact />
 

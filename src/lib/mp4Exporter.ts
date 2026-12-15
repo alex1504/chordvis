@@ -11,7 +11,10 @@ import {
   VisualizerConfig,
 } from '../types/visualizer';
 import { renderMidiToAudioBuffer } from './audioEngine';
-import { decodeCustomAudioTo48kStereoBuffer } from './hardwareAudioRecorder';
+import {
+  decodeCustomAudioTo48kStereoBuffer,
+  encodeStereoWav,
+} from './hardwareAudioRecorder';
 import { tl } from './i18n';
 import { getInstrumentName, normalizeInstrumentId } from './instruments';
 import { VisualizerEngine, preloadPackagingAssets } from './visualizerEngine';
@@ -1045,3 +1048,87 @@ async function exportViaMediaRecorderFallback(params: {
     usedFallback: true,
   };
 }
+
+export interface WavExportOptions {
+  projectName: string;
+  parsedMidi: ParsedMidi;
+  clipRange?: ExportClipRange | null;
+  audioSourceMode?: ProjectAudioSource;
+  instrumentId?: InstrumentId;
+  customAudioBytes?: Uint8Array;
+  customAudioOffsetSec?: number;
+  signal?: AbortSignal;
+  onProgress?: (fraction: number) => void;
+}
+
+export async function exportMidiToWav(
+  options: WavExportOptions
+): Promise<{ blob: Blob; filename: string; sizeMB: string }> {
+  const {
+    projectName,
+    parsedMidi,
+    clipRange,
+    audioSourceMode = 'synth',
+    instrumentId = 'piano',
+    customAudioBytes,
+    customAudioOffsetSec = 0,
+    signal,
+    onProgress,
+  } = options;
+
+  const hasClip =
+    Boolean(clipRange) &&
+    Number.isFinite(clipRange!.startSec) &&
+    Number.isFinite(clipRange!.endSec) &&
+    clipRange!.endSec > clipRange!.startSec + 0.25;
+  const clipStartSec = hasClip ? Math.max(0, clipRange!.startSec) : 0;
+  const clipEndSec = hasClip
+    ? Math.min(parsedMidi.duration, clipRange!.endSec)
+    : parsedMidi.duration;
+  const span = Math.max(0.5, clipEndSec - clipStartSec);
+  const leadIn = 0.15;
+  const tailOut = 1.4;
+  const totalDur = span + leadIn + tailOut;
+
+  let audioBuffer: AudioBuffer;
+  if (audioSourceMode === 'custom' && customAudioBytes && customAudioBytes.byteLength > 0) {
+    onProgress?.(0.25);
+    audioBuffer = await decodeCustomAudioTo48kStereoBuffer(
+      customAudioBytes,
+      totalDur,
+      leadIn,
+      customAudioOffsetSec - clipStartSec
+    );
+    onProgress?.(0.85);
+  } else {
+    audioBuffer = await renderMidiToAudioBuffer(parsedMidi, leadIn, tailOut, 48000, {
+      signal,
+      onProgress: (f) => onProgress?.(f * 0.9),
+      clipStartSec: hasClip ? clipStartSec : undefined,
+      clipEndSec: hasClip ? clipEndSec : undefined,
+      instrumentId: normalizeInstrumentId(instrumentId),
+    });
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('Export aborted', 'AbortError');
+  }
+
+  const left = audioBuffer.getChannelData(0);
+  const right = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : left;
+  const wavBytes = encodeStereoWav(left, right, audioBuffer.sampleRate);
+  onProgress?.(1);
+
+  const safeBase = (projectName || parsedMidi.name || 'chordvis')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .trim();
+  const clipSuffix = hasClip ? '_clip' : '';
+  const instSuffix = audioSourceMode === 'custom' ? '_audio' : `_${normalizeInstrumentId(instrumentId)}`;
+  const blob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+  return {
+    blob,
+    filename: `${safeBase}${instSuffix}${clipSuffix}_48k.wav`,
+    sizeMB: (blob.size / (1024 * 1024)).toFixed(1),
+  };
+}
+

@@ -6,8 +6,11 @@ import React, {
   useImperativeHandle,
   useMemo,
   useRef,
+  useState,
 } from 'react';
 import {
+  Bookmark,
+  Music2,
   Pause,
   Play,
   Repeat,
@@ -18,9 +21,11 @@ import {
 } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import { KEY_SIGNATURE_OPTIONS, getVisualSemitoneShift } from '../lib/presets';
+import { analyzeMidiMeasureScore } from '../lib/scoreNotation';
 import {
   ParsedMidi,
   ProjectAudioSource,
+  ProjectBookmark,
   VisualizerConfig,
 } from '../types/visualizer';
 
@@ -53,6 +58,10 @@ interface StudioTimelineBarProps {
   onSetClipEnd: () => void;
   onToggleLoopClip: () => void;
   onClearClip: () => void;
+  bookmarks?: ProjectBookmark[];
+  onAddBookmark?: () => void;
+  onRenameBookmark?: (id: string, label: string) => void;
+  onDeleteBookmark?: (id: string) => void;
 }
 
 const MINIMAP_BUCKETS = 96;
@@ -90,11 +99,18 @@ export const StudioTimelineBar = memo(
       onSetClipEnd,
       onToggleLoopClip,
       onClearClip,
+      bookmarks = [],
+      onAddBookmark,
+      onRenameBookmark,
+      onDeleteBookmark,
     },
     ref
   ) {
     const { L } = useI18n();
     const maxTimeline = Math.max(1, parsedMidi.duration + 1.5);
+    const [showChordTrack, setShowChordTrack] = useState(false);
+    const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
+    const [editingBookmarkText, setEditingBookmarkText] = useState('');
 
     const timeLabelRef = useRef<HTMLSpanElement | null>(null);
     const playedFillRef = useRef<HTMLDivElement | null>(null);
@@ -193,8 +209,144 @@ export const StudioTimelineBar = memo(
 
     const visualShift = getVisualSemitoneShift(config);
 
+    // Lightweight bar-level chord progression tags when chord strip is toggled on
+    const chordStripTags = useMemo(() => {
+      if (!showChordTrack) return [];
+      const analyzed = analyzeMidiMeasureScore(
+        parsedMidi,
+        config.fingeringDisplayKey ?? 0,
+        { chordGranularity: 'bar', semitoneShift: visualShift }
+      );
+      const tags: Array<{ time: number; pct: number; symbol: string }> = [];
+      let lastPct = -10;
+      let lastSymbol = '';
+      for (const m of analyzed.measures) {
+        const slot = m.chords[0];
+        if (!slot || !slot.symbol || slot.symbol === '—') continue;
+        const pct = Math.min(97, Math.max(0.5, (slot.time / maxTimeline) * 100));
+        if (slot.symbol === lastSymbol && pct - lastPct < 8) continue;
+        if (pct - lastPct < 4.2) continue;
+        tags.push({ time: slot.time, pct, symbol: slot.symbol });
+        lastPct = pct;
+        lastSymbol = slot.symbol;
+      }
+      return tags;
+    }, [showChordTrack, parsedMidi, config.fingeringDisplayKey, visualShift, maxTimeline]);
+
+    const sortedBookmarks = useMemo(
+      () => [...bookmarks].sort((a, b) => a.timeSec - b.timeSec),
+      [bookmarks]
+    );
+
     return (
-      <div className="px-4 sm:px-5 py-2.5 bg-[#0C0E14] border-t border-white/[0.08] flex flex-wrap items-center gap-3 shrink-0">
+      <div className="px-4 sm:px-5 py-2.5 bg-[#0C0E14] border-t border-white/[0.08] flex flex-col gap-2 shrink-0">
+        {/* Optional Chord Progression Strip + Section Bookmarks Chip Row */}
+        {(showChordTrack || sortedBookmarks.length > 0) && (
+          <div className="space-y-1.5">
+            {showChordTrack && (
+              <div className="flex items-center gap-2.5">
+                <span className="text-[10px] font-mono text-[#F2B705] w-11 text-right shrink-0">
+                  {L('和弦轨', 'Chords')}
+                </span>
+                <div className="relative flex-1 h-5 rounded bg-[#08090D] border border-white/[0.06] overflow-hidden">
+                  {chordStripTags.length === 0 ? (
+                    <span className="absolute inset-0 flex items-center justify-center text-[10px] text-zinc-500">
+                      {L('当前 MIDI 暂无足够和声形成和弦轨', 'No clear chord progression detected')}
+                    </span>
+                  ) : (
+                    chordStripTags.map((tag, idx) => (
+                      <button
+                        key={`${tag.time}-${idx}`}
+                        type="button"
+                        onClick={() => onScrub(tag.time)}
+                        style={{ left: `${tag.pct}%` }}
+                        className="absolute top-0.5 bottom-0.5 px-1 rounded text-[10px] font-mono font-semibold text-[#F2B705]/90 hover:text-[#08090D] hover:bg-[#F2B705] transition-colors whitespace-nowrap"
+                        title={`${tag.symbol} @ ${formatTime(tag.time)}`}
+                      >
+                        {tag.symbol}
+                      </button>
+                    ))
+                  )}
+                </div>
+                <span className="w-11 shrink-0" aria-hidden="true" />
+              </div>
+            )}
+
+            {sortedBookmarks.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[10px] font-mono text-sky-400 shrink-0 mr-1">
+                  {L('段落书签:', 'Bookmarks:')}
+                </span>
+                {sortedBookmarks.map((bm) => {
+                  const isEditing = editingBookmarkId === bm.id;
+                  return (
+                    <div
+                      key={bm.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/12 border border-sky-400/30 text-[11px] text-sky-200"
+                    >
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          value={editingBookmarkText}
+                          autoFocus
+                          onChange={(e) => setEditingBookmarkText(e.target.value)}
+                          onBlur={() => {
+                            if (editingBookmarkText.trim()) {
+                              onRenameBookmark?.(bm.id, editingBookmarkText.trim());
+                            }
+                            setEditingBookmarkId(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              if (editingBookmarkText.trim()) {
+                                onRenameBookmark?.(bm.id, editingBookmarkText.trim());
+                              }
+                              setEditingBookmarkId(null);
+                            } else if (e.key === 'Escape') {
+                              setEditingBookmarkId(null);
+                            }
+                          }}
+                          className="w-20 bg-[#08090D] text-white text-[11px] px-1 rounded border border-sky-400/60 focus:outline-none"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onScrub(bm.timeSec)}
+                          onDoubleClick={() => {
+                            setEditingBookmarkId(bm.id);
+                            setEditingBookmarkText(bm.label);
+                          }}
+                          className="hover:text-white transition-colors flex items-center gap-1"
+                          title={L(
+                            `单击跳转到 ${formatTime(bm.timeSec)} · 双击重命名`,
+                            `Click to jump to ${formatTime(bm.timeSec)} · Double-click to rename`
+                          )}
+                        >
+                          <span className="font-medium">{bm.label}</span>
+                          <span className="font-mono text-[10px] text-sky-300/80">
+                            {formatTime(bm.timeSec)}
+                          </span>
+                        </button>
+                      )}
+                      {onDeleteBookmark && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteBookmark(bm.id)}
+                          className="text-sky-300/60 hover:text-rose-300 transition-colors"
+                          aria-label={L('删除书签', 'Delete bookmark')}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3">
         {/* Play / Restart */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
@@ -260,6 +412,20 @@ export const StudioTimelineBar = memo(
               />
             )}
 
+            {/* Section Bookmark Pins */}
+            {sortedBookmarks.map((bm) => {
+              const pct = Math.min(100, Math.max(0, (bm.timeSec / maxTimeline) * 100));
+              return (
+                <div
+                  key={bm.id}
+                  style={{ left: `${pct}%` }}
+                  className="absolute top-0.5 bottom-0.5 w-0.5 bg-sky-400/90 pointer-events-none"
+                >
+                  <span className="absolute -top-0.5 -left-1 w-2.5 h-2.5 rotate-45 bg-sky-400 border border-[#08090D] block" />
+                </div>
+              );
+            })}
+
             {/* Imperatively-updated Playhead Needle */}
             <div
               ref={playheadRef}
@@ -286,9 +452,9 @@ export const StudioTimelineBar = memo(
           </span>
         </div>
 
-      {/* A-B Clip Range & Loop Controls */}
+      {/* A-B Clip Range & Loop Controls (accessible on all viewports) */}
       <div
-        className="hidden md:flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08] shrink-0"
+        className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08] shrink-0"
         role="group"
         aria-label={L('A-B 片段循环与截取控制', 'A-B Clip loop and export range')}
       >
@@ -344,6 +510,35 @@ export const StudioTimelineBar = memo(
         )}
       </div>
 
+      {/* Chord Strip Toggle & Bookmark Pin Button */}
+      <div className="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          onClick={() => setShowChordTrack((v) => !v)}
+          aria-pressed={showChordTrack}
+          className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+            showChordTrack
+              ? 'border-[#F2B705]/60 bg-[#F2B705]/15 text-[#F2B705]'
+              : 'border-white/[0.08] bg-[#08090D] text-zinc-400 hover:text-white'
+          }`}
+          title={L('显示/隐藏时间轴上方和弦进行条（点击和弦可跳转）', 'Toggle chord progression strip above timeline')}
+        >
+          <Music2 className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">{L('和弦轨', 'Chords')}</span>
+        </button>
+        {onAddBookmark && (
+          <button
+            type="button"
+            onClick={onAddBookmark}
+            className="px-2 py-1.5 rounded-lg border border-white/[0.08] bg-[#08090D] text-zinc-400 hover:text-sky-300 hover:border-sky-400/40 text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap"
+            title={L('在当前位置添加段落书签 (快捷键 B)，将自动同步至练习模式', 'Add section bookmark at playhead (B) — syncs to Practice')}
+          >
+            <Bookmark className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{L('+书签', '+Pin')}</span>
+          </button>
+        )}
+      </div>
+
       {/* Speed & Volume */}
       <div className="flex items-center gap-2.5 shrink-0">
         <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.07]">
@@ -363,7 +558,7 @@ export const StudioTimelineBar = memo(
           ))}
         </div>
 
-        <div className="hidden sm:flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={onToggleMuted}
@@ -384,14 +579,14 @@ export const StudioTimelineBar = memo(
             step={0.05}
             value={muted ? 0 : volume}
             onChange={(e) => onChangeVolume(parseFloat(e.target.value))}
-            className="studio-slider w-16"
+            className="studio-slider w-12 sm:w-16"
             aria-label={L('音量', 'Volume')}
           />
         </div>
 
         {hasCustomAudio && (
           <div
-            className="hidden sm:flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08]"
+            className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#08090D] border border-white/[0.08]"
             title={L(
               '切换试听电钢原声/自定义音轨或网页合成音色',
               'Switch between real/custom audio track and built-in piano synth'
@@ -435,6 +630,7 @@ export const StudioTimelineBar = memo(
             {visualShift > 0 ? `+${visualShift}` : visualShift})
           </span>
         )}
+      </div>
       </div>
     </div>
   );

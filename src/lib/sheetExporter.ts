@@ -10,6 +10,19 @@ import {
 } from './scoreNotation';
 
 export type SheetExportTheme = 'paper' | 'dark';
+export type SheetExportLayout = 'dual' | 'staff' | 'jianpu';
+
+export interface SheetExportOptions {
+  theme?: SheetExportTheme;
+  layout?: SheetExportLayout;
+}
+
+export interface SheetRenderSummary {
+  totalBars: number;
+  renderedBars: number;
+  truncated: boolean;
+  pageCount: number;
+}
 
 interface SheetPalette {
   bg: string;
@@ -17,6 +30,7 @@ interface SheetPalette {
   muted: string;
   border: string;
   staffLine: string;
+  clef: string;
   chord: string;
   rhNote: string;
   lhNote: string;
@@ -31,6 +45,7 @@ const PAPER_PALETTE: SheetPalette = {
   muted: '#4B5563',
   border: '#D1D5DB',
   staffLine: '#9CA3AF',
+  clef: '#1F2937',
   chord: '#B45309',
   rhNote: '#111827',
   lhNote: '#1D4ED8',
@@ -44,7 +59,8 @@ const DARK_PALETTE: SheetPalette = {
   title: '#FFFFFF',
   muted: '#9CA3AF',
   border: 'rgba(255,255,255,0.12)',
-  staffLine: 'rgba(255,255,255,0.22)',
+  staffLine: 'rgba(255,255,255,0.24)',
+  clef: '#E4E4E7',
   chord: '#F2B705',
   rhNote: '#F4F4F5',
   lhNote: '#7DD3FC',
@@ -52,6 +68,103 @@ const DARK_PALETTE: SheetPalette = {
   barNum: '#71717A',
   rowStripe: 'rgba(255,255,255,0.025)',
 };
+
+// Standard major key signature sharp/flat count by tonic pitch class (0=C .. 11=B)
+const KEY_SIG_ACCIDENTALS: Record<number, { type: 'sharp' | 'flat'; count: number }> = {
+  0: { type: 'sharp', count: 0 },
+  1: { type: 'flat', count: 5 },  // Db
+  2: { type: 'sharp', count: 2 }, // D
+  3: { type: 'flat', count: 3 },  // Eb
+  4: { type: 'sharp', count: 4 }, // E
+  5: { type: 'flat', count: 1 },  // F
+  6: { type: 'sharp', count: 6 }, // F#
+  7: { type: 'sharp', count: 1 }, // G
+  8: { type: 'flat', count: 4 },  // Ab
+  9: { type: 'sharp', count: 3 }, // A
+  10: { type: 'flat', count: 2 }, // Bb
+  11: { type: 'sharp', count: 5 },// B
+};
+
+// Diatonic staff step offsets (treble bottom line E4 = 2; bass top line A3 = -2)
+const TREBLE_SHARP_STEPS = [10, 7, 11, 8, 5, 9, 6]; // F5 C5 G5 D5 A4 E5 B4
+const TREBLE_FLAT_STEPS = [6, 9, 5, 8, 4, 7, 3];    // B4 E5 A4 D5 G4 C5 F4
+const BASS_SHARP_STEPS = [-4, -7, -3, -6, -9, -5, -8]; // F3 C3 G3 D3 A2 E3 B2
+const BASS_FLAT_STEPS = [-8, -5, -9, -6, -10, -7, -11]; // B2 E3 A2 D3 G2 C3 F2
+
+function drawSystemClefHeader(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  headerW: number,
+  rowH: number,
+  tonicPc: number,
+  pal: SheetPalette
+): void {
+  const lineGap = 7;
+  const trebleTop = y + 36;
+  const bassTop = trebleTop + lineGap * 4 + 22;
+
+  ctx.save();
+  ctx.strokeStyle = pal.border;
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(x, y, headerW, rowH);
+
+  // Continuous staff lines across the clef gutter
+  ctx.strokeStyle = pal.staffLine;
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 5; i++) {
+    const ty = trebleTop + i * lineGap;
+    ctx.beginPath();
+    ctx.moveTo(x + 8, ty);
+    ctx.lineTo(x + headerW, ty);
+    ctx.stroke();
+
+    const by = bassTop + i * lineGap;
+    ctx.beginPath();
+    ctx.moveTo(x + 8, by);
+    ctx.lineTo(x + headerW, by);
+    ctx.stroke();
+  }
+
+  // Left grand-staff bracket bar
+  ctx.strokeStyle = pal.clef;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(x + 8, trebleTop);
+  ctx.lineTo(x + 8, bassTop + 4 * lineGap);
+  ctx.stroke();
+
+  // Treble Clef (𝄞) & Bass Clef (𝄢) glyphs
+  ctx.fillStyle = pal.clef;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '400 34px "Bravura", "Noto Music", "Apple Symbols", "Segoe UI Symbol", serif';
+  ctx.fillText('𝄞', x + 23, trebleTop + lineGap * 2.15);
+  ctx.font = '400 25px "Bravura", "Noto Music", "Apple Symbols", "Segoe UI Symbol", serif';
+  ctx.fillText('𝄢', x + 23, bassTop + lineGap * 1.45);
+
+  // Key signature sharps / flats
+  const sig = KEY_SIG_ACCIDENTALS[tonicPc] ?? { type: 'sharp', count: 0 };
+  if (sig.count > 0) {
+    const glyph = sig.type === 'sharp' ? '♯' : '♭';
+    const tSteps = sig.type === 'sharp' ? TREBLE_SHARP_STEPS : TREBLE_FLAT_STEPS;
+    const bSteps = sig.type === 'sharp' ? BASS_SHARP_STEPS : BASS_FLAT_STEPS;
+    ctx.font = '700 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const startX = x + 41;
+    const stepX = Math.min(8.5, Math.max(6.2, (headerW - 46) / Math.max(1, sig.count)));
+    for (let i = 0; i < sig.count; i++) {
+      const gx = startX + i * stepX;
+      const ty = trebleTop + 4 * lineGap - (tSteps[i] - 2) * (lineGap / 2);
+      const by = bassTop - (bSteps[i] - -2) * (lineGap / 2);
+      ctx.fillText(glyph, gx, ty);
+      ctx.fillText(glyph, gx, by);
+    }
+  }
+
+  ctx.restore();
+}
 
 function drawJianpuTokenOnSheet(
   ctx: CanvasRenderingContext2D,
@@ -132,7 +245,8 @@ function drawMeasureCell(
   h: number,
   beatsPerBar: number,
   tonicPc: number,
-  pal: SheetPalette
+  pal: SheetPalette,
+  layout: SheetExportLayout
 ): void {
   // Subtle box divider
   ctx.strokeStyle = pal.border;
@@ -153,146 +267,170 @@ function drawMeasureCell(
     ctx.fillText(primaryChord.symbol, x + 40, y + 5);
   }
 
-  // Mini Grand Staff (Treble + Bass 5 lines)
-  const staffLeft = x + 12;
-  const staffRight = x + w - 12;
   const lineGap = 7;
   const trebleTop = y + 36;
   const bassTop = trebleTop + lineGap * 4 + 22;
 
-  ctx.strokeStyle = pal.staffLine;
-  ctx.lineWidth = 1;
-  for (let i = 0; i < 5; i++) {
-    const ty = trebleTop + i * lineGap;
-    ctx.beginPath();
-    ctx.moveTo(staffLeft, ty);
-    ctx.lineTo(staffRight, ty);
-    ctx.stroke();
+  if (layout === 'dual' || layout === 'staff') {
+    // Mini Grand Staff (Treble + Bass 5 lines)
+    const staffLeft = x;
+    const staffRight = x + w;
 
-    const by = bassTop + i * lineGap;
-    ctx.beginPath();
-    ctx.moveTo(staffLeft, by);
-    ctx.lineTo(staffRight, by);
-    ctx.stroke();
-  }
-
-  // Plot measure notes onto staff
-  const barDur = Math.max(0.1, measure.endTime - measure.startTime);
-  const plotW = Math.max(40, staffRight - staffLeft - 24);
-  // Deduplicate dense overlaps per 16th-note slot for clean printability
-  const seenSlots = new Set<string>();
-  for (const note of measure.notes) {
-    const normX = Math.max(0, Math.min(0.96, (note.time - measure.startTime) / barDur));
-    const slotKey = `${Math.round(normX * 16)}_${note.midi}`;
-    if (seenSlots.has(slotKey)) continue;
-    seenSlots.add(slotKey);
-
-    const info = midiToKeySigStaffNote(note.midi, tonicPc);
-    const isTreble = note.midi >= 60;
-    const nx = staffLeft + 12 + normX * plotW;
-
-    // Treble bottom line E4 = step 2; Bass top line A3 = step -2
-    const ny = isTreble
-      ? trebleTop + 4 * lineGap - (info.diatonicStep - 2) * (lineGap / 2)
-      : bassTop - (info.diatonicStep - -2) * (lineGap / 2);
-
-    const clampedY = Math.max(trebleTop - 16, Math.min(bassTop + 4 * lineGap + 16, ny));
-
-    // Ledger line for C4 (middle C)
-    if (info.diatonicStep === 0) {
-      ctx.strokeStyle = pal.staffLine;
-      ctx.lineWidth = 1;
+    ctx.strokeStyle = pal.staffLine;
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 5; i++) {
+      const ty = trebleTop + i * lineGap;
       ctx.beginPath();
-      ctx.moveTo(nx - 7, clampedY);
-      ctx.lineTo(nx + 7, clampedY);
+      ctx.moveTo(staffLeft, ty);
+      ctx.lineTo(staffRight, ty);
+      ctx.stroke();
+
+      const by = bassTop + i * lineGap;
+      ctx.beginPath();
+      ctx.moveTo(staffLeft, by);
+      ctx.lineTo(staffRight, by);
       ctx.stroke();
     }
 
-    // Notehead
-    ctx.fillStyle = note.hand === 'left' ? pal.lhNote : pal.rhNote;
-    ctx.beginPath();
-    ctx.ellipse(nx, clampedY, 4.4, 3.2, -0.35, 0, Math.PI * 2);
-    ctx.fill();
+    // Plot measure notes onto staff
+    const barDur = Math.max(0.1, measure.endTime - measure.startTime);
+    const plotW = Math.max(40, w - 36);
+    const seenSlots = new Set<string>();
+    for (const note of measure.notes) {
+      const normX = Math.max(0, Math.min(0.96, (note.time - measure.startTime) / barDur));
+      const slotKey = `${Math.round(normX * 16)}_${note.midi}`;
+      if (seenSlots.has(slotKey)) continue;
+      seenSlots.add(slotKey);
 
-    // Stem
-    ctx.strokeStyle = note.hand === 'left' ? pal.lhNote : pal.rhNote;
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    if (isTreble) {
-      ctx.moveTo(nx + 4, clampedY);
-      ctx.lineTo(nx + 4, clampedY - 18);
-    } else {
-      ctx.moveTo(nx - 4, clampedY);
-      ctx.lineTo(nx - 4, clampedY + 18);
-    }
-    ctx.stroke();
+      const info = midiToKeySigStaffNote(note.midi, tonicPc);
+      const isTreble = note.midi >= 60;
+      const nx = x + 18 + normX * plotW;
 
-    if (info.inlineAccidental) {
-      ctx.font = '700 11px system-ui, sans-serif';
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      const glyph =
-        info.inlineAccidental === '#'
-          ? '♯'
-          : info.inlineAccidental === 'b'
-          ? '♭'
-          : '♮';
-      ctx.fillText(glyph, nx - 5.5, clampedY);
+      const ny = isTreble
+        ? trebleTop + 4 * lineGap - (info.diatonicStep - 2) * (lineGap / 2)
+        : bassTop - (info.diatonicStep - -2) * (lineGap / 2);
+
+      const clampedY = Math.max(trebleTop - 16, Math.min(bassTop + 4 * lineGap + 16, ny));
+
+      if (info.diatonicStep === 0) {
+        ctx.strokeStyle = pal.staffLine;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(nx - 7, clampedY);
+        ctx.lineTo(nx + 7, clampedY);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = note.hand === 'left' ? pal.lhNote : pal.rhNote;
+      ctx.beginPath();
+      ctx.ellipse(nx, clampedY, 4.4, 3.2, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = note.hand === 'left' ? pal.lhNote : pal.rhNote;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      if (isTreble) {
+        ctx.moveTo(nx + 4, clampedY);
+        ctx.lineTo(nx + 4, clampedY - 18);
+      } else {
+        ctx.moveTo(nx - 4, clampedY);
+        ctx.lineTo(nx - 4, clampedY + 18);
+      }
+      ctx.stroke();
+
+      if (info.inlineAccidental) {
+        ctx.font = '700 11px system-ui, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        const glyph =
+          info.inlineAccidental === '#'
+            ? '♯'
+            : info.inlineAccidental === 'b'
+            ? '♭'
+            : '♮';
+        ctx.fillText(glyph, nx - 5.5, clampedY);
+      }
     }
   }
 
-  // Two-Line Jianpu section (RH melody row + LH bass row)
-  const jpStartX = x + 22;
-  const jpW = Math.max(40, w - 44);
-  const rhY = bassTop + 4 * lineGap + 38;
-  const lhY = rhY + 42;
+  if (layout === 'dual' || layout === 'jianpu') {
+    const jpStartX = x + 22;
+    const jpW = Math.max(40, w - 44);
+    const rhY = layout === 'jianpu' ? y + 58 : bassTop + 4 * lineGap + 38;
+    const lhY = rhY + 46;
 
-  const drawRowTokens = (tokens: TaiwanBarToken[], rowY: number, color: string) => {
-    const count = Math.max(1, tokens.length);
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      const frac =
-        beatsPerBar > 0
-          ? Math.max(0.04, Math.min(0.92, (tok.beatStart + 0.2) / beatsPerBar))
-          : (i + 0.5) / count;
-      const tx = jpStartX + frac * jpW;
-      drawJianpuTokenOnSheet(ctx, tok, tx, rowY, color, pal.rest);
-    }
-  };
+    const drawRowTokens = (tokens: TaiwanBarToken[], rowY: number, color: string) => {
+      const count = Math.max(1, tokens.length);
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        const frac =
+          beatsPerBar > 0
+            ? Math.max(0.04, Math.min(0.92, (tok.beatStart + 0.2) / beatsPerBar))
+            : (i + 0.5) / count;
+        const tx = jpStartX + frac * jpW;
+        drawJianpuTokenOnSheet(ctx, tok, tx, rowY, color, pal.rest);
+      }
+    };
 
-  drawRowTokens(measure.tokens, rhY, pal.rhNote);
-  drawRowTokens(measure.bassTokens, lhY, pal.lhNote);
+    drawRowTokens(measure.tokens, rhY, pal.rhNote);
+    drawRowTokens(measure.bassTokens, lhY, pal.lhNote);
+  }
 }
 
-export function renderFullScoreCanvas(
-  parsedMidi: ParsedMidi,
-  config: VisualizerConfig,
-  title: string,
-  theme: SheetExportTheme = 'paper'
-): HTMLCanvasElement {
-  const pal = theme === 'dark' ? DARK_PALETTE : PAPER_PALETTE;
-  const tonicPc = config.fingeringDisplayKey ?? 0;
-  const visualShift = getVisualSemitoneShift(config);
-  const keyOpt = KEY_SIGNATURE_OPTIONS[tonicPc] ?? KEY_SIGNATURE_OPTIONS[0];
+function getLayoutMetrics(layout: SheetExportLayout) {
+  if (layout === 'staff') {
+    return { rowH: 146, rowGap: 20, firstPageRows: 6, nextPageRows: 7, showClefGutter: true };
+  }
+  if (layout === 'jianpu') {
+    return { rowH: 136, rowGap: 18, firstPageRows: 7, nextPageRows: 8, showClefGutter: false };
+  }
+  return { rowH: 228, rowGap: 22, firstPageRows: 4, nextPageRows: 5, showClefGutter: true };
+}
 
-  const score = analyzeMidiMeasureScore(parsedMidi, tonicPc, {
-    chordGranularity: 'bar',
-    taiwanVoice: 'grand',
-    semitoneShift: visualShift,
-  });
+function renderScorePageCanvas(params: {
+  measuresSlice: AnalyzedMeasure[];
+  totalBarsInSong: number;
+  renderedBarsTotal: number;
+  beatsPerBar: number;
+  beatUnit: number;
+  bpm: number;
+  tonicPc: number;
+  keyShortLabel: string;
+  title: string;
+  pal: SheetPalette;
+  layout: SheetExportLayout;
+  pageIndex: number;
+  pageCount: number;
+  showFullHeader: boolean;
+  fixedA4Height?: number;
+}): HTMLCanvasElement {
+  const {
+    measuresSlice,
+    renderedBarsTotal,
+    beatsPerBar,
+    beatUnit,
+    bpm,
+    tonicPc,
+    keyShortLabel,
+    title,
+    pal,
+    layout,
+    pageIndex,
+    pageCount,
+    showFullHeader,
+    fixedA4Height,
+  } = params;
 
   const barsPerRow = 4;
-  const maxBars = Math.min(score.measures.length, 160); // safety cap for canvas height limits
-  const measures = score.measures.slice(0, maxBars);
-  const rows = Math.max(1, Math.ceil(measures.length / barsPerRow));
+  const rows = Math.max(1, Math.ceil(measuresSlice.length / barsPerRow));
+  const { rowH, rowGap, showClefGutter } = getLayoutMetrics(layout);
 
   const canvasW = 2000;
   const padX = 72;
-  const headerH = 152;
+  const headerH = showFullHeader ? 152 : 76;
   const footerH = 64;
-  const rowH = 228;
-  const rowGap = 24;
-  const canvasH = headerH + rows * rowH + Math.max(0, rows - 1) * rowGap + footerH;
+  const contentH = headerH + rows * rowH + Math.max(0, rows - 1) * rowGap + footerH;
+  const canvasH = fixedA4Height ? Math.max(fixedA4Height, contentH) : contentH;
 
   const canvas = document.createElement('canvas');
   canvas.width = canvasW;
@@ -302,33 +440,46 @@ export function renderFullScoreCanvas(
     throw new Error(tl('无法创建乐谱导出画布', 'Failed to create score export canvas'));
   }
 
-  // Background
   ctx.fillStyle = pal.bg;
   ctx.fillRect(0, 0, canvasW, canvasH);
 
-  // Header
-  ctx.fillStyle = pal.title;
-  ctx.font = '700 40px "Outfit", "Plus Jakarta Sans", system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillText(title.trim() || parsedMidi.name || 'Untitled Score', canvasW / 2, 40);
+  if (showFullHeader) {
+    ctx.fillStyle = pal.title;
+    ctx.font = '700 40px "Outfit", "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(title, canvasW / 2, 40);
 
-  const metaLine = `1 = ${keyOpt.shortLabel}   ·   ${score.beatsPerBar}/${score.beatUnit}   ·   ♩ = ${score.bpm} BPM   ·   ${measures.length} ${tl('小节', 'Bars')}`;
-  ctx.fillStyle = pal.muted;
-  ctx.font = '500 18px "JetBrains Mono", monospace';
-  ctx.fillText(metaLine, canvasW / 2, 98);
+    const metaLine = `1 = ${keyShortLabel}   ·   ${beatsPerBar}/${beatUnit}   ·   ♩ = ${bpm} BPM   ·   ${renderedBarsTotal} ${tl('小节', 'Bars')}`;
+    ctx.fillStyle = pal.muted;
+    ctx.font = '500 18px "JetBrains Mono", monospace';
+    ctx.fillText(metaLine, canvasW / 2, 98);
 
-  // Divider line
-  ctx.strokeStyle = pal.border;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(padX, headerH - 18);
-  ctx.lineTo(canvasW - padX, headerH - 18);
-  ctx.stroke();
+    ctx.strokeStyle = pal.border;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(padX, headerH - 18);
+    ctx.lineTo(canvasW - padX, headerH - 18);
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = pal.muted;
+    ctx.font = '600 16px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${title}  ·  1 = ${keyShortLabel}  (${beatsPerBar}/${beatUnit})`, padX, 28);
+    ctx.textAlign = 'right';
+    ctx.fillText(`${pageIndex + 1} / ${pageCount}`, canvasW - padX, 28);
+    ctx.strokeStyle = pal.border;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padX, headerH - 16);
+    ctx.lineTo(canvasW - padX, headerH - 16);
+    ctx.stroke();
+  }
 
-  // Measure Systems
   const usableW = canvasW - padX * 2;
-  const cellW = usableW / barsPerRow;
+  const clefGutterW = showClefGutter ? 96 : 0;
+  const cellW = (usableW - clefGutterW) / barsPerRow;
 
   for (let r = 0; r < rows; r++) {
     const rowY = headerH + r * (rowH + rowGap);
@@ -336,31 +487,41 @@ export function renderFullScoreCanvas(
       ctx.fillStyle = pal.rowStripe;
       ctx.fillRect(padX, rowY, usableW, rowH);
     }
+    if (showClefGutter) {
+      drawSystemClefHeader(ctx, padX, rowY, clefGutterW, rowH, tonicPc, pal);
+    }
     for (let c = 0; c < barsPerRow; c++) {
       const idx = r * barsPerRow + c;
-      if (idx >= measures.length) break;
-      const cellX = padX + c * cellW;
+      if (idx >= measuresSlice.length) break;
+      const cellX = padX + clefGutterW + c * cellW;
       drawMeasureCell(
         ctx,
-        measures[idx],
+        measuresSlice[idx],
         cellX,
         rowY,
         cellW,
         rowH,
-        score.beatsPerBar,
+        beatsPerBar,
         tonicPc,
-        pal
+        pal,
+        layout
       );
     }
   }
 
-  // Footer
+  const layoutTitle =
+    layout === 'staff'
+      ? tl('五线谱 + 和弦谱', 'Grand Staff + Chords')
+      : layout === 'jianpu'
+      ? tl('双行简谱 + 和弦谱', 'Two-Line Jianpu + Chords')
+      : tl('五线谱 + 简谱 + 和弦对照谱', 'Grand Staff + Jianpu + Chords');
+
   ctx.fillStyle = pal.muted;
   ctx.font = '500 14px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'bottom';
   ctx.fillText(
-    `Chordvis MIDI Studio · ${tl('五线谱 + 简谱 + 和弦对照谱', 'Grand Staff + Jianpu + Chords Sheet')}`,
+    `Chordvis MIDI Studio · ${layoutTitle}${pageCount > 1 ? ` · ${tl(`第 ${pageIndex + 1} / ${pageCount} 页`, `Page ${pageIndex + 1} / ${pageCount}`)}` : ''}`,
     canvasW / 2,
     canvasH - 22
   );
@@ -368,13 +529,125 @@ export function renderFullScoreCanvas(
   return canvas;
 }
 
+export function renderPaginatedScoreCanvases(
+  parsedMidi: ParsedMidi,
+  config: VisualizerConfig,
+  title: string,
+  options: SheetExportOptions = {}
+): { pages: HTMLCanvasElement[]; summary: SheetRenderSummary } {
+  const theme = options.theme ?? 'paper';
+  const layout = options.layout ?? 'dual';
+  const pal = theme === 'dark' ? DARK_PALETTE : PAPER_PALETTE;
+  const tonicPc = config.fingeringDisplayKey ?? 0;
+  const visualShift = getVisualSemitoneShift(config);
+  const keyOpt = KEY_SIGNATURE_OPTIONS[tonicPc] ?? KEY_SIGNATURE_OPTIONS[0];
+  const resolvedTitle = title.trim() || parsedMidi.name || 'Untitled Score';
+
+  const score = analyzeMidiMeasureScore(parsedMidi, tonicPc, {
+    chordGranularity: 'bar',
+    taiwanVoice: 'grand',
+    semitoneShift: visualShift,
+  });
+
+  const MAX_BARS = 240;
+  const totalBars = score.measures.length;
+  const measures = score.measures.slice(0, MAX_BARS);
+  const barsPerRow = 4;
+  const { firstPageRows, nextPageRows } = getLayoutMetrics(layout);
+
+  const slices: AnalyzedMeasure[][] = [];
+  let cursor = 0;
+  while (cursor < measures.length || slices.length === 0) {
+    const rowsForThisPage = slices.length === 0 ? firstPageRows : nextPageRows;
+    const count = rowsForThisPage * barsPerRow;
+    slices.push(measures.slice(cursor, cursor + count));
+    cursor += count;
+    if (cursor >= measures.length) break;
+  }
+
+  // A4 portrait aspect ratio at 2000px width ≈ 2828px height
+  const a4Height = 2828;
+  const pages = slices.map((slice, idx) =>
+    renderScorePageCanvas({
+      measuresSlice: slice,
+      totalBarsInSong: totalBars,
+      renderedBarsTotal: measures.length,
+      beatsPerBar: score.beatsPerBar,
+      beatUnit: score.beatUnit,
+      bpm: score.bpm,
+      tonicPc,
+      keyShortLabel: keyOpt.shortLabel,
+      title: resolvedTitle,
+      pal,
+      layout,
+      pageIndex: idx,
+      pageCount: slices.length,
+      showFullHeader: idx === 0,
+      fixedA4Height: slices.length > 1 ? a4Height : undefined,
+    })
+  );
+
+  return {
+    pages,
+    summary: {
+      totalBars,
+      renderedBars: measures.length,
+      truncated: totalBars > MAX_BARS,
+      pageCount: pages.length,
+    },
+  };
+}
+
+export function renderFullScoreCanvas(
+  parsedMidi: ParsedMidi,
+  config: VisualizerConfig,
+  title: string,
+  themeOrOptions: SheetExportTheme | SheetExportOptions = 'paper'
+): HTMLCanvasElement {
+  const opts: SheetExportOptions =
+    typeof themeOrOptions === 'string' ? { theme: themeOrOptions } : themeOrOptions;
+  const theme = opts.theme ?? 'paper';
+  const layout = opts.layout ?? 'dual';
+  const pal = theme === 'dark' ? DARK_PALETTE : PAPER_PALETTE;
+  const tonicPc = config.fingeringDisplayKey ?? 0;
+  const visualShift = getVisualSemitoneShift(config);
+  const keyOpt = KEY_SIGNATURE_OPTIONS[tonicPc] ?? KEY_SIGNATURE_OPTIONS[0];
+  const resolvedTitle = title.trim() || parsedMidi.name || 'Untitled Score';
+
+  const score = analyzeMidiMeasureScore(parsedMidi, tonicPc, {
+    chordGranularity: 'bar',
+    taiwanVoice: 'grand',
+    semitoneShift: visualShift,
+  });
+
+  const MAX_BARS = 160;
+  const measures = score.measures.slice(0, MAX_BARS);
+
+  return renderScorePageCanvas({
+    measuresSlice: measures,
+    totalBarsInSong: score.measures.length,
+    renderedBarsTotal: measures.length,
+    beatsPerBar: score.beatsPerBar,
+    beatUnit: score.beatUnit,
+    bpm: score.bpm,
+    tonicPc,
+    keyShortLabel: keyOpt.shortLabel,
+    title: resolvedTitle,
+    pal,
+    layout,
+    pageIndex: 0,
+    pageCount: 1,
+    showFullHeader: true,
+  });
+}
+
 export function downloadScorePng(
   parsedMidi: ParsedMidi,
   config: VisualizerConfig,
   title: string,
-  theme: SheetExportTheme = 'paper'
+  themeOrOptions: SheetExportTheme | SheetExportOptions = 'paper'
 ): void {
-  const canvas = renderFullScoreCanvas(parsedMidi, config, title, theme);
+  const canvas = renderFullScoreCanvas(parsedMidi, config, title, themeOrOptions);
   const safeName = (title.trim() || parsedMidi.name || 'chordvis-score').replace(
     /[\\/:*?"<>|]/g,
     '_'
@@ -389,16 +662,20 @@ export function downloadScorePng(
 }
 
 /**
- * Print-ready PDF export via hidden sandbox-safe iframe (no window.open popup required).
+ * Paginated A4 print-ready PDF export via hidden sandbox-safe iframe.
+ * Each page is rendered as its own exact system group so browsers never cut through a staff mid-row.
  */
 export function printScorePdf(
   parsedMidi: ParsedMidi,
   config: VisualizerConfig,
   title: string,
-  theme: SheetExportTheme = 'paper'
+  themeOrOptions: SheetExportTheme | SheetExportOptions = 'paper'
 ): void {
-  const canvas = renderFullScoreCanvas(parsedMidi, config, title, theme);
-  const dataUrl = canvas.toDataURL('image/png');
+  const opts: SheetExportOptions =
+    typeof themeOrOptions === 'string' ? { theme: themeOrOptions } : themeOrOptions;
+  const theme = opts.theme ?? 'paper';
+  const { pages } = renderPaginatedScoreCanvases(parsedMidi, config, title, opts);
+  const pageUrls = pages.map((p) => p.toDataURL('image/png'));
 
   const iframe = document.createElement('iframe');
   iframe.style.position = 'fixed';
@@ -415,6 +692,13 @@ export function printScorePdf(
     return;
   }
 
+  const pageHtml = pageUrls
+    .map(
+      (url, idx) =>
+        `<div class="sheet-page${idx < pageUrls.length - 1 ? ' page-break' : ''}"><img src="${url}" /></div>`
+    )
+    .join('');
+
   doc.open();
   doc.write(`<!DOCTYPE html>
 <html>
@@ -422,13 +706,15 @@ export function printScorePdf(
 <meta charset="utf-8" />
 <title>${(title || parsedMidi.name || 'Score').replace(/</g, '&lt;')}</title>
 <style>
-  @page { size: A4 portrait; margin: 10mm; }
+  @page { size: A4 portrait; margin: 8mm; }
   html, body { margin: 0; padding: 0; background: ${theme === 'dark' ? '#0A0C12' : '#FFFFFF'}; }
+  .sheet-page { width: 100%; }
+  .page-break { page-break-after: always; break-after: page; }
   img { width: 100%; height: auto; display: block; }
 </style>
 </head>
 <body>
-  <img id="sheet-img" src="${dataUrl}" />
+  ${pageHtml}
 </body>
 </html>`);
   doc.close();
@@ -440,15 +726,24 @@ export function printScorePdf(
     } finally {
       window.setTimeout(() => {
         if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-      }, 1500);
+      }, 1800);
     }
   };
 
-  const imgEl = doc.getElementById('sheet-img') as HTMLImageElement | null;
-  if (imgEl && !imgEl.complete) {
-    imgEl.onload = triggerPrint;
-    imgEl.onerror = triggerPrint;
-  } else {
+  const imgs = Array.from(doc.querySelectorAll('img'));
+  let remaining = imgs.filter((img) => !img.complete).length;
+  if (remaining === 0) {
     window.setTimeout(triggerPrint, 120);
+  } else {
+    const onDone = () => {
+      remaining--;
+      if (remaining <= 0) triggerPrint();
+    };
+    imgs.forEach((img) => {
+      if (!img.complete) {
+        img.onload = onDone;
+        img.onerror = onDone;
+      }
+    });
   }
 }

@@ -3,8 +3,12 @@ import {
   Award,
   BookmarkPlus,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Eye,
+  EyeOff,
   FileUp,
   Flame,
   Keyboard,
@@ -33,11 +37,18 @@ import {
   WebMidiController,
   midiToNoteName,
 } from '../lib/midiInput';
-import { parseMidiFile } from '../lib/midiParser';
+import {
+  getTrackInfosFromParsedMidi,
+  midiToNoteLabel,
+  parseMidiFile,
+  resolveEffectiveParsedMidi,
+} from '../lib/midiParser';
 import {
   KEY_SIGNATURE_OPTIONS,
   PRESET_FAMILIES,
   VISUALIZER_PRESETS,
+  cloneDefaultTeachingWidgets,
+  ensureTeachingWidgets,
   getKeyLabelText,
   getPresetById,
   getVisualSemitoneShift,
@@ -52,6 +63,9 @@ import {
 } from '../lib/storage';
 import {
   AppView,
+  ChordDrillConfig,
+  ChordDrillSubMode,
+  ChordDrillTier,
   InstrumentId,
   IntervalDirection,
   IntervalDrillConfig,
@@ -76,6 +90,7 @@ import {
   TeachingScoreConfig,
   TeachingStaffClefMode,
   TeachingTaiwanVoice,
+  TeachingWidgetsConfig,
   VisualizerConfig,
   VisualizerPreset,
 } from '../types/visualizer';
@@ -88,17 +103,28 @@ import {
   getPresetStyleLabelLocalized,
   getPresetVariantDisplayName,
 } from '../lib/presetI18n';
+import { ChordDrillStage } from './ChordDrillStage';
 import { DrillPracticeStage } from './DrillPracticeStage';
 import { InstrumentSelector } from './InstrumentSelector';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
-import { StageOverlayToolbar, StageScoreOverlays } from './StageScoreOverlays';
+import {
+  StageTeachingToolbar,
+  TEACHING_LAYOUT_TEMPLATES,
+  TeachingLayoutTemplateId,
+  TeachingWidgetHandles,
+  applyTeachingLayoutTemplate,
+} from './TeachingWidgetHandles';
 import { TeachingScoreStage } from './TeachingScoreStage';
 import { TopNavHeader } from './TopNavHeader';
 
 const TEACHING_STORAGE_KEY = 'chordvis_teaching_config_v1';
 const INTERVAL_DRILL_STORAGE_KEY = 'chordvis_interval_drill_v1';
 const SIGHT_DRILL_STORAGE_KEY = 'chordvis_sight_drill_v1';
+const CHORD_DRILL_STORAGE_KEY = 'chordvis_chord_drill_v1';
 const PRACTICE_VISUAL_STORAGE_KEY = 'chordvis_practice_visual_v1';
+
+const isDrillPracticeMode = (m: PracticeModeType): boolean =>
+  m === 'intervals' || m === 'sight-reading' || m === 'chords';
 
 interface PracticeVisualPrefs {
   presetId: string;
@@ -112,6 +138,10 @@ interface PracticeVisualPrefs {
   showChordOverlay: boolean;
   showStaffOverlay: boolean;
   showJianpuOverlay?: boolean;
+  teachingWidgets?: TeachingWidgetsConfig;
+  octaveForgivingWait?: boolean;
+  countInBars?: 0 | 1 | 2;
+  practiceMetronomeOn?: boolean;
 }
 
 function loadInitialPracticeVisualPrefs(): Partial<PracticeVisualPrefs> {
@@ -148,6 +178,13 @@ const DEFAULT_SIGHT_CONFIG: SightReadingDrillConfig = {
   delayedHintSec: 0,
 };
 
+const DEFAULT_CHORD_CONFIG: ChordDrillConfig = {
+  subMode: 'read-play',
+  tier: 'triads',
+  inversions: false,
+  showKeyboardHint: false,
+};
+
 function loadInitialIntervalConfig(): IntervalDrillConfig {
   try {
     const raw = localStorage.getItem(INTERVAL_DRILL_STORAGE_KEY);
@@ -165,6 +202,16 @@ function loadInitialSightConfig(): SightReadingDrillConfig {
     return { ...DEFAULT_SIGHT_CONFIG, ...(JSON.parse(raw) as Partial<SightReadingDrillConfig>) };
   } catch {
     return { ...DEFAULT_SIGHT_CONFIG };
+  }
+}
+
+function loadInitialChordConfig(): ChordDrillConfig {
+  try {
+    const raw = localStorage.getItem(CHORD_DRILL_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_CHORD_CONFIG };
+    return { ...DEFAULT_CHORD_CONFIG, ...(JSON.parse(raw) as Partial<ChordDrillConfig>) };
+  } catch {
+    return { ...DEFAULT_CHORD_CONFIG };
   }
 }
 
@@ -299,12 +346,23 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
 
   const [config, setConfig] = useState<VisualizerConfig>(() => {
     if (initialProject) {
-      return structuredClone(initialProject.config);
+      const cloned = structuredClone(initialProject.config);
+      cloned.teachingWidgets = ensureTeachingWidgets(cloned.teachingWidgets);
+      return cloned;
     }
     const basePreset = getPresetById(
       initialVisualPrefs.presetId || VISUALIZER_PRESETS[0].id,
       customPresets
     );
+    const restoredWidgets = initialVisualPrefs.teachingWidgets
+      ? ensureTeachingWidgets(initialVisualPrefs.teachingWidgets)
+      : (() => {
+          const baseW = cloneDefaultTeachingWidgets(false);
+          baseW.chord.visible = Boolean(initialVisualPrefs.showChordOverlay);
+          baseW.staff.visible = Boolean(initialVisualPrefs.showStaffOverlay);
+          baseW.jianpu.visible = Boolean(initialVisualPrefs.showJianpuOverlay);
+          return baseW;
+        })();
     return {
       ...structuredClone(basePreset.config),
       layoutMode: basePreset.config.layoutMode === 'teaching' ? 'waterfall' : basePreset.config.layoutMode,
@@ -317,6 +375,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         initialVisualPrefs.keyboardHeightRatio ?? basePreset.config.keyboardHeightRatio,
       midiOriginalKey: initialVisualPrefs.midiOriginalKey ?? 0,
       fingeringDisplayKey: initialVisualPrefs.fingeringDisplayKey ?? 0,
+      teachingWidgets: restoredWidgets,
     };
   });
 
@@ -394,34 +453,91 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   const [muted, setMuted] = useState(false);
   const [instrumentId, setInstrumentId] = useState<InstrumentId>(() => getStoredInstrumentId());
 
-  // Zero-particle Teaching Score Mode state
+  // Zero-particle Teaching Score Mode & Drill configs
   const [teachingConfig, setTeachingConfig] = useState<TeachingScoreConfig>(loadInitialTeachingConfig);
   const [intervalConfig, setIntervalConfig] = useState<IntervalDrillConfig>(loadInitialIntervalConfig);
   const [sightConfig, setSightConfig] = useState<SightReadingDrillConfig>(loadInitialSightConfig);
+  const [chordConfig, setChordConfig] = useState<ChordDrillConfig>(loadInitialChordConfig);
+
+  // Song Count-in, Metronome & 61-key Octave-Forgiving Wait Mode
+  const [countInBars, setCountInBars] = useState<0 | 1 | 2>(() => initialVisualPrefs.countInBars ?? 1);
+  const [countInRemaining, setCountInRemaining] = useState<number | null>(null);
+  const [practiceMetronomeOn, setPracticeMetronomeOn] = useState<boolean>(
+    () => initialVisualPrefs.practiceMetronomeOn ?? false
+  );
+  const [octaveForgivingWait, setOctaveForgivingWait] = useState<boolean>(
+    () => initialVisualPrefs.octaveForgivingWait ?? false
+  );
+  const practiceMetronomeOnRef = useRef(practiceMetronomeOn);
+  practiceMetronomeOnRef.current = practiceMetronomeOn;
+  const octaveForgivingWaitRef = useRef(octaveForgivingWait);
+  octaveForgivingWaitRef.current = octaveForgivingWait;
+  const countInTimerRef = useRef<number | null>(null);
+  const lastMetroBeatIdxRef = useRef<number>(-1);
+  const metroAudioCtxRef = useRef<AudioContext | null>(null);
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+
   const [liveAudioEngine, setLiveAudioEngine] = useState<LivePianoAudioEngine | null>(null);
   const [userHeldSnapshotMap, setUserHeldSnapshotMap] = useState<Map<number, boolean>>(
     () => new Map()
   );
   const [userHeldList, setUserHeldList] = useState<number[]>([]);
 
-  // Floating stage overlays for particle practice modes (inherit Studio teachingWidgets when arriving from Studio)
-  const [showChordOverlay, setShowChordOverlay] = useState<boolean>(() =>
-    initialProject?.config.teachingWidgets
-      ? Boolean(initialProject.config.teachingWidgets.chord.visible)
-      : Boolean(initialVisualPrefs.showChordOverlay)
+  // Unified Canvas-native teaching widgets editing handles state (aligned with Studio & LivePlay)
+  const [editingWidgetHandles, setEditingWidgetHandles] = useState<boolean>(true);
+  const resolvedTeachingWidgets = useMemo(
+    () => ensureTeachingWidgets(config.teachingWidgets),
+    [config.teachingWidgets]
   );
-  const [showStaffOverlay, setShowStaffOverlay] = useState<boolean>(() =>
-    initialProject?.config.teachingWidgets
-      ? Boolean(initialProject.config.teachingWidgets.staff.visible)
-      : Boolean(initialVisualPrefs.showStaffOverlay)
-  );
-  const [showJianpuOverlay, setShowJianpuOverlay] = useState<boolean>(() =>
-    initialProject?.config.teachingWidgets
-      ? Boolean(initialProject.config.teachingWidgets.jianpu.visible)
-      : Boolean(initialVisualPrefs.showJianpuOverlay)
-  );
+
+  const handleUpdateTeachingWidgets = useCallback((nextWidgets: TeachingWidgetsConfig) => {
+    setConfig((prev) => ({
+      ...prev,
+      teachingWidgets: nextWidgets,
+    }));
+  }, []);
+
+  const handleToggleTeachingWidget = useCallback((key: 'chord' | 'staff' | 'jianpu') => {
+    setConfig((prev) => {
+      const cur = ensureTeachingWidgets(prev.teachingWidgets);
+      return {
+        ...prev,
+        teachingWidgets: {
+          ...cur,
+          [key]: { ...cur[key], visible: !cur[key].visible },
+        },
+      };
+    });
+  }, []);
+
+  const handleResetTeachingWidgets = useCallback(() => {
+    setConfig((prev) => {
+      const cur = ensureTeachingWidgets(prev.teachingWidgets);
+      const anyVisible = cur.chord.visible || cur.staff.visible || cur.jianpu.visible;
+      const def = cloneDefaultTeachingWidgets(anyVisible);
+      def.chord.visible = cur.chord.visible;
+      def.staff.visible = cur.staff.visible;
+      def.jianpu.visible = cur.jianpu.visible;
+      return {
+        ...prev,
+        teachingWidgets: def,
+      };
+    });
+  }, []);
+
+  const handleApplyTeachingTemplate = useCallback((templateId: TeachingLayoutTemplateId) => {
+    setConfig((prev) => ({
+      ...prev,
+      teachingWidgets: applyTeachingLayoutTemplate(prev.teachingWidgets, templateId),
+    }));
+    setEditingWidgetHandles(true);
+  }, []);
+
   const [lastSongPracticeMode, setLastSongPracticeMode] = useState<'wait' | 'flow' | 'watch'>('wait');
-  const [lastDrillMode, setLastDrillMode] = useState<'intervals' | 'sight-reading'>('intervals');
+  const [lastDrillMode, setLastDrillMode] = useState<'intervals' | 'sight-reading' | 'chords'>('intervals');
 
   useEffect(() => {
     try {
@@ -449,6 +565,15 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
 
   useEffect(() => {
     try {
+      localStorage.setItem(CHORD_DRILL_STORAGE_KEY, JSON.stringify(chordConfig));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [chordConfig]);
+
+  useEffect(() => {
+    try {
+      const tw = ensureTeachingWidgets(config.teachingWidgets);
       const payload: PracticeVisualPrefs = {
         presetId: selectedPresetId,
         showKeyLabels: config.showKeyLabels ?? true,
@@ -458,9 +583,13 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         keyboardHeightRatio: config.keyboardHeightRatio,
         midiOriginalKey: config.midiOriginalKey ?? 0,
         fingeringDisplayKey: config.fingeringDisplayKey ?? 0,
-        showChordOverlay,
-        showStaffOverlay,
-        showJianpuOverlay,
+        showChordOverlay: tw.chord.visible,
+        showStaffOverlay: tw.staff.visible,
+        showJianpuOverlay: tw.jianpu.visible,
+        teachingWidgets: tw,
+        octaveForgivingWait,
+        countInBars,
+        practiceMetronomeOn,
       };
       localStorage.setItem(PRACTICE_VISUAL_STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -475,9 +604,10 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     config.keyboardHeightRatio,
     config.midiOriginalKey,
     config.fingeringDisplayKey,
-    showChordOverlay,
-    showStaffOverlay,
-    showJianpuOverlay,
+    config.teachingWidgets,
+    octaveForgivingWait,
+    countInBars,
+    practiceMetronomeOn,
   ]);
 
   // Refs for real-time engine & timing
@@ -498,22 +628,92 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     return map;
   }, []);
 
-  const activeParsedMidi = useMemo<ParsedMidi>(() => {
-    if (sourceKey === 'uploaded' && uploadedTrack) {
-      return uploadedTrack.parsed;
-    }
-    if (sourceKey.startsWith('proj:')) {
-      const pid = sourceKey.slice(5);
-      const found = projects.find((p) => p.id === pid);
-      if (found) return found.parsedMidi;
-    }
-    const did = sourceKey.startsWith('demo:') ? sourceKey.slice(5) : DEMO_MIDI_TRACKS[0].id;
-    return parsedDemoMap.get(did) ?? parsedDemoMap.get(DEMO_MIDI_TRACKS[0].id)!;
-  }, [sourceKey, uploadedTrack, projects, parsedDemoMap]);
-
   const activeProjectIfAny = useMemo(
     () => (sourceKey.startsWith('proj:') ? projects.find((p) => p.id === sourceKey.slice(5)) ?? null : null),
     [sourceKey, projects]
+  );
+
+  // Local track filter state for demo / temporary uploaded MIDIs (saved projects sync directly with project.config)
+  const [localTrackFilterMap, setLocalTrackFilterMap] = useState<
+    Record<
+      string,
+      {
+        hiddenTracks?: number[];
+        trackHandOverrides?: Record<number, 'left' | 'right'>;
+        handSplitMidi?: number;
+      }
+    >
+  >({});
+  const [isTrackFilterOpen, setIsTrackFilterOpen] = useState(false);
+
+  const rawParsedMidi = useMemo<ParsedMidi>(() => {
+    if (sourceKey === 'uploaded' && uploadedTrack) {
+      return uploadedTrack.parsed;
+    }
+    if (activeProjectIfAny) {
+      return activeProjectIfAny.parsedMidi;
+    }
+    const did = sourceKey.startsWith('demo:') ? sourceKey.slice(5) : DEMO_MIDI_TRACKS[0].id;
+    return parsedDemoMap.get(did) ?? parsedDemoMap.get(DEMO_MIDI_TRACKS[0].id)!;
+  }, [sourceKey, uploadedTrack, activeProjectIfAny, parsedDemoMap]);
+
+  const effectiveTrackFilter = useMemo(() => {
+    if (activeProjectIfAny) {
+      return {
+        hiddenTracks: activeProjectIfAny.config.hiddenTracks,
+        trackHandOverrides: activeProjectIfAny.config.trackHandOverrides,
+        handSplitMidi: activeProjectIfAny.config.handSplitMidi,
+      };
+    }
+    return localTrackFilterMap[sourceKey] ?? {};
+  }, [activeProjectIfAny, localTrackFilterMap, sourceKey]);
+
+  const rawTrackInfos = useMemo(
+    () => getTrackInfosFromParsedMidi(rawParsedMidi),
+    [rawParsedMidi]
+  );
+
+  const activeParsedMidi = useMemo<ParsedMidi>(
+    () => resolveEffectiveParsedMidi(rawParsedMidi, effectiveTrackFilter),
+    [rawParsedMidi, effectiveTrackFilter]
+  );
+
+  const updateTrackFilter = useCallback(
+    (patch: {
+      hiddenTracks?: number[];
+      trackHandOverrides?: Record<number, 'left' | 'right'>;
+      handSplitMidi?: number;
+    }) => {
+      if (activeProjectIfAny && onUpdateProject) {
+        const nextConfig: VisualizerConfig = {
+          ...activeProjectIfAny.config,
+          ...patch,
+        };
+        if (patch.hiddenTracks && patch.hiddenTracks.length === 0) {
+          delete nextConfig.hiddenTracks;
+        }
+        if (patch.trackHandOverrides && Object.keys(patch.trackHandOverrides).length === 0) {
+          delete nextConfig.trackHandOverrides;
+        }
+        if ('handSplitMidi' in patch && patch.handSplitMidi === undefined) {
+          delete nextConfig.handSplitMidi;
+        }
+        void onUpdateProject({
+          ...activeProjectIfAny,
+          config: nextConfig,
+          updatedAt: Date.now(),
+        });
+      } else {
+        setLocalTrackFilterMap((prev) => ({
+          ...prev,
+          [sourceKey]: {
+            ...(prev[sourceKey] ?? {}),
+            ...patch,
+          },
+        }));
+      }
+    },
+    [activeProjectIfAny, onUpdateProject, sourceKey]
   );
 
   const visualShift = getVisualSemitoneShift(config);
@@ -569,7 +769,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       if (!songAudio) return;
 
       const mode = practiceModeRef.current;
-      if (mode === 'intervals' || mode === 'sight-reading') {
+      if (isDrillPracticeMode(mode)) {
         songAudio.stop();
         return;
       }
@@ -606,9 +806,56 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     wakeLoopRef.current?.();
   }, []);
 
+  useEffect(() => {
+    requestPracticeRender();
+  }, [config, requestPracticeRender]);
+
+  const cancelCountIn = useCallback(() => {
+    if (countInTimerRef.current !== null) {
+      window.clearInterval(countInTimerRef.current);
+      countInTimerRef.current = null;
+    }
+    setCountInRemaining(null);
+  }, []);
+
+  const playPracticeClick = useCallback((accent: boolean) => {
+    if (mutedRef.current) return;
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!metroAudioCtxRef.current) {
+        metroAudioCtxRef.current = new AudioCtx();
+      }
+      const ctx = metroAudioCtxRef.current;
+      if (ctx.state === 'suspended') void ctx.resume();
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
+      const peak = Math.max(0.05, Math.min(0.45, volumeRef.current * (accent ? 0.36 : 0.22)));
+      gain.gain.setValueAtTime(peak, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.05);
+    } catch {
+      // Ignore Web Audio errors in headless or restricted audio environments
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (countInTimerRef.current !== null) window.clearInterval(countInTimerRef.current);
+      metroAudioCtxRef.current?.close().catch(() => {});
+    };
+  }, []);
+
   // Jump/reset practice timeline to specific time
   const resetPracticeToTime = useCallback(
     (targetTime: number, keepPlaying = false) => {
+      cancelCountIn();
+      lastMetroBeatIdxRef.current = -1;
       const clamped = Math.max(0, Math.min(parsedMidiRef.current.duration, targetTime));
       songTimeRef.current = clamped;
       setSongTime(clamped);
@@ -801,7 +1048,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       const h = canvas?.height || 720;
 
       const mode = practiceModeRef.current;
-      if (mode === 'intervals' || mode === 'sight-reading') {
+      if (isDrillPracticeMode(mode)) {
         const ok = drillInputHandlerRef.current
           ? drillInputHandlerRef.current(midi, velocity)
           : true;
@@ -827,8 +1074,25 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       }
 
       if (effectiveMode === 'wait') {
+        const resolveWaitTargetMidi = (step: PracticeStep | undefined, playedMidi: number): number | null => {
+          if (!step) return null;
+          if (step.targetDisplayMidis.includes(playedMidi)) return playedMidi;
+          if (octaveForgivingWaitRef.current) {
+            const pc = playedMidi % 12;
+            const unmatched = step.targetDisplayMidis.find(
+              (t) => t % 12 === pc && !matchedInCurrentStepRef.current.has(t)
+            );
+            if (unmatched !== undefined) return unmatched;
+            const anySamePc = step.targetDisplayMidis.find((t) => t % 12 === pc);
+            if (anySamePc !== undefined) return anySamePc;
+          }
+          return null;
+        };
+
+        const autoStartTarget = resolveWaitTargetMidi(currentStep, midi);
         // Auto-start wait session if user directly presses the first waiting note while paused
-        if (!isPlayingRef.current && currentStep && currentStep.targetDisplayMidis.includes(midi)) {
+        if (!isPlayingRef.current && currentStep && autoStartTarget !== null) {
+          cancelCountIn();
           if (songTimeRef.current < currentStep.time && stepIdx === 0) {
             songTimeRef.current = currentStep.time;
             setSongTime(currentStep.time);
@@ -840,15 +1104,16 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
         }
 
         if (currentStep && (isWaitingRef.current || Math.abs(songTimeRef.current - currentStep.time) <= 0.16)) {
-          if (currentStep.targetDisplayMidis.includes(midi)) {
+          const matchedTargetMidi = resolveWaitTargetMidi(currentStep, midi);
+          if (matchedTargetMidi !== null) {
             userHeldCorrectMapRef.current.set(midi, true);
             syncHeldReactSnapshot();
             if (!isSheetMode) {
               engineRef.current?.triggerLiveStrike(midi, velocity, configRef.current, w, h);
             }
 
-            if (!matchedInCurrentStepRef.current.has(midi)) {
-              matchedInCurrentStepRef.current.add(midi);
+            if (!matchedInCurrentStepRef.current.has(matchedTargetMidi)) {
+              matchedInCurrentStepRef.current.add(matchedTargetMidi);
               setMatchedDisplayMidis(Array.from(matchedInCurrentStepRef.current));
               if (!sessionStartMsRef.current) sessionStartMsRef.current = Date.now();
               if (abLoopEnabledRef.current) loopPassHitsRef.current += 1;
@@ -1046,7 +1311,8 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   }, [speed]);
 
   useEffect(() => {
-    if (practiceMode === 'intervals' || practiceMode === 'sight-reading') {
+    if (isDrillPracticeMode(practiceMode)) {
+      cancelCountIn();
       setIsPlaying(false);
       isPlayingRef.current = false;
       songAudioRef.current?.stop();
@@ -1055,15 +1321,11 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     if (isPlayingRef.current && !isWaitingRef.current) {
       syncAccompanimentPlayback(true, false, songTimeRef.current);
     }
-  }, [practiceMode, teachingConfig.subMode, handMode, autoAccompaniment, syncAccompanimentPlayback]);
+  }, [practiceMode, teachingConfig.subMode, handMode, autoAccompaniment, syncAccompanimentPlayback, cancelCountIn]);
 
   // Keep canvas resized whenever non-sheet/non-drill waterfall canvas is mounted
   useEffect(() => {
-    if (
-      practiceMode === 'sheet' ||
-      practiceMode === 'intervals' ||
-      practiceMode === 'sight-reading'
-    ) {
+    if (practiceMode === 'sheet' || isDrillPracticeMode(practiceMode)) {
       return;
     }
     const canvas = canvasRef.current;
@@ -1105,10 +1367,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
 
       if (e.code === 'Space') {
         e.preventDefault();
-        if (
-          practiceModeRef.current === 'intervals' ||
-          practiceModeRef.current === 'sight-reading'
-        ) {
+        if (isDrillPracticeMode(practiceModeRef.current)) {
           drillSpaceActionRef.current?.();
         } else {
           togglePlayPause();
@@ -1226,7 +1485,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     const shouldKeepRunning = (): boolean => {
       if (disposed) return false;
       const mode = practiceModeRef.current;
-      if (mode === 'intervals' || mode === 'sight-reading') return false;
+      if (isDrillPracticeMode(mode)) return false;
       if (isPlayingRef.current && !isWaitingRef.current) return true;
       if (needsRenderRef.current) return true;
       if (mode !== 'sheet') {
@@ -1254,7 +1513,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       const playing = isPlayingRef.current;
       const waiting = isWaitingRef.current;
       const mode = practiceModeRef.current;
-      if (mode === 'intervals' || mode === 'sight-reading') {
+      if (isDrillPracticeMode(mode)) {
         needsRenderRef.current = false;
         return;
       }
@@ -1265,6 +1524,17 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
 
       if (playing && !waiting) {
         let nextTime = songTimeRef.current + dt * speedRef.current;
+
+        // Practice Metronome synchronized to song BPM and time signature
+        if (practiceMetronomeOnRef.current) {
+          const beatsPerBar = Math.max(2, parsed.timeSignature?.[0] || 4);
+          const beatSec = 60 / Math.max(30, parsed.bpm || 120);
+          const beatIdx = Math.floor(nextTime / beatSec);
+          if (beatIdx >= 0 && beatIdx !== lastMetroBeatIdxRef.current) {
+            lastMetroBeatIdxRef.current = beatIdx;
+            playPracticeClick(beatIdx % beatsPerBar === 0);
+          }
+        }
 
         // Check A-B Loop boundary (+ Progressive Auto-Tempo evaluation)
         if (
@@ -1444,7 +1714,20 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     };
   }, [syncAccompanimentPlayback]);
 
+  const startPlaybackImmediately = () => {
+    lastMetroBeatIdxRef.current = -1;
+    setIsPlaying(true);
+    isPlayingRef.current = true;
+    setIsWaitingForKey(false);
+    isWaitingRef.current = false;
+    syncAccompanimentPlayback(true, false, songTimeRef.current);
+  };
+
   const togglePlayPause = () => {
+    if (countInRemaining !== null) {
+      cancelCountIn();
+      return;
+    }
     if (isCompleted) {
       resetPracticeToTime(
         abLoopEnabled && loopA !== null ? loopA : 0,
@@ -1458,12 +1741,28 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       setIsWaitingForKey(false);
       isWaitingRef.current = false;
       songAudioRef.current?.stop();
+    } else if (countInBars > 0 && !isDrillPracticeMode(practiceModeRef.current)) {
+      const beatsPerBar = Math.max(2, activeParsedMidi.timeSignature?.[0] || 4);
+      const totalBeats = beatsPerBar * countInBars;
+      const effectiveBpm = Math.max(30, (activeParsedMidi.bpm || 120) * speedRef.current);
+      const beatMs = Math.max(180, Math.round((60 / effectiveBpm) * 1000));
+      let remaining = totalBeats;
+      setCountInRemaining(remaining);
+      playPracticeClick(true);
+      let beatNum = 1;
+      countInTimerRef.current = window.setInterval(() => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          cancelCountIn();
+          startPlaybackImmediately();
+        } else {
+          setCountInRemaining(remaining);
+          playPracticeClick(beatNum % beatsPerBar === 0);
+          beatNum += 1;
+        }
+      }, beatMs);
     } else {
-      setIsPlaying(true);
-      isPlayingRef.current = true;
-      setIsWaitingForKey(false);
-      isWaitingRef.current = false;
-      syncAccompanimentPlayback(true, false, songTimeRef.current);
+      startPlaybackImmediately();
     }
   };
 
@@ -1655,7 +1954,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   }, [sourceKey, activeParsedMidi.name, locale]);
 
   return (
-    <div className="min-h-screen lg:h-screen bg-[#08090D] text-zinc-100 flex flex-col lg:overflow-hidden">
+    <div className="h-[100dvh] bg-[#08090D] text-zinc-100 flex flex-col overflow-hidden">
       <input
         ref={fileInputRef}
         type="file"
@@ -1716,7 +2015,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
               },
               {
                 id: 'drill',
-                active: practiceMode === 'intervals' || practiceMode === 'sight-reading',
+                active: isDrillPracticeMode(practiceMode),
                 label: L('基本功特训', 'Skill Drills'),
                 onClick: () => setPracticeMode(lastDrillMode),
               },
@@ -1767,12 +2066,13 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             </div>
           )}
 
-          {(practiceMode === 'intervals' || practiceMode === 'sight-reading') && (
+          {isDrillPracticeMode(practiceMode) && (
             <div className="flex items-center gap-1">
               {(
                 [
                   { id: 'intervals', label: L('音程听辨与构音', 'Interval Drill') },
                   { id: 'sight-reading', label: L('五线谱视奏', 'Sight-Reading') },
+                  { id: 'chords', label: L('和弦弹奏与听辨', 'Chord Drill') },
                 ] as const
               ).map((sub) => (
                 <button
@@ -1873,10 +2173,30 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       </div>
 
       {/* Main Content Split */}
-      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-x-hidden">
+      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
         {/* Left: Practice Status HUD + Stage + Timeline */}
-        <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
-          {practiceMode === 'intervals' || practiceMode === 'sight-reading' ? (
+        <div
+          className={`flex flex-col min-w-0 bg-[#05060A] ${
+            rightPanelCollapsed
+              ? 'flex-1 min-h-0'
+              : 'h-[46vh] min-h-[260px] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1 lg:shrink'
+          }`}
+        >
+          {practiceMode === 'chords' ? (
+            <ChordDrillStage
+              config={config}
+              chordConfig={chordConfig}
+              onUpdateChordConfig={setChordConfig}
+              liveAudioEngine={liveAudioEngine}
+              userHeldMidisMap={userHeldSnapshotMap}
+              userHeldMidisList={userHeldList}
+              drillInputHandlerRef={drillInputHandlerRef}
+              drillSpaceActionRef={drillSpaceActionRef}
+              onKeyboardPointerDown={handleMultiTouchDown}
+              onKeyboardPointerMove={handleMultiTouchMove}
+              onKeyboardPointerUp={handleMultiTouchUp}
+            />
+          ) : practiceMode === 'intervals' || practiceMode === 'sight-reading' ? (
             <DrillPracticeStage
               mode={practiceMode}
               config={config}
@@ -2030,28 +2350,26 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                 {practiceMode !== 'sheet' && (
                   <>
                     <div className="absolute top-3 right-3 z-30">
-                      <StageOverlayToolbar
-                        showChord={showChordOverlay}
-                        onToggleChord={() => setShowChordOverlay((v) => !v)}
-                        showStaff={showStaffOverlay}
-                        onToggleStaff={() => setShowStaffOverlay((v) => !v)}
-                        showJianpu={showJianpuOverlay}
-                        onToggleJianpu={() => setShowJianpuOverlay((v) => !v)}
+                      <StageTeachingToolbar
+                        config={config}
+                        editingHandles={editingWidgetHandles}
+                        onToggleEditingHandles={() => setEditingWidgetHandles((v) => !v)}
+                        onToggleTeachingMode={() => setPracticeMode('sheet')}
+                        onToggleWidget={handleToggleTeachingWidget}
+                        onResetWidgets={handleResetTeachingWidgets}
                       />
                     </div>
 
-                    <StageScoreOverlays
-                      parsedMidi={activeParsedMidi}
+                    <TeachingWidgetHandles
                       config={config}
-                      songTime={songTime}
-                      heldMidis={userHeldList}
-                      showChord={showChordOverlay}
-                      showStaff={showStaffOverlay}
-                      showJianpu={showJianpuOverlay}
-                      onCloseChord={() => setShowChordOverlay(false)}
-                      onCloseStaff={() => setShowStaffOverlay(false)}
-                      onCloseJianpu={() => setShowJianpuOverlay(false)}
-                      onSeekTime={(t) => resetPracticeToTime(t, isPlaying)}
+                      editingEnabled={editingWidgetHandles}
+                      onChangeWidgets={handleUpdateTeachingWidgets}
+                      onChangeKeyboardHeight={(ratio) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          keyboardHeightRatio: ratio,
+                        }))
+                      }
                     />
                   </>
                 )}
@@ -2065,6 +2383,19 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                 {uploadError && (
                   <div className="absolute top-3 left-3 px-3.5 py-2 rounded-lg bg-rose-950/90 border border-rose-500/40 text-xs text-rose-200">
                     {L(uploadError.cn, uploadError.en)}
+                  </div>
+                )}
+
+                {countInRemaining !== null && (
+                  <div className="absolute inset-0 z-40 bg-black/55 backdrop-blur-[2px] flex items-center justify-center pointer-events-none">
+                    <div className="px-8 py-6 rounded-2xl bg-[#0B0D14]/95 border border-[#F2B705]/60 shadow-2xl text-center">
+                      <div className="text-xs font-semibold uppercase tracking-widest text-[#F2B705]">
+                        {L('预备拍 · 准备开弹', 'Count-In · Get Ready')}
+                      </div>
+                      <div className="mt-1 text-6xl font-mono font-black text-white tabular-nums">
+                        {countInRemaining}
+                      </div>
+                    </div>
                   </div>
                 )}
 
@@ -2296,12 +2627,12 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           )}
         </button>
 
-        {/* Right Panel: 3-Tab Practice Control Dock (Smooth Rightward Collapse / Expand) */}
+        {/* Right Panel: 3-Tab Practice Control Dock (Smooth Rightward Collapse on Desktop, Split Scroll on < lg) */}
         <div
-          className={`shrink-0 transition-[width] duration-300 ease-out ${
+          className={`transition-[width] duration-300 ease-out ${
             rightPanelCollapsed
-              ? 'hidden lg:block lg:w-0 overflow-hidden'
-              : 'w-full lg:w-[360px] overflow-visible'
+              ? 'hidden lg:block lg:w-0 lg:shrink-0 overflow-hidden'
+              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[360px] lg:h-full overflow-hidden lg:overflow-visible'
           }`}
         >
         <aside
@@ -2345,7 +2676,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             {/* TAB 1: Track + Practice Mode + Mode Settings */}
             {rightTab === 'mode' && (
               <>
-                {practiceMode !== 'intervals' && practiceMode !== 'sight-reading' && (
+                {!isDrillPracticeMode(practiceMode) && (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <label htmlFor="practice-song-select" className="text-xs font-semibold text-zinc-200">
@@ -2400,6 +2731,173 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                           'Save as Project (Persist & Export Video)'
                         )}
                       </button>
+                    )}
+
+                    {/* Synced Studio Track & Hand Split Filter */}
+                    {(rawTrackInfos.length > 1 ||
+                      (effectiveTrackFilter.hiddenTracks?.length ?? 0) > 0 ||
+                      Object.keys(effectiveTrackFilter.trackHandOverrides ?? {}).length > 0 ||
+                      typeof effectiveTrackFilter.handSplitMidi === 'number') && (
+                      <div className="rounded-lg bg-[#08090D] border border-white/[0.08] overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setIsTrackFilterOpen((prev) => !prev)}
+                          className="w-full px-2.5 py-2 flex items-center justify-between gap-2 text-left hover:bg-white/[0.03] transition-colors"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[11px] font-medium text-zinc-200 truncate">
+                              {L('音轨与左右手映射', 'Tracks & Hand Mapping')}
+                            </span>
+                            {(() => {
+                              const mutedCount = effectiveTrackFilter.hiddenTracks?.length ?? 0;
+                              const overrideCount = Object.keys(
+                                effectiveTrackFilter.trackHandOverrides ?? {}
+                              ).length;
+                              const hasSplit = typeof effectiveTrackFilter.handSplitMidi === 'number';
+                              if (mutedCount > 0 || overrideCount > 0 || hasSplit) {
+                                return (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#F2B705]/15 border border-[#F2B705]/35 text-[9px] font-semibold text-[#F2B705] shrink-0">
+                                    {mutedCount > 0
+                                      ? L(`已屏蔽 ${mutedCount} 轨`, `${mutedCount} muted`)
+                                      : L('已同步工作室', 'Studio synced')}
+                                  </span>
+                                );
+                              }
+                              return (
+                                <span className="text-[10px] text-zinc-500 shrink-0">
+                                  {L(`${rawTrackInfos.length} 轨`, `${rawTrackInfos.length} tracks`)}
+                                </span>
+                              );
+                            })()}
+                          </div>
+                          {isTrackFilterOpen ? (
+                            <ChevronUp className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          )}
+                        </button>
+
+                        {isTrackFilterOpen && (
+                          <div className="px-2.5 pb-2.5 pt-1 border-t border-white/[0.06] space-y-2">
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                              <span>
+                                {activeProjectIfAny
+                                  ? L('修改会自动同步回工作室工程', 'Changes sync back to Studio project')
+                                  : L('屏蔽非钢琴轨或修正左右手', 'Mute non-piano tracks or remap hands')}
+                              </span>
+                              {((effectiveTrackFilter.hiddenTracks?.length ?? 0) > 0 ||
+                                Object.keys(effectiveTrackFilter.trackHandOverrides ?? {}).length > 0 ||
+                                typeof effectiveTrackFilter.handSplitMidi === 'number') && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateTrackFilter({
+                                      hiddenTracks: [],
+                                      trackHandOverrides: {},
+                                      handSplitMidi: undefined,
+                                    })
+                                  }
+                                  className="text-[#F2B705] hover:underline shrink-0 ml-2"
+                                >
+                                  {L('恢复默认', 'Reset')}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                              {rawTrackInfos.map((tr) => {
+                                const isMuted = effectiveTrackFilter.hiddenTracks?.includes(tr.track) ?? false;
+                                const handOverride = effectiveTrackFilter.trackHandOverrides?.[tr.track];
+                                const activeHand = handOverride ?? tr.defaultHand;
+                                return (
+                                  <div
+                                    key={tr.track}
+                                    className={`flex items-center justify-between gap-1.5 px-2 py-1 rounded-md border text-[11px] ${
+                                      isMuted
+                                        ? 'bg-white/[0.02] border-white/[0.04] opacity-55'
+                                        : 'bg-white/[0.04] border-white/[0.08]'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const curr = effectiveTrackFilter.hiddenTracks ?? [];
+                                        const next = isMuted
+                                          ? curr.filter((id) => id !== tr.track)
+                                          : [...curr, tr.track];
+                                        updateTrackFilter({ hiddenTracks: next });
+                                      }}
+                                      className="p-1 rounded hover:bg-white/10 text-zinc-300 shrink-0"
+                                      title={isMuted ? L('取消静音', 'Unmute track') : L('静音/屏蔽该轨', 'Mute track')}
+                                    >
+                                      {isMuted ? (
+                                        <EyeOff className="w-3.5 h-3.5 text-zinc-500" />
+                                      ) : (
+                                        <Eye className="w-3.5 h-3.5 text-[#F2B705]" />
+                                      )}
+                                    </button>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="truncate text-zinc-200 font-medium">{tr.name}</div>
+                                      <div className="text-[9px] text-zinc-500">
+                                        {tr.noteCount} {L('音符', 'notes')}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-0.5 shrink-0">
+                                      {(['left', 'right'] as const).map((h) => (
+                                        <button
+                                          key={h}
+                                          type="button"
+                                          onClick={() => {
+                                            const curr = { ...(effectiveTrackFilter.trackHandOverrides ?? {}) };
+                                            if (curr[tr.track] === h) {
+                                              delete curr[tr.track];
+                                            } else {
+                                              curr[tr.track] = h;
+                                            }
+                                            updateTrackFilter({ trackHandOverrides: curr });
+                                          }}
+                                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                                            activeHand === h
+                                              ? h === 'left'
+                                                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                                                : 'bg-[#F2B705]/20 border-[#F2B705]/50 text-[#F2B705]'
+                                              : 'bg-transparent border-white/10 text-zinc-500 hover:text-zinc-300'
+                                          }`}
+                                          title={h === 'left' ? L('指定左手', 'Assign Left') : L('指定右手', 'Assign Right')}
+                                        >
+                                          {h === 'left' ? 'L' : 'R'}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
+                              <span className="text-[10px] text-zinc-400">
+                                {L('左右手分界点', 'Split Point')}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="range"
+                                  min={48}
+                                  max={72}
+                                  step={1}
+                                  value={effectiveTrackFilter.handSplitMidi ?? 60}
+                                  onChange={(e) =>
+                                    updateTrackFilter({ handSplitMidi: Number(e.target.value) })
+                                  }
+                                  className="w-24 accent-[#F2B705]"
+                                />
+                                <span className="text-[10px] font-mono text-zinc-200 w-7 text-right">
+                                  {midiToNoteLabel(effectiveTrackFilter.handSplitMidi ?? 60)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     )}
 
                     {activeProjectIfAny && onOpenInEditor && (
@@ -2459,12 +2957,18 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                         [
                           { id: 'intervals', cn: '音程训练', en: 'Interval Drill', subCn: '听音/构音/选名', subEn: 'Ear / Build / Quiz' },
                           { id: 'sight-reading', cn: '五线谱视奏', en: 'Sight-Reading', subCn: '闪卡/乐句/节拍', subEn: 'Flash / Phrase / Tempo' },
+                          { id: 'chords', cn: '和弦特训', en: 'Chord Drill', subCn: '看谱构和弦 / 听辨性质', subEn: 'Build / Ear Quiz' },
                         ] as { id: PracticeModeType; cn: string; en: string; subCn: string; subEn: string }[]
                       ).map((m) => (
                         <button
                           key={m.id}
                           type="button"
-                          onClick={() => setPracticeMode(m.id)}
+                          onClick={() => {
+                            if (m.id === 'intervals' || m.id === 'sight-reading' || m.id === 'chords') {
+                              setLastDrillMode(m.id);
+                            }
+                            setPracticeMode(m.id);
+                          }}
                           className={`p-2.5 rounded-lg border text-left transition-colors ${
                             practiceMode === m.id
                               ? 'bg-[#F2B705]/10 border-[#F2B705] text-white'
@@ -2478,6 +2982,123 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Chord Drill Settings */}
+                {practiceMode === 'chords' && (
+                  <div className="space-y-3.5 pt-3 border-t border-white/[0.08]">
+                    <span className="block text-xs font-semibold text-[#F2B705]">
+                      {L('和弦特训设置', 'Chord Drill Settings')}
+                    </span>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('训练模式', 'Sub-Mode')}
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'read-play', cn: '看和弦弹奏', en: 'Build & Play' },
+                            { id: 'ear-choice', cn: '听和弦辨性质', en: 'Ear Quiz' },
+                          ] as { id: ChordDrillSubMode; cn: string; en: string }[]
+                        ).map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() =>
+                              setChordConfig((prev) => ({ ...prev, subMode: item.id }))
+                            }
+                            className={`py-1.5 px-2 rounded-lg border text-[11px] font-medium transition-colors ${
+                              chordConfig.subMode === item.id
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {L(item.cn, item.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] text-zinc-400">
+                        {L('和弦难度分级', 'Chord Difficulty Tier')}
+                      </span>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'triads', cn: '三和弦', en: 'Triads' },
+                            { id: 'sevenths', cn: '七和弦', en: '7th Chords' },
+                            { id: 'all', cn: '全部混合', en: 'All' },
+                          ] as { id: ChordDrillTier; cn: string; en: string }[]
+                        ).map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() =>
+                              setChordConfig((prev) => ({ ...prev, tier: item.id }))
+                            }
+                            className={`py-1.5 px-2 rounded-lg border text-[11px] font-medium transition-colors ${
+                              chordConfig.tier === item.id
+                                ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                : 'bg-[#08090D] border-white/[0.08] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {L(item.cn, item.en)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {chordConfig.subMode === 'read-play' && (
+                      <div className="flex items-center justify-between pt-1">
+                        <span className="text-xs text-zinc-300">
+                          {L('加入第 1 / 2 转位（斜杠和弦）', 'Include 1st / 2nd Inversions')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setChordConfig((prev) => ({ ...prev, inversions: !prev.inversions }))
+                          }
+                          className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                            chordConfig.inversions ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                          aria-pressed={chordConfig.inversions}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              chordConfig.inversions ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="text-xs text-zinc-300">
+                        {L('常驻显示琴键高亮提示', 'Always Highlight Target Keys')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setChordConfig((prev) => ({
+                            ...prev,
+                            showKeyboardHint: !prev.showKeyboardHint,
+                          }))
+                        }
+                        className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                          chordConfig.showKeyboardHint ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                        }`}
+                        aria-pressed={chordConfig.showKeyboardHint}
+                      >
+                        <div
+                          className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                            chordConfig.showKeyboardHint ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Sheet Teaching Settings */}
                 {practiceMode === 'sheet' && (
@@ -3190,11 +3811,13 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             {/* TAB 2: Tempo, Hand Split & A-B Loop */}
             {rightTab === 'loop' && (
               <>
-                {practiceMode === 'intervals' || practiceMode === 'sight-reading' ? (
+                {isDrillPracticeMode(practiceMode) ? (
                   <div className="p-4 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
                     <div className="text-xs font-semibold text-white">
                       {practiceMode === 'intervals'
                         ? L('当前正在进行「音程训练」', 'Currently in Interval Drill')
+                        : practiceMode === 'chords'
+                        ? L('当前正在进行「和弦特训」', 'Currently in Chord Drill')
                         : L('当前正在进行「五线谱视奏」', 'Currently in Sight-Reading')}
                     </div>
                     <p className="text-[11px] text-zinc-400 leading-relaxed">
@@ -3304,6 +3927,83 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                       </div>
                     </div>
 
+                    {/* Count-in, Metronome & 61-key Octave-Forgiving Wait Mode */}
+                    <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-zinc-200">
+                          {L('预备拍倒计时', 'Count-In Bars')}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {([0, 1, 2] as const).map((bars) => (
+                            <button
+                              key={bars}
+                              type="button"
+                              onClick={() => setCountInBars(bars)}
+                              className={`px-2 py-0.5 rounded border text-[11px] font-mono transition-colors ${
+                                countInBars === bars
+                                  ? 'bg-[#F2B705]/15 border-[#F2B705] text-[#F2B705]'
+                                  : 'bg-[#0E1017] border-white/[0.08] text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              {bars === 0
+                                ? L('关闭', 'Off')
+                                : L(`${bars} 小节`, `${bars} Bar${bars > 1 ? 's' : ''}`)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between pt-2 border-t border-white/[0.06]">
+                        <div>
+                          <div className="text-xs font-medium text-zinc-200">
+                            {L('跟弹节拍器', 'Practice Metronome')}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            {L('按曲目 BPM 与拍号自动打拍', 'Synced to track BPM & time signature')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPracticeMetronomeOn((v) => !v)}
+                          className={`w-10 h-5 rounded-full transition-colors p-0.5 shrink-0 ${
+                            practiceMetronomeOn ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                          aria-pressed={practiceMetronomeOn}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              practiceMetronomeOn ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between pt-2 border-t border-white/[0.06]">
+                        <div>
+                          <div className="text-xs font-medium text-zinc-200">
+                            {L('61 键八度宽容判分', '61-Key Octave-Forgiving Wait')}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            {L('等待跟弹时同音名跨八度也判命中', 'Matches same pitch class across octaves in Wait Mode')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setOctaveForgivingWait((v) => !v)}
+                          className={`w-10 h-5 rounded-full transition-colors p-0.5 shrink-0 ${
+                            octaveForgivingWait ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                          }`}
+                          aria-pressed={octaveForgivingWait}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                              octaveForgivingWait ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+
                     {/* A-B Section Loop */}
                     <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
                       <div className="flex items-center justify-between">
@@ -3358,6 +4058,58 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                           {L('清除', 'Clear')}
                         </button>
                       </div>
+
+                      {/* Synced Studio Section Bookmarks */}
+                      {activeProjectIfAny?.bookmarks && activeProjectIfAny.bookmarks.length > 0 && (
+                        <div className="pt-2.5 border-t border-white/[0.06] space-y-1.5">
+                          <div className="text-[11px] font-medium text-sky-300">
+                            {L('工作室段落书签（点击跳转 / 循环本段）', 'Studio Bookmarks (Jump / Loop Segment)')}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {[...activeProjectIfAny.bookmarks]
+                              .sort((a, b) => a.timeSec - b.timeSec)
+                              .map((bm, idx, arr) => {
+                                const segEnd =
+                                  idx + 1 < arr.length
+                                    ? arr[idx + 1].timeSec
+                                    : activeParsedMidi.duration;
+                                return (
+                                  <div
+                                    key={bm.id}
+                                    className="inline-flex items-center rounded-lg bg-sky-500/12 border border-sky-400/30 overflow-hidden text-[11px]"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => resetPracticeToTime(bm.timeSec, isPlaying)}
+                                      className="px-2 py-1 text-sky-200 hover:text-white hover:bg-sky-500/20 transition-colors"
+                                      title={L(`跳转到 ${formatSec(bm.timeSec)}`, `Jump to ${formatSec(bm.timeSec)}`)}
+                                    >
+                                      {bm.label}{' '}
+                                      <span className="font-mono text-[10px] opacity-75">
+                                        {formatSec(bm.timeSec)}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const end = Math.max(bm.timeSec + 0.5, segEnd);
+                                        setLoopA(bm.timeSec);
+                                        setLoopB(end);
+                                        setAbLoopEnabled(true);
+                                        resetPracticeToTime(bm.timeSec, false);
+                                      }}
+                                      className="px-1.5 py-1 border-l border-sky-400/25 text-sky-300 hover:text-[#08090D] hover:bg-[#F2B705] transition-colors"
+                                      title={L('一键循环此书签段落', 'Loop this bookmark segment')}
+                                      aria-label={L(`循环段落 ${bm.label}`, `Loop section ${bm.label}`)}
+                                    >
+                                      <Repeat className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Progressive Auto-Tempo Step-Up */}
                       <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
@@ -3722,48 +4474,110 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                     </select>
                   </div>
 
-                  {practiceMode !== 'sheet' &&
-                    practiceMode !== 'intervals' &&
-                    practiceMode !== 'sight-reading' && (
+                  {practiceMode !== 'sheet' && !isDrillPracticeMode(practiceMode) && (
                       <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
                         <div className="flex items-center justify-between">
-                          <span className="text-xs text-zinc-300">
-                            {L('和弦展示组件（可拖动/缩放）', 'Chord Widget (Drag / Resize)')}
+                          <span className="text-[11px] font-semibold text-zinc-200">
+                            {L('统一舞台乐谱浮层（磁吸对齐）', 'Unified Stage Score Overlays')}
                           </span>
                           <button
                             type="button"
-                            onClick={() => setShowChordOverlay((v) => !v)}
-                            className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
-                              showChordOverlay ? 'bg-[#F2B705]' : 'bg-zinc-700'
-                            }`}
-                            aria-pressed={showChordOverlay}
+                            onClick={handleResetTeachingWidgets}
+                            className="text-[10px] text-zinc-400 hover:text-white transition-colors"
                           >
-                            <div
-                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
-                                showChordOverlay ? 'translate-x-5' : 'translate-x-0'
-                              }`}
-                            />
+                            {L('重置排版', 'Reset')}
                           </button>
                         </div>
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs text-zinc-300">
-                            {L('五线谱组件（可拖动/缩放）', 'Staff Widget (Drag / Resize)')}
+
+                        {(
+                          [
+                            { key: 'chord', cn: '和弦卡片', en: 'Chord Card', checked: resolvedTeachingWidgets.chord.visible },
+                            { key: 'staff', cn: '动态五线谱', en: 'Live Staff', checked: resolvedTeachingWidgets.staff.visible },
+                            { key: 'jianpu', cn: '双行简谱', en: 'Jianpu Score', checked: resolvedTeachingWidgets.jianpu.visible },
+                          ] as const
+                        ).map((item) => (
+                          <div key={item.key} className="flex items-center justify-between">
+                            <span className="text-xs text-zinc-300">{L(item.cn, item.en)}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleTeachingWidget(item.key)}
+                              className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
+                                item.checked ? 'bg-[#F2B705]' : 'bg-zinc-700'
+                              }`}
+                              aria-pressed={item.checked}
+                            >
+                              <div
+                                className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                                  item.checked ? 'translate-x-5' : 'translate-x-0'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                        ))}
+
+                        <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                          <span className="block text-[10px] text-zinc-400">
+                            {L('一键排版模板（与工作室一致）', 'Layout Templates (Shared with Studio)')}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => setShowStaffOverlay((v) => !v)}
-                            className={`w-10 h-5 rounded-full transition-colors p-0.5 ${
-                              showStaffOverlay ? 'bg-[#F2B705]' : 'bg-zinc-700'
-                            }`}
-                            aria-pressed={showStaffOverlay}
-                          >
-                            <div
-                              className={`w-4 h-4 rounded-full bg-white transition-transform ${
-                                showStaffOverlay ? 'translate-x-5' : 'translate-x-0'
-                              }`}
-                            />
-                          </button>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {TEACHING_LAYOUT_TEMPLATES.map((tpl) => (
+                              <button
+                                key={tpl.id}
+                                type="button"
+                                onClick={() => handleApplyTeachingTemplate(tpl.id)}
+                                className="px-2 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] text-left transition-colors"
+                                title={L(tpl.cnDesc, tpl.enDesc)}
+                              >
+                                <div className="text-[11px] font-medium text-zinc-200 truncate">
+                                  {L(tpl.cnName, tpl.enName)}
+                                </div>
+                              </button>
+                            ))}
+                          </div>
                         </div>
+
+                        {activeProjectIfAny && (
+                          <div className="pt-2 border-t border-white/[0.06] flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const studioW = ensureTeachingWidgets(
+                                  activeProjectIfAny.config.teachingWidgets
+                                );
+                                handleUpdateTeachingWidgets(studioW);
+                                setProjectActionNotice({
+                                  cn: '已载入当前作品的工作室乐谱排版',
+                                  en: 'Loaded score widget layout from Studio project',
+                                });
+                              }}
+                              className="flex-1 py-1.5 px-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[10px] font-medium text-zinc-200 transition-colors"
+                            >
+                              {L('沿用工作室排版', 'Inherit Studio Layout')}
+                            </button>
+                            {onUpdateProject && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void onUpdateProject({
+                                    ...activeProjectIfAny,
+                                    config: {
+                                      ...activeProjectIfAny.config,
+                                      teachingWidgets: ensureTeachingWidgets(config.teachingWidgets),
+                                    },
+                                    updatedAt: Date.now(),
+                                  });
+                                  setProjectActionNotice({
+                                    cn: '已将当前乐谱排版同步保存回工作室工程',
+                                    en: 'Saved current widget layout back to Studio project',
+                                  });
+                                }}
+                                className="flex-1 py-1.5 px-2 rounded-lg bg-[#F2B705]/10 hover:bg-[#F2B705]/20 border border-[#F2B705]/35 text-[10px] font-semibold text-[#F2B705] transition-colors"
+                              >
+                                {L('同步回工作室', 'Sync to Studio')}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                 </div>

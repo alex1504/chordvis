@@ -262,6 +262,12 @@ export interface DemoMidiTrack {
 
 export type ProjectAudioSource = 'synth' | 'custom';
 
+export interface ProjectBookmark {
+  id: string;
+  timeSec: number;
+  label: string;
+}
+
 export interface SavedProject {
   id: string;
   name: string;
@@ -280,6 +286,7 @@ export interface SavedProject {
   preferredAudioSource?: ProjectAudioSource;
   thumbnailDataUrl?: string; // lightweight WebP stage cover preview
   pinned?: boolean;
+  bookmarks?: ProjectBookmark[];
   createdAt: number;
   updatedAt: number;
 }
@@ -322,8 +329,18 @@ export interface RecordedMidiEvent {
   takeId: number;
 }
 
-export type PracticeModeType = 'wait' | 'flow' | 'watch' | 'sheet' | 'intervals' | 'sight-reading';
+export type PracticeModeType = 'wait' | 'flow' | 'watch' | 'sheet' | 'intervals' | 'sight-reading' | 'chords';
 export type PracticeHandMode = 'both' | 'right' | 'left';
+
+export type ChordDrillSubMode = 'read-play' | 'ear-choice';
+export type ChordDrillTier = 'triads' | 'sevenths' | 'all';
+
+export interface ChordDrillConfig {
+  subMode: ChordDrillSubMode;
+  tier: ChordDrillTier;
+  inversions: boolean;
+  showKeyboardHint: boolean;
+}
 
 export type IntervalSubMode = 'ear-play' | 'read-play' | 'ear-choice';
 export type IntervalDirection = 'up' | 'down' | 'harmonic';
@@ -360,8 +377,8 @@ export interface SightReadingDrillConfig {
 }
 
 export interface DrillWeakStat {
-  key: string; // 'note:60' | 'interval:7'
-  kind: 'note' | 'interval';
+  key: string; // 'note:60' | 'interval:7' | 'chord:maj7'
+  kind: 'note' | 'interval' | 'chord';
   label: string;
   attempts: number;
   mistakes: number;

@@ -405,7 +405,7 @@ export async function getAllDrillStats(): Promise<DrillWeakStat[]> {
 
 export interface DrillAttemptUpdate {
   key: string;
-  kind: 'note' | 'interval';
+  kind: 'note' | 'interval' | 'chord';
   label: string;
   isCorrect: boolean;
   reactionMs?: number;
@@ -799,6 +799,120 @@ export async function importFullLibraryBackup(jsonText: string): Promise<{
     practiceRecords: practiceCount,
   };
 }
+
+interface ChordvisSingleProjectPackage {
+  format: 'chordvis-project-package';
+  version: 1;
+  exportedAt: number;
+  project: SerializedProject;
+}
+
+const MAX_EMBEDDED_AUDIO_BYTES = 18 * 1024 * 1024;
+
+export async function exportSingleProjectPackage(
+  project: SavedProject
+): Promise<{ blob: Blob; filename: string; includesAudio: boolean }> {
+  let audioBytes = project.customAudioBytes;
+  if ((!audioBytes || audioBytes.byteLength === 0) && project.hasCustomAudio) {
+    try {
+      audioBytes = (await loadProjectAudioBytes(project.id)) ?? undefined;
+    } catch {
+      audioBytes = undefined;
+    }
+  }
+
+  const includesAudio = Boolean(
+    audioBytes && audioBytes.byteLength > 0 && audioBytes.byteLength <= MAX_EMBEDDED_AUDIO_BYTES
+  );
+
+  const { midiBytes, customAudioBytes: _drop, ...rest } = project;
+  const serialized: SerializedProject = {
+    ...rest,
+    hasCustomAudio: includesAudio,
+    midiBytesBase64: uint8ToBase64(midiBytes),
+    ...(includesAudio && audioBytes
+      ? { customAudioBytesBase64: uint8ToBase64(audioBytes) }
+      : {}),
+  };
+
+  const pkg: ChordvisSingleProjectPackage = {
+    format: 'chordvis-project-package',
+    version: 1,
+    exportedAt: Date.now(),
+    project: serialized,
+  };
+
+  const safeBase = (project.name || 'chordvis-project')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .trim();
+  const blob = new Blob([JSON.stringify(pkg)], { type: 'application/json' });
+  return {
+    blob,
+    filename: `${safeBase}.chordvis.json`,
+    includesAudio,
+  };
+}
+
+export async function importSingleProjectPackage(jsonText: string): Promise<SavedProject> {
+  const parsed = JSON.parse(jsonText) as Partial<ChordvisSingleProjectPackage>;
+  if (!parsed || parsed.format !== 'chordvis-project-package' || !parsed.project) {
+    throw new Error('Invalid Chordvis single-project package format');
+  }
+  const raw = parsed.project;
+  if (!raw.midiBytesBase64 || !raw.parsedMidi || !raw.config) {
+    throw new Error('Project package is missing MIDI data or configuration');
+  }
+
+  const { midiBytesBase64, customAudioBytesBase64, ...rest } = raw;
+  const now = Date.now();
+  const freshId = `proj_${now}_${Math.random().toString(36).slice(2, 8)}`;
+  const customAudioBytes = customAudioBytesBase64
+    ? base64ToUint8(customAudioBytesBase64)
+    : undefined;
+
+  const project: SavedProject = {
+    ...rest,
+    id: freshId,
+    midiBytes: base64ToUint8(midiBytesBase64),
+    hasCustomAudio: Boolean(customAudioBytes && customAudioBytes.byteLength > 0),
+    customAudioBytes,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await saveProject(project);
+  return project;
+}
+
+const FAVORITE_PRESETS_STORAGE_KEY = 'chordvis_favorite_presets_v1';
+
+export function getFavoritePresetIds(): string[] {
+  try {
+    const raw = localStorage.getItem(FAVORITE_PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function toggleFavoritePresetId(presetId: string): string[] {
+  const current = new Set(getFavoritePresetIds());
+  if (current.has(presetId)) {
+    current.delete(presetId);
+  } else {
+    current.add(presetId);
+  }
+  const next = Array.from(current);
+  try {
+    localStorage.setItem(FAVORITE_PRESETS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
+
 
 
 

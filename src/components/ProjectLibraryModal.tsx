@@ -7,6 +7,7 @@ import {
   HardDrive,
   LayoutGrid,
   List,
+  Package,
   Pin,
   Plus,
   Search,
@@ -22,7 +23,9 @@ import {
   StorageUsageEstimate,
   estimateLocalStorageUsage,
   exportFullLibraryBackup,
+  exportSingleProjectPackage,
   importFullLibraryBackup,
+  importSingleProjectPackage,
 } from '../lib/storage';
 import { SavedProject } from '../types/visualizer';
 
@@ -198,6 +201,39 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     }
   };
 
+  const handleExportSingleProject = async (proj: SavedProject) => {
+    if (isBackupBusy) return;
+    setIsBackupBusy(true);
+    try {
+      const { blob, filename, includesAudio } = await exportSingleProjectPackage(proj);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setBackupNotice({
+        cn: includesAudio
+          ? `已打包导出「${proj.name}」（含 MIDI、配置与原声）`
+          : `已打包导出「${proj.name}」（.chordvis.json 单工程包）`,
+        en: includesAudio
+          ? `Exported "${proj.name}" package (MIDI, settings & audio)`
+          : `Exported "${proj.name}" (.chordvis.json package)`,
+        tone: 'ok',
+      });
+    } catch {
+      setBackupNotice({
+        cn: '单工程包导出失败，请重试',
+        en: 'Failed to export project package',
+        tone: 'err',
+      });
+    } finally {
+      setIsBackupBusy(false);
+    }
+  };
+
   const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -205,18 +241,30 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     setIsBackupBusy(true);
     try {
       const text = await file.text();
-      const res = await importFullLibraryBackup(text);
-      await onLibraryRestored?.();
-      void estimateLocalStorageUsage().then(setStorageInfo);
-      setBackupNotice({
-        cn: `已恢复 ${res.projects} 个作品、${res.presets} 个自定义预设、${res.practiceRecords} 条练琴记录`,
-        en: `Restored ${res.projects} projects, ${res.presets} custom presets, ${res.practiceRecords} practice records`,
-        tone: 'ok',
-      });
+      const rawObj = JSON.parse(text) as { format?: string };
+      if (rawObj?.format === 'chordvis-project-package') {
+        const imported = await importSingleProjectPackage(text);
+        await onLibraryRestored?.();
+        void estimateLocalStorageUsage().then(setStorageInfo);
+        setBackupNotice({
+          cn: `已导入单工程包「${imported.name}」`,
+          en: `Imported project package "${imported.name}"`,
+          tone: 'ok',
+        });
+      } else {
+        const res = await importFullLibraryBackup(text);
+        await onLibraryRestored?.();
+        void estimateLocalStorageUsage().then(setStorageInfo);
+        setBackupNotice({
+          cn: `已恢复 ${res.projects} 个作品、${res.presets} 个自定义预设、${res.practiceRecords} 条练琴记录`,
+          en: `Restored ${res.projects} projects, ${res.presets} custom presets, ${res.practiceRecords} practice records`,
+          tone: 'ok',
+        });
+      }
     } catch {
       setBackupNotice({
-        cn: '备份文件格式无效，请选择由 Chordvis 导出的 JSON 备份文件',
-        en: 'Invalid backup file. Please select a Chordvis JSON backup file.',
+        cn: '文件格式无效，请选择 Chordvis 备份或单工程包 (.chordvis.json)',
+        en: 'Invalid file format. Select a Chordvis backup or .chordvis.json project package.',
         tone: 'err',
       });
     } finally {
@@ -653,6 +701,16 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
                             <Copy className="w-3.5 h-3.5" />
                           </button>
                         )}
+                        <button
+                          type="button"
+                          disabled={isBackupBusy}
+                          onClick={() => void handleExportSingleProject(proj)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-[#F2B705] hover:bg-white/[0.06] disabled:opacity-40 transition-colors"
+                          title={L('导出单工程包 (.chordvis.json)', 'Export portable project package (.chordvis.json)')}
+                          aria-label={L(`导出工程包 ${proj.name}`, `Export package ${proj.name}`)}
+                        >
+                          <Package className="w-3.5 h-3.5" />
+                        </button>
                         {isConfirming ? (
                           <div className="flex items-center gap-1">
                             <button
@@ -808,6 +866,16 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
                               <Copy className="w-3.5 h-3.5" />
                             </button>
                           )}
+                          <button
+                            type="button"
+                            disabled={isBackupBusy}
+                            onClick={() => void handleExportSingleProject(proj)}
+                            className="p-1.5 rounded-lg text-zinc-400 hover:text-[#F2B705] hover:bg-white/[0.05] disabled:opacity-40 transition-colors shrink-0"
+                            title={L('导出单工程包 (.chordvis.json)', 'Export portable project package (.chordvis.json)')}
+                            aria-label={L(`导出工程包 ${proj.name}`, `Export package ${proj.name}`)}
+                          >
+                            <Package className="w-3.5 h-3.5" />
+                          </button>
                           {isConfirming ? (
                             <button
                               type="button"
@@ -944,10 +1012,10 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
                 disabled={isBackupBusy}
                 onClick={() => backupInputRef.current?.click()}
                 className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 border border-white/[0.1] hover:border-white/25 hover:bg-white/[0.05] disabled:opacity-50 flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                title={L('从备份 JSON 恢复本地作品、自定义预设与练琴记录', 'Restore projects, custom presets & practice history from a backup JSON')}
+                title={L('支持导入单个 .chordvis.json 工程包或恢复整库备份 JSON', 'Import a single .chordvis.json project package or restore a full library backup')}
               >
                 <Upload className="w-3.5 h-3.5 text-zinc-400" />
-                {L('恢复备份', 'Restore')}
+                {L('导入工程包 / 恢复备份', 'Import Package / Restore')}
               </button>
             </div>
           </div>

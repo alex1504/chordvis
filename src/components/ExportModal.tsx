@@ -13,6 +13,8 @@ import {
   Monitor,
   Smartphone,
   Square,
+  Camera,
+  Sparkles,
 } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import {
@@ -33,6 +35,7 @@ import {
   RESOLUTION_SPECS,
   buildExportFilename,
   exportMidiToMp4,
+  exportMidiToWav,
   getEffectiveBitrate,
   getExportDimensions,
   probeExportCapabilities,
@@ -121,6 +124,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     savedDirectlyToDisk?: boolean;
   } | null>(null);
 
+  const [dualRatioQueue, setDualRatioQueue] = useState<boolean>(false);
+  const [queueResults, setQueueResults] = useState<
+    Array<{ url: string; filename: string; sizeMB: string; ratio: ExportAspectRatio }>
+  >([]);
+  const [isExportingWav, setIsExportingWav] = useState<boolean>(false);
+  const [wavDoneName, setWavDoneName] = useState<string | null>(null);
+
+  const [previewTimeSec, setPreviewTimeSec] = useState<number>(() =>
+    Math.min(Math.max(0.8, parsedMidi.duration * 0.22), Math.max(0.8, parsedMidi.duration - 0.5))
+  );
+  const [isExportingCover, setIsExportingCover] = useState(false);
+  const [coverExportDone, setCoverExportDone] = useState(false);
+
   const abortRef = useRef<AbortController | null>(null);
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -140,6 +156,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   }, [result?.url]);
 
   useEffect(() => {
+    return () => {
+      queueResults.forEach((item) => URL.revokeObjectURL(item.url));
+    };
+  }, [queueResults]);
+
+  useEffect(() => {
     if (!isOpen) return;
     setAspectRatio(initialAspectRatio);
     setSelectedInstrument(normalizeInstrumentId(config.instrumentId));
@@ -155,11 +177,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setRangeMode('clip');
       setClipStartSec(Number(clipRange.startSec.toFixed(1)));
       setClipEndSec(Number(clipRange.endSec.toFixed(1)));
+      setPreviewTimeSec(
+        Number((clipRange.startSec + Math.min(2.4, (clipRange.endSec - clipRange.startSec) * 0.35)).toFixed(2))
+      );
     } else {
       setRangeMode('full');
       setClipStartSec(0);
       setClipEndSec(Number(parsedMidi.duration.toFixed(1)));
+      setPreviewTimeSec(
+        Number(
+          Math.min(Math.max(0.8, parsedMidi.duration * 0.22), Math.max(0.8, parsedMidi.duration - 0.5)).toFixed(2)
+        )
+      );
     }
+    setCoverExportDone(false);
   }, [
     isOpen,
     initialAspectRatio,
@@ -210,7 +241,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, isExporting, onClose]);
 
-  // Render an accurate static framing preview matching the chosen export aspectRatio (16:9 / 9:16 / 1:1)
+  // Render an accurate WYSIWYG framing preview at the user's chosen previewTimeSec
   useEffect(() => {
     if (!isOpen) return;
     const canvas = previewCanvasRef.current;
@@ -224,23 +255,112 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     canvas.height = h;
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
-    const sampleTime =
-      rangeMode === 'clip' && clipEndSec > clipStartSec + 0.25
-        ? clipStartSec + Math.min(2.4, (clipEndSec - clipStartSec) * 0.35)
-        : Math.min(Math.max(0.8, parsedMidi.duration * 0.22), Math.max(0.8, parsedMidi.duration - 0.5));
-    previewEngineRef.current.renderFrame(
-      ctx,
-      w,
-      h,
-      parsedMidi,
-      config,
-      sampleTime,
-      0.016,
-      true,
-      undefined,
-      pipVideo
-    );
-  }, [isOpen, aspectRatio, parsedMidi, config, rangeMode, clipStartSec, clipEndSec, pipVideo]);
+    const clampedTime = Math.max(0, Math.min(parsedMidi.duration, previewTimeSec));
+    // Warm up 10 frames leading into clampedTime so sparks & glow trails appear naturally
+    const warmupSteps = 10;
+    const stepDt = 1 / 30;
+    const startT = Math.max(0, clampedTime - warmupSteps * stepDt);
+    for (let i = 0; i <= warmupSteps; i++) {
+      const t = startT + ((clampedTime - startT) * i) / warmupSteps;
+      previewEngineRef.current.renderFrame(
+        ctx,
+        w,
+        h,
+        parsedMidi,
+        config,
+        t,
+        stepDt,
+        i === 0,
+        undefined,
+        pipVideo
+      );
+    }
+  }, [isOpen, aspectRatio, parsedMidi, config, previewTimeSec, pipVideo]);
+
+  const handleJumpToClimaxFrame = () => {
+    const dur = Math.max(1, parsedMidi.duration);
+    const windowSec = 1.2;
+    const bucketCount = Math.max(1, Math.min(200, Math.ceil(dur / 0.5)));
+    const step = dur / bucketCount;
+    let bestT = dur * 0.35;
+    let bestScore = -1;
+    for (let i = 0; i < bucketCount; i++) {
+      const t = i * step + step * 0.5;
+      let score = 0;
+      for (const n of parsedMidi.notes) {
+        if (n.time >= t - windowSec * 0.5 && n.time <= t + windowSec * 0.5) {
+          score += 1 + n.velocity;
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestT = t;
+      }
+    }
+    setPreviewTimeSec(Number(Math.min(dur, Math.max(0.2, bestT)).toFixed(2)));
+  };
+
+  const handleExportCoverPng = async () => {
+    if (isExportingCover || isExporting) return;
+    setIsExportingCover(true);
+    setCoverExportDone(false);
+    try {
+      const dims = getExportDimensions(resolution, aspectRatio);
+      const offscreen = document.createElement('canvas');
+      offscreen.width = dims.width;
+      offscreen.height = dims.height;
+      const ctx = offscreen.getContext('2d', { alpha: false });
+      if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+      const engine = new VisualizerEngine();
+      const clampedTime = Math.max(0, Math.min(parsedMidi.duration, previewTimeSec));
+      const warmupSteps = 18;
+      const stepDt = 1 / 60;
+      const startT = Math.max(0, clampedTime - warmupSteps * stepDt);
+      for (let i = 0; i <= warmupSteps; i++) {
+        const t = startT + ((clampedTime - startT) * i) / warmupSteps;
+        engine.renderFrame(
+          ctx,
+          dims.width,
+          dims.height,
+          parsedMidi,
+          config,
+          t,
+          stepDt,
+          i === 0,
+          undefined,
+          pipVideo
+        );
+      }
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        offscreen.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) throw new Error('PNG encoding failed');
+      const url = URL.createObjectURL(blob);
+      const base = (projectName || parsedMidi.name || 'chordvis')
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .trim();
+      const ratioTag = aspectRatio.replace(':', 'x');
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${base}_cover_${resolution}_${ratioTag}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setCoverExportDone(true);
+      window.setTimeout(() => setCoverExportDone(false), 3200);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? L(`封面图导出失败：${err.message}`, `Cover export failed: ${err.message}`)
+          : L('封面图导出失败', 'Cover export failed')
+      );
+    } finally {
+      setIsExportingCover(false);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -287,24 +407,69 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const missingCustomFile = audioChoice === 'custom' && (!localAudioBytes || localAudioBytes.byteLength === 0);
 
+  const handleExportWavOnly = async () => {
+    if (isExporting || isExportingWav || missingCustomFile) return;
+    setErrorMsg(null);
+    setWavDoneName(null);
+    setIsExportingWav(true);
+    try {
+      const wavOut = await exportMidiToWav({
+        projectName,
+        parsedMidi,
+        clipRange: activeClipValid
+          ? {
+              startSec: Math.max(0, Math.min(parsedMidi.duration, clipStartSec)),
+              endSec: Math.max(0.3, Math.min(parsedMidi.duration, clipEndSec)),
+            }
+          : null,
+        audioSourceMode: audioChoice === 'custom' ? 'custom' : 'synth',
+        instrumentId: selectedInstrument,
+        customAudioBytes: audioChoice === 'custom' ? localAudioBytes : undefined,
+        customAudioOffsetSec: audioChoice === 'custom' ? offsetMs / 1000 : 0,
+      });
+      const url = URL.createObjectURL(wavOut.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = wavOut.filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setWavDoneName(`${wavOut.filename} (${wavOut.sizeMB} MB)`);
+      window.setTimeout(() => setWavDoneName(null), 5000);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? L(`音频导出失败：${err.message}`, `WAV export failed: ${err.message}`)
+          : L('音频导出失败', 'WAV export failed')
+      );
+    } finally {
+      setIsExportingWav(false);
+    }
+  };
+
   const handleStartExport = async () => {
     if (isExporting || missingCustomFile) return;
     setErrorMsg(null);
     setResult(null);
+    setQueueResults([]);
 
+    const ratiosToRender: ExportAspectRatio[] = dualRatioQueue
+      ? ['16:9', '9:16']
+      : [aspectRatio];
+
+    let writableStream: FileSystemWritableFileStream | null = null;
     const suggestedFilename = buildExportFilename(
       projectName,
       parsedMidi.name,
       resolution,
       fps,
-      aspectRatio,
+      ratiosToRender[0],
       activeClipValid
     );
-
-    let writableStream: FileSystemWritableFileStream | null = null;
     let chosenFilename = suggestedFilename;
 
-    if (streamToDisk && supportsDiskStream && !capability?.willUseFallback) {
+    if (!dualRatioQueue && streamToDisk && supportsDiskStream && !capability?.willUseFallback) {
       try {
         const picker = (
           window as unknown as {
@@ -327,10 +492,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         writableStream = await handle.createWritable();
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
-          // User closed save dialog — cancel quietly
           return;
         }
-        // Gracefully fall back to in-memory export if restricted (e.g., cross-origin iframe)
         writableStream = null;
       }
     }
@@ -340,56 +503,100 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setIsExporting(true);
 
     try {
-      const exportOut: ExportResult = await exportMidiToMp4({
-        projectName,
-        parsedMidi,
-        config,
-        resolution,
-        fps,
-        aspectRatio,
-        clipRange: activeClipValid
-          ? {
-              startSec: Math.max(0, Math.min(parsedMidi.duration, clipStartSec)),
-              endSec: Math.max(0.3, Math.min(parsedMidi.duration, clipEndSec)),
-            }
-          : null,
-        includeAudio: audioChoice !== 'none',
-        audioSourceMode: audioChoice === 'custom' ? 'custom' : 'synth',
-        instrumentId: selectedInstrument,
-        customAudioBytes: audioChoice === 'custom' ? localAudioBytes : undefined,
-        customAudioOffsetSec: audioChoice === 'custom' ? offsetMs / 1000 : 0,
-        pipVideo,
-        writableStream,
-        suggestedFilename: chosenFilename,
-        signal: controller.signal,
-        onProgress: (p) => setProgress(p),
-      });
+      const completedQueue: Array<{
+        url: string;
+        filename: string;
+        sizeMB: string;
+        ratio: ExportAspectRatio;
+      }> = [];
 
-      if (exportOut.savedDirectlyToDisk) {
-        setResult({
-          url: null,
-          filename: exportOut.filename,
-          sizeMB: null,
-          usedFallback: exportOut.usedFallback,
-          savedDirectlyToDisk: true,
-        });
-      } else if (exportOut.blob) {
-        const url = URL.createObjectURL(exportOut.blob);
-        const sizeMB = (exportOut.blob.size / (1024 * 1024)).toFixed(1);
-        setResult({
-          url,
-          filename: exportOut.filename,
-          sizeMB,
-          usedFallback: exportOut.usedFallback,
-          savedDirectlyToDisk: false,
+      for (let i = 0; i < ratiosToRender.length; i++) {
+        const targetRatio = ratiosToRender[i];
+        const targetFilename =
+          ratiosToRender.length === 1
+            ? chosenFilename
+            : buildExportFilename(
+                projectName,
+                parsedMidi.name,
+                resolution,
+                fps,
+                targetRatio,
+                activeClipValid
+              );
+        const queuePrefix =
+          ratiosToRender.length > 1
+            ? L(`队列 ${i + 1}/${ratiosToRender.length} (${targetRatio}) · `, `Queue ${i + 1}/${ratiosToRender.length} (${targetRatio}) · `)
+            : '';
+
+        const exportOut: ExportResult = await exportMidiToMp4({
+          projectName,
+          parsedMidi,
+          config,
+          resolution,
+          fps,
+          aspectRatio: targetRatio,
+          clipRange: activeClipValid
+            ? {
+                startSec: Math.max(0, Math.min(parsedMidi.duration, clipStartSec)),
+                endSec: Math.max(0.3, Math.min(parsedMidi.duration, clipEndSec)),
+              }
+            : null,
+          includeAudio: audioChoice !== 'none',
+          audioSourceMode: audioChoice === 'custom' ? 'custom' : 'synth',
+          instrumentId: selectedInstrument,
+          customAudioBytes: audioChoice === 'custom' ? localAudioBytes : undefined,
+          customAudioOffsetSec: audioChoice === 'custom' ? offsetMs / 1000 : 0,
+          pipVideo,
+          writableStream: ratiosToRender.length === 1 ? writableStream : null,
+          suggestedFilename: targetFilename,
+          signal: controller.signal,
+          onProgress: (p) =>
+            setProgress({
+              ...p,
+              progress:
+                ratiosToRender.length > 1
+                  ? (i + p.progress) / ratiosToRender.length
+                  : p.progress,
+              statusText: `${queuePrefix}${p.statusText}`,
+            }),
         });
 
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = exportOut.filename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        if (exportOut.savedDirectlyToDisk) {
+          setResult({
+            url: null,
+            filename: exportOut.filename,
+            sizeMB: null,
+            usedFallback: exportOut.usedFallback,
+            savedDirectlyToDisk: true,
+          });
+        } else if (exportOut.blob) {
+          const url = URL.createObjectURL(exportOut.blob);
+          const sizeMB = (exportOut.blob.size / (1024 * 1024)).toFixed(1);
+          completedQueue.push({
+            url,
+            filename: exportOut.filename,
+            sizeMB,
+            ratio: targetRatio,
+          });
+          setResult({
+            url,
+            filename: exportOut.filename,
+            sizeMB,
+            usedFallback: exportOut.usedFallback,
+            savedDirectlyToDisk: false,
+          });
+
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = exportOut.filename;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+        }
+      }
+
+      if (completedQueue.length > 1) {
+        setQueueResults(completedQueue);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -534,6 +741,58 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     aspectRatio: aspectRatio === '9:16' ? '9 / 16' : aspectRatio === '1:1' ? '1 / 1' : '16 / 9',
                   }}
                 />
+              </div>
+
+              {/* Frame Scrubber + Climax Jump + HD Cover PNG Export */}
+              <div className="w-full space-y-2 pt-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-mono text-zinc-400 w-10 shrink-0 tabular-nums">
+                    {formatClockSec(previewTimeSec)}
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0.5, parsedMidi.duration)}
+                    step={0.05}
+                    disabled={isExporting}
+                    value={Math.min(parsedMidi.duration, previewTimeSec)}
+                    onChange={(e) => setPreviewTimeSec(parseFloat(e.target.value))}
+                    className="studio-slider flex-1"
+                    aria-label={L('拖动挑选预览与封面帧', 'Scrub framing & cover frame time')}
+                  />
+                  <button
+                    type="button"
+                    disabled={isExporting}
+                    onClick={handleJumpToClimaxFrame}
+                    className="px-2 py-1 rounded-md bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-[10px] text-zinc-200 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors disabled:opacity-50"
+                    title={L('自动定位全曲音符最密集的高潮帧', 'Auto-jump to densest climax frame')}
+                  >
+                    <Sparkles className="w-3 h-3 text-[#F2B705]" />
+                    {L('高潮帧', 'Peak')}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] text-zinc-500">
+                    {L(
+                      '拖动滑块挑选理想画面，可一键导出当前分辨率高清封面图',
+                      'Scrub to pick the ideal moment and save a full-res PNG cover'
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isExporting || isExportingCover}
+                    onClick={handleExportCoverPng}
+                    className="px-2.5 py-1 rounded-lg bg-[#F2B705]/12 hover:bg-[#F2B705]/22 border border-[#F2B705]/40 text-[11px] font-semibold text-[#F2B705] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors disabled:opacity-50"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    {coverExportDone
+                      ? L('已保存封面 PNG', 'Cover Saved!')
+                      : isExportingCover
+                      ? L('渲染封面中...', 'Rendering...')
+                      : L(`导出 ${resolution.toUpperCase()} 封面图`, `Save ${resolution.toUpperCase()} Cover PNG`)}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -833,8 +1092,30 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             )}
           </div>
 
+          {/* Dual-Ratio Sequential Queue Toggle (16:9 + 9:16) */}
+          <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#0B0D14] border border-white/[0.08] cursor-pointer hover:border-[#F2B705]/40 transition-colors">
+            <input
+              type="checkbox"
+              checked={dualRatioQueue}
+              disabled={isExporting}
+              onChange={(e) => setDualRatioQueue(e.target.checked)}
+              className="mt-0.5 accent-[#F2B705]"
+            />
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-zinc-200">
+                {L('双画幅连出队列（自动连续导出 16:9 横屏 + 9:16 竖屏）', 'Dual-Ratio Queue (Sequentially export 16:9 + 9:16)')}
+              </div>
+              <div className="text-[11px] text-zinc-500 mt-0.5 leading-relaxed">
+                {L(
+                  '一次点击即可自动完成横屏与竖屏两个成片并分别下载，无需守在电脑前重复配置。',
+                  'Renders and downloads both landscape 16:9 and vertical 9:16 MP4 files in a single pass.'
+                )}
+              </div>
+            </div>
+          </label>
+
           {/* Low-RAM Direct Disk Streaming Option (2K/4K friendly) */}
-          {supportsDiskStream && !capability?.willUseFallback && (
+          {supportsDiskStream && !capability?.willUseFallback && !dualRatioQueue && (
             <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#0B0D14] border border-white/[0.08] cursor-pointer hover:border-white/15 transition-colors">
               <input
                 type="checkbox"
@@ -951,28 +1232,81 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           )}
 
+          {wavDoneName && (
+            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-2 text-xs text-emerald-300">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                {L(`无损 WAV 音频已导出：${wavDoneName}`, `Lossless WAV exported: ${wavDoneName}`)}
+              </span>
+            </div>
+          )}
+
+          {queueResults.length > 1 && (
+            <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
+              <div className="text-xs font-semibold text-emerald-300">
+                {L('双画幅队列已全部完成', 'Dual-Ratio Queue Complete')}
+              </div>
+              <div className="space-y-1.5">
+                {queueResults.map((item) => (
+                  <div
+                    key={item.filename}
+                    className="flex items-center justify-between gap-2 text-xs bg-[#08090D]/80 px-2.5 py-1.5 rounded-lg border border-white/[0.06]"
+                  >
+                    <span className="text-zinc-200 truncate font-mono">
+                      [{item.ratio}] {item.filename} ({item.sizeMB} MB)
+                    </span>
+                    <a
+                      href={item.url}
+                      download={item.filename}
+                      className="text-emerald-400 hover:text-emerald-300 font-semibold whitespace-nowrap shrink-0"
+                    >
+                      {L('重新下载', 'Download')}
+                    </a>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Footer Buttons */}
-          <div className="flex items-center justify-end gap-3 pt-2 border-t border-white/[0.08]">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-white/[0.08]">
             <button
               type="button"
-              onClick={handleCancel}
-              className="px-4 py-2 rounded-lg text-sm font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
+              disabled={isExporting || isExportingWav || missingCustomFile}
+              onClick={handleExportWavOnly}
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold border border-white/[0.12] bg-[#0B0D14] text-zinc-200 hover:border-[#F2B705]/60 hover:text-[#F2B705] disabled:opacity-45 disabled:cursor-not-allowed transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title={L('直接离线渲染 48kHz 16-bit 立体声无损 WAV 音频，适合纯伴奏或二次剪辑', 'Render 48kHz 16-bit stereo lossless WAV audio offline')}
             >
-              {isExporting ? L('中止渲染', 'Abort Render') : L('关闭', 'Close')}
+              <Music2 className="w-3.5 h-3.5 text-[#F2B705]" />
+              {isExportingWav
+                ? L('合成 WAV 中...', 'Rendering WAV...')
+                : L('仅导出无损音频 (.wav)', 'Export Lossless WAV')}
             </button>
-            <button
-              type="button"
-              disabled={isExporting || missingCustomFile}
-              onClick={handleStartExport}
-              className="px-5 py-2 rounded-lg text-sm font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] disabled:opacity-45 disabled:cursor-not-allowed transition-colors flex items-center gap-2 whitespace-nowrap shrink-0"
-            >
-              <Film className="w-4 h-4" />
-              {isExporting
-                ? L('正在渲染...', 'Rendering...')
-                : missingCustomFile
-                ? L('请先导入自定义音频', 'Import Custom Audio First')
-                : L('开始渲染视频', 'Start Video Render')}
-            </button>
+
+            <div className="flex items-center gap-2.5 ml-auto">
+              <button
+                type="button"
+                onClick={handleCancel}
+                className="px-4 py-2 rounded-lg text-sm font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
+              >
+                {isExporting ? L('中止渲染', 'Abort Render') : L('关闭', 'Close')}
+              </button>
+              <button
+                type="button"
+                disabled={isExporting || isExportingWav || missingCustomFile}
+                onClick={handleStartExport}
+                className="px-5 py-2 rounded-lg text-sm font-semibold bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] disabled:opacity-45 disabled:cursor-not-allowed transition-colors flex items-center gap-2 whitespace-nowrap shrink-0"
+              >
+                <Film className="w-4 h-4" />
+                {isExporting
+                  ? L('正在渲染...', 'Rendering...')
+                  : missingCustomFile
+                  ? L('请先导入自定义音频', 'Import Custom Audio First')
+                  : dualRatioQueue
+                  ? L('双画幅队列渲染 (2 条)', 'Render Dual-Ratio Queue (2)')
+                  : L('开始渲染视频', 'Start Video Render')}
+              </button>
+            </div>
           </div>
         </div>
       </div>

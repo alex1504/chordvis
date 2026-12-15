@@ -6,6 +6,7 @@ import {
   Disc,
   Download,
   Headphones,
+  HelpCircle,
   Keyboard,
   Layers,
   Maximize2,
@@ -25,8 +26,10 @@ import {
   Undo2,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
-import { CustomAudioTrackPlayer, LivePianoAudioEngine } from '../lib/audioEngine';
+import { CustomAudioTrackPlayer, LivePianoAudioEngine, MidiAudioEngine } from '../lib/audioEngine';
+import { DEMO_MIDI_TRACKS } from '../lib/demoMidis';
 import {
   AudioInputDeviceInfo,
   HardwareAudioCaptureSession,
@@ -51,6 +54,7 @@ import {
 } from '../lib/presets';
 import { tl, useI18n } from '../lib/i18n';
 import {
+  getDemoTrackDisplay,
   getFamilyDisplayName,
   getKeySignatureLabel,
   getPresetDisplayName,
@@ -83,6 +87,7 @@ import { StageTeachingToolbar, TeachingWidgetHandles } from './TeachingWidgetHan
 import { TopNavHeader } from './TopNavHeader';
 
 interface LivePlayViewProps {
+  projects?: SavedProject[];
   customPresets: VisualizerPreset[];
   projectCount: number;
   activeProject?: SavedProject | null;
@@ -93,6 +98,7 @@ interface LivePlayViewProps {
 
 type LoopBarLength = 0 | 2 | 4 | 8; // 0 = free recording
 type LoopTransportState = 'idle' | 'count-in' | 'recording' | 'playing';
+type QuantizeGridMode = 'off' | '1/8' | '1/16';
 
 const QWERTY_LEGEND_ITEMS = [
   { key: 'Z–M', descCn: '下排白键 (C–B)', descEn: 'Lower white keys (C–B)' },
@@ -103,6 +109,7 @@ const QWERTY_LEGEND_ITEMS = [
 ];
 
 export const LivePlayView: React.FC<LivePlayViewProps> = ({
+  projects = [],
   customPresets,
   projectCount,
   activeProject,
@@ -145,6 +152,18 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   const [bpm, setBpm] = useState(110);
   const [beatsPerBar, setBeatsPerBar] = useState<3 | 4 | 6>(4);
   const [metronomeOn, setMetronomeOn] = useState(false);
+  const [quantizeGrid, setQuantizeGrid] = useState<QuantizeGridMode>('off');
+  const [showMidiHelp, setShowMidiHelp] = useState(false);
+  const [backingTrackKey, setBackingTrackKey] = useState<string>('none');
+  const [backingPlaying, setBackingPlaying] = useState(false);
+  const [backingVolume, setBackingVolume] = useState(0.45);
+  const [liveGuideDismissed, setLiveGuideDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('chordvis_live_guide_dismissed_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [currentBeatIndex, setCurrentBeatIndex] = useState(0); // 0..beatsPerBar-1
   const [currentBarIndex, setCurrentBarIndex] = useState(0);
   const [loopBars, setLoopBars] = useState<LoopBarLength>(4);
@@ -244,6 +263,13 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   beatsPerBarRef.current = beatsPerBar;
   const loopBarsRef = useRef(loopBars);
   loopBarsRef.current = loopBars;
+  const quantizeGridRef = useRef<QuantizeGridMode>(quantizeGrid);
+  quantizeGridRef.current = quantizeGrid;
+  const tapTempoTimesRef = useRef<number[]>([]);
+  const backingAudioRef = useRef<MidiAudioEngine | null>(null);
+  const backingRafRef = useRef<number>(0);
+  const backingStartPerfRef = useRef<number>(0);
+  const backingDurationRef = useRef<number>(0);
   const metronomeOnRef = useRef(metronomeOn);
   metronomeOnRef.current = metronomeOn;
   const takeCounterRef = useRef(takeCounter);
@@ -523,12 +549,23 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                 : rec.startTime + 0.35;
             endT = cycleDur;
           }
+          const beatSec = 60 / Math.max(40, bpmRef.current);
+          const qMode = quantizeGridRef.current;
+          let snappedStart = rec.startTime;
+          if (qMode !== 'off') {
+            const stepSec = qMode === '1/8' ? beatSec / 2 : beatSec / 4;
+            snappedStart = Math.max(0, Math.round(rec.startTime / stepSec) * stepSec);
+            if (loopBarsRef.current > 0) {
+              const cycleDur = loopBarsRef.current * beatsPerBarRef.current * beatSec;
+              if (snappedStart >= cycleDur - 0.01) snappedStart = 0;
+            }
+          }
           const duration = Math.max(0.08, endT - rec.startTime);
           setRecordedNotes((prev) => [
             ...prev,
             {
               midi: soundedMidi,
-              time: rec.startTime,
+              time: snappedStart,
               duration,
               velocity: rec.velocity,
               takeId: rec.takeId,
@@ -539,6 +576,104 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     },
     [getCurrentLoopRelativeTime, requestLiveRender, syncHeldMidisState]
   );
+
+  const handleTapTempo = useCallback(() => {
+    const now = performance.now();
+    const list = tapTempoTimesRef.current;
+    if (list.length > 0 && now - list[list.length - 1] > 2000) {
+      list.length = 0;
+    }
+    list.push(now);
+    if (list.length > 5) list.shift();
+    if (list.length >= 2) {
+      let sum = 0;
+      for (let i = 1; i < list.length; i++) {
+        sum += list[i] - list[i - 1];
+      }
+      const avgMs = sum / (list.length - 1);
+      const nextBpm = Math.max(40, Math.min(210, Math.round(60000 / avgMs)));
+      setBpm(nextBpm);
+    }
+  }, []);
+
+  const handleQuantizeRecordedNotes = useCallback(
+    (grid: '1/8' | '1/16') => {
+      const beatSec = 60 / Math.max(40, bpm);
+      const stepSec = grid === '1/8' ? beatSec / 2 : beatSec / 4;
+      const cycleDur = loopBars > 0 ? loopBars * beatsPerBar * beatSec : null;
+      setRecordedNotes((prev) =>
+        prev.map((n) => {
+          let snapped = Math.max(0, Math.round(n.time / stepSec) * stepSec);
+          if (cycleDur && snapped >= cycleDur - 0.01) snapped = 0;
+          return { ...n, time: snapped };
+        })
+      );
+      setSaveFeedback({
+        cn: `已将已录音符吸附对齐至 ${grid} 节拍网格`,
+        en: `Quantized recorded notes to ${grid} beat grid`,
+      });
+    },
+    [bpm, loopBars, beatsPerBar]
+  );
+
+  const stopBackingTrack = useCallback(() => {
+    if (backingRafRef.current) {
+      cancelAnimationFrame(backingRafRef.current);
+      backingRafRef.current = 0;
+    }
+    backingAudioRef.current?.stop();
+    setBackingPlaying(false);
+  }, []);
+
+  const toggleBackingTrack = useCallback(() => {
+    if (backingPlaying) {
+      stopBackingTrack();
+      return;
+    }
+    if (backingTrackKey === 'none') return;
+    let parsed: ParsedMidi | null = null;
+    if (backingTrackKey.startsWith('demo:')) {
+      const demo = DEMO_MIDI_TRACKS.find((d) => d.id === backingTrackKey.slice(5));
+      if (demo) parsed = parseMidiFile(demo.getBytes(), demo.title);
+    } else if (backingTrackKey.startsWith('proj:')) {
+      const proj = projects.find((p) => p.id === backingTrackKey.slice(5));
+      if (proj) parsed = proj.parsedMidi;
+    }
+    if (!parsed) return;
+    if (!backingAudioRef.current) {
+      backingAudioRef.current = new MidiAudioEngine();
+    }
+    const eng = backingAudioRef.current;
+    eng.setInstrument(instrumentId);
+    eng.setVolume(backingVolume, muted);
+    eng.setNotes(parsed.notes, parsed.sustainEvents);
+    backingDurationRef.current = parsed.duration;
+    backingStartPerfRef.current = performance.now();
+    void eng.start(0);
+    setBackingPlaying(true);
+
+    const pump = () => {
+      const elapsed = (performance.now() - backingStartPerfRef.current) / 1000;
+      if (elapsed >= backingDurationRef.current + 0.4) {
+        stopBackingTrack();
+        return;
+      }
+      eng.syncSongTime(elapsed);
+      backingRafRef.current = requestAnimationFrame(pump);
+    };
+    backingRafRef.current = requestAnimationFrame(pump);
+  }, [backingPlaying, backingTrackKey, backingVolume, instrumentId, muted, projects, stopBackingTrack]);
+
+  useEffect(() => {
+    backingAudioRef.current?.setVolume(backingVolume, muted);
+  }, [backingVolume, muted]);
+
+  useEffect(() => {
+    return () => {
+      if (backingRafRef.current) cancelAnimationFrame(backingRafRef.current);
+      backingAudioRef.current?.dispose();
+    };
+  }, []);
 
   const handleSustainChange = useCallback(
     (pressed: boolean) => {
@@ -1446,7 +1581,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
   };
 
   return (
-    <div className="min-h-screen lg:h-screen bg-[#08090D] text-zinc-100 flex flex-col lg:overflow-hidden">
+    <div className="h-[100dvh] bg-[#08090D] text-zinc-100 flex flex-col overflow-hidden">
       <TopNavHeader
         currentView="live-play"
         projectCount={projectCount}
@@ -1499,9 +1634,15 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
       />
 
       {/* Main Split Workspace: Stage + Collapsible Loop/Settings Sidebar */}
-      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-x-hidden">
+      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
         {/* Left: Live Input Telemetry Strip + Interactive Particle Stage */}
-        <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
+        <div
+          className={`flex flex-col min-w-0 bg-[#05060A] ${
+            rightPanelCollapsed
+              ? 'flex-1 min-h-0'
+              : 'h-[45vh] min-h-[250px] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1 lg:shrink'
+          }`}
+        >
           {/* Compact Hardware & Chord Readout Toolbar */}
           <div className="px-4 py-2.5 bg-[#0E1017] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3 shrink-0">
             {/* MIDI Device Status + Refresh */}
@@ -1536,14 +1677,84 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                   ))}
                 </select>
               ) : (
-                <span className="text-xs text-zinc-400 truncate max-w-[280px]">
-                  {midiStatus === 'unsupported' || midiStatus === 'denied'
-                    ? L(midiStatusMsg.cn, midiStatusMsg.en)
-                    : L(
-                        '未检测到外接电钢 — 可用电脑键盘或直接点击琴键',
-                        'No MIDI piano detected — play with QWERTY or click keys'
-                      )}
-                </span>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowMidiHelp((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-200 transition-colors max-w-[280px]"
+                    title={L('点击查看 USB MIDI 连接与排查指南', 'Click for USB MIDI setup & troubleshooting')}
+                  >
+                    <HelpCircle className="w-3.5 h-3.5 text-[#F2B705] shrink-0" />
+                    <span className="truncate">
+                      {midiStatus === 'unsupported' || midiStatus === 'denied'
+                        ? L(midiStatusMsg.cn, midiStatusMsg.en)
+                        : L(
+                            '未检测到电钢（点击查看连接排查 / 可用电脑键盘）',
+                            'No MIDI piano detected (click for help / QWERTY ready)'
+                          )}
+                    </span>
+                  </button>
+
+                  {showMidiHelp && (
+                    <div className="absolute left-0 mt-2 z-50 w-80 rounded-xl bg-[#121520] border border-white/[0.14] shadow-2xl p-3.5 text-xs space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-white">
+                          {L('USB MIDI 硬件连接排查', 'USB MIDI Troubleshooting')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowMidiHelp(false)}
+                          className="text-zinc-400 hover:text-white"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <ul className="space-y-1.5 text-[11px] text-zinc-300 leading-relaxed list-disc pl-4">
+                        <li>
+                          {L(
+                            '请使用桌面版 Chrome 或 Edge（Safari / Firefox 默认不支持 Web MIDI API）。',
+                            'Use desktop Chrome or Edge (Safari / Firefox do not support Web MIDI by default).'
+                          )}
+                        </li>
+                        <li>
+                          {L(
+                            '确认电钢已开机并用数据线（非纯充电线）直连电脑，随后点击左侧「连接 MIDI 设备」重新扫描。',
+                            'Ensure your piano is powered on via a data USB cable, then click "Connect MIDI" to rescan.'
+                          )}
+                        </li>
+                        <li>
+                          {L(
+                            '没有实体键盘？现在即可直接按电脑键盘 Z–M / Q–U 或鼠标点击琴键即时演奏。',
+                            'No hardware piano? Play immediately with QWERTY keys (Z–M / Q–U) or click the piano keys.'
+                          )}
+                        </li>
+                      </ul>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            midiCtrlRef.current?.refresh();
+                            setShowMidiHelp(false);
+                          }}
+                          className="flex-1 py-1.5 rounded-lg bg-[#F2B705] text-[#08090D] font-semibold text-[11px]"
+                        >
+                          {L('重新扫描设备', 'Rescan MIDI')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQwertyEnabled(true);
+                            setShowKeyHints(true);
+                            setShowMidiHelp(false);
+                          }}
+                          className="flex-1 py-1.5 rounded-lg bg-white/[0.08] text-white text-[11px]"
+                        >
+                          {L('显示键盘键位', 'Show Keymap')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1704,7 +1915,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           </div>
 
           {/* Interactive Live Piano & Particle Stage */}
-          <div className="flex-1 relative min-h-[340px] sm:min-h-[420px] lg:min-h-0 select-none">
+          <div className="flex-1 relative min-h-0 select-none">
             <canvas
               ref={canvasRef}
               onPointerDown={handleCanvasPointerDown}
@@ -1791,6 +2002,41 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
               </div>
             )}
           </div>
+
+          {/* Dismissible First-Visit LivePlay Micro-Guide Strip */}
+          {!liveGuideDismissed && !rightPanelCollapsed && (
+            <div className="px-4 py-1.5 bg-[#0D1019] border-t border-white/[0.06] flex items-center justify-between gap-3 text-[11px] text-zinc-400 shrink-0">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
+                <span className="text-[#F2B705] font-semibold whitespace-nowrap">
+                  {L('实时演奏提示', 'Live Tips')}
+                </span>
+                <span className="truncate">
+                  {L('1. 接 USB 电钢或按 Z–M / Q–U 试弹', '1. Play USB MIDI or QWERTY keys')}
+                </span>
+                <span className="hidden sm:inline truncate">
+                  {L('2. 支持 Tap 测速、节拍量化与多轨 Loop 叠录', '2. Use Tap Tempo, Quantize & Loop Overdub')}
+                </span>
+                <span className="hidden xl:inline truncate">
+                  {L('3. 录完点右上角一键存为 Studio 作品导出 4K 视频', '3. Save take to Studio to export 4K MP4')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveGuideDismissed(true);
+                  try {
+                    localStorage.setItem('chordvis_live_guide_dismissed_v1', '1');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="text-zinc-500 hover:text-white shrink-0 p-0.5 rounded"
+                aria-label={L('不再提示', 'Dismiss tips')}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Docked Right-Edge Collapse / Expand Pull Tab (Desktop) */}
@@ -1822,12 +2068,12 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           )}
         </button>
 
-        {/* Right Dock: Loop Station & Live Visual Settings (Smooth Rightward Collapse / Expand) */}
+        {/* Right Dock: Loop Station & Live Visual Settings (Smooth Rightward Collapse on Desktop, Split Scroll on < lg) */}
         <div
-          className={`shrink-0 transition-[width] duration-300 ease-out ${
+          className={`transition-[width] duration-300 ease-out ${
             rightPanelCollapsed
-              ? 'hidden lg:block lg:w-0 overflow-hidden'
-              : 'w-full lg:w-[360px] overflow-visible'
+              ? 'hidden lg:block lg:w-0 lg:shrink-0 overflow-hidden'
+              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[360px] lg:h-full overflow-hidden lg:overflow-visible'
           }`}
         >
         <aside
@@ -1943,11 +2189,21 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                     })}
                   </div>
 
-                  {/* BPM Slider */}
+                  {/* BPM Slider + Tap Tempo */}
                   <div>
                     <div className="flex items-center justify-between text-xs mb-1.5">
                       <span className="text-zinc-400">{L('速度 (BPM)', 'Tempo (BPM)')}</span>
-                      <span className="font-mono text-[#F2B705] font-semibold">{bpm} BPM</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleTapTempo}
+                          className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-[#F2B705]/20 border border-white/[0.12] hover:border-[#F2B705]/50 text-[10px] font-semibold text-zinc-200 hover:text-[#F2B705] transition-colors"
+                          title={L('按节拍连续点击自动测定 BPM', 'Tap repeatedly in rhythm to set BPM')}
+                        >
+                          {L('敲击测速 (Tap)', 'Tap Tempo')}
+                        </button>
+                        <span className="font-mono text-[#F2B705] font-semibold tabular-nums">{bpm} BPM</span>
+                      </div>
                     </div>
                     <input
                       type="range"
@@ -1959,6 +2215,135 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                       className="studio-slider w-full"
                     />
                   </div>
+
+                  {/* MIDI Quantize Snap Controls */}
+                  <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-zinc-400">
+                        {L('录音节拍量化吸附', 'MIDI Quantize Grid')}
+                      </span>
+                      <div className="inline-flex rounded-md bg-[#0E1017] border border-white/[0.08] p-0.5">
+                        {(
+                          [
+                            { id: 'off', label: L('关闭', 'Off') },
+                            { id: '1/8', label: '1/8' },
+                            { id: '1/16', label: '1/16' },
+                          ] as { id: QuantizeGridMode; label: string }[]
+                        ).map((q) => (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => setQuantizeGrid(q.id)}
+                            className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold transition-colors ${
+                              quantizeGrid === q.id
+                                ? 'bg-[#F2B705] text-[#08090D]'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {q.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {recordedNotes.length > 0 && (
+                      <div className="flex items-center justify-end gap-1.5">
+                        <span className="text-[10px] text-zinc-500">
+                          {L('对齐已录层:', 'Snap recorded:')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleQuantizeRecordedNotes('1/8')}
+                          className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10px] font-mono text-zinc-200"
+                        >
+                          1/8
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuantizeRecordedNotes('1/16')}
+                          className="px-2 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10px] font-mono text-zinc-200"
+                        >
+                          1/16
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Optional Backing Track Jam Player */}
+                <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                      <Music2 className="w-3.5 h-3.5 text-[#F2B705]" />
+                      {L('伴奏轨跟弹 / 即兴合奏', 'Backing Track Jam')}
+                    </span>
+                    {backingPlaying && (
+                      <span className="text-[10px] font-mono text-emerald-400">
+                        {L('播放中', 'Playing')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={backingTrackKey}
+                      onChange={(e) => {
+                        stopBackingTrack();
+                        setBackingTrackKey(e.target.value);
+                      }}
+                      className="flex-1 min-w-0 bg-[#0E1017] border border-white/[0.1] rounded-lg px-2 py-1.5 text-[11px] text-zinc-200 focus:outline-none focus:border-[#F2B705]"
+                      aria-label={L('选择伴奏曲目', 'Select backing track')}
+                    >
+                      <option value="none">{L('不载入伴奏轨', 'No Backing Track')}</option>
+                      {projects.length > 0 && (
+                        <optgroup label={L('我的本地作品', 'My Saved Projects')}>
+                          {projects.map((p) => (
+                            <option key={p.id} value={`proj:${p.id}`}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label={L('内置示范曲', 'Built-in Demos')}>
+                        {DEMO_MIDI_TRACKS.map((d) => {
+                          const disp = getDemoTrackDisplay(d, locale);
+                          return (
+                            <option key={d.id} value={`demo:${d.id}`}>
+                              {disp.title}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={backingTrackKey === 'none'}
+                      onClick={toggleBackingTrack}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 shrink-0 transition-colors disabled:opacity-35 ${
+                        backingPlaying
+                          ? 'bg-rose-500/20 border border-rose-500/50 text-rose-300'
+                          : 'bg-[#F2B705]/15 border border-[#F2B705]/45 text-[#F2B705]'
+                      }`}
+                    >
+                      {backingPlaying ? <Square className="w-3 h-3 fill-current" /> : <Play className="w-3 h-3 fill-current" />}
+                      {backingPlaying ? L('停止', 'Stop') : L('播放', 'Play')}
+                    </button>
+                  </div>
+                  {backingTrackKey !== 'none' && (
+                    <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                      <span className="shrink-0">{L('伴奏音量', 'Backing Vol')}</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={backingVolume}
+                        onChange={(e) => setBackingVolume(parseFloat(e.target.value))}
+                        className="studio-slider flex-1"
+                      />
+                      <span className="font-mono text-zinc-300 w-8 text-right">
+                        {Math.round(backingVolume * 100)}%
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Bar-Snapped Loop Station */}

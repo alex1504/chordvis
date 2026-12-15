@@ -4,8 +4,10 @@ import {
   BookOpen,
   Camera,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
@@ -16,6 +18,7 @@ import {
   Keyboard,
   LayoutGrid,
   MoreHorizontal,
+  Package,
   Palette,
   PanelRightClose,
   PanelRightOpen,
@@ -26,6 +29,7 @@ import {
   Share2,
   Sliders,
   Sparkles,
+  Star,
   BookmarkPlus,
   Download,
   Trash2,
@@ -45,7 +49,9 @@ import {
   resolveEffectiveParsedMidi,
 } from '../lib/midiParser';
 import { encodePresetRecipeToUrl } from '../lib/presetShare';
-import { downloadScorePng, printScorePdf } from '../lib/sheetExporter';
+const SheetExportModal = lazy(() =>
+  import('./SheetExportModal').then((m) => ({ default: m.SheetExportModal }))
+);
 import {
   KEY_SIGNATURE_OPTIONS,
   NOTE_STYLE_NAMES,
@@ -69,7 +75,12 @@ import {
   getPresetDisplayName,
   getPresetVariantDisplayName,
 } from '../lib/presetI18n';
-import { loadProjectAudioBytes } from '../lib/storage';
+import {
+  exportSingleProjectPackage,
+  getFavoritePresetIds,
+  loadProjectAudioBytes,
+  toggleFavoritePresetId,
+} from '../lib/storage';
 import { normalizeInstrumentId, saveStoredInstrumentId } from '../lib/instruments';
 import {
   AppView,
@@ -85,6 +96,7 @@ import {
   PackagingBackgroundMode,
   ParticleShape,
   ProjectAudioSource,
+  ProjectBookmark,
   SavedProject,
   StageAspectRatio,
   TeachingStaffClefMode,
@@ -228,6 +240,38 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
   const [isExportOpen, setIsExportOpen] = useState(false);
+  const [isSheetExportOpen, setIsSheetExportOpen] = useState(false);
+  const [bookmarks, setBookmarks] = useState<ProjectBookmark[]>(() => project.bookmarks ?? []);
+  useEffect(() => {
+    setBookmarks(project.bookmarks ?? []);
+  }, [project.id, project.bookmarks]);
+
+  const [favoritePresetIds, setFavoritePresetIds] = useState<string[]>(() =>
+    getFavoritePresetIds()
+  );
+  const favoritePresetsList = useMemo(() => {
+    const allBuiltins = PRESET_FAMILIES.flatMap((f) => f.variants);
+    const lookup = new Map<string, { id: string; label: string }>();
+    for (const v of allBuiltins) {
+      lookup.set(v.id, {
+        id: v.id,
+        label: `${getPresetDisplayName(v, locale)} · ${getPresetVariantDisplayName(v, locale)}`,
+      });
+    }
+    for (const cp of customPresets) {
+      lookup.set(cp.id, { id: cp.id, label: cp.name });
+    }
+    return favoritePresetIds
+      .map((id) => lookup.get(id))
+      .filter((item): item is { id: string; label: string } => Boolean(item));
+  }, [favoritePresetIds, customPresets, locale]);
+  const [studioGuideDismissed, setStudioGuideDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('chordvis_studio_guide_dismissed_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Save custom preset modal state
   const [isSavePresetOpen, setIsSavePresetOpen] = useState(false);
@@ -616,6 +660,54 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       }, canUndo ? 4500 : 3000);
     },
     []
+  );
+
+  const persistBookmarks = useCallback(
+    (next: ProjectBookmark[]) => {
+      setBookmarks(next);
+      void onUpdateProject({
+        ...projectRef.current,
+        bookmarks: next,
+        updatedAt: Date.now(),
+      });
+    },
+    [onUpdateProject]
+  );
+
+  const handleAddBookmark = useCallback(() => {
+    const t = Number(currentTimeRef.current.toFixed(2));
+    setBookmarks((prev) => {
+      const nextIndex = prev.length + 1;
+      const newBm: ProjectBookmark = {
+        id: `bm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timeSec: t,
+        label: locale === 'cn' ? `段落 ${nextIndex}` : `Section ${nextIndex}`,
+      };
+      const next = [...prev, newBm].sort((a, b) => a.timeSec - b.timeSec);
+      void onUpdateProject({
+        ...projectRef.current,
+        bookmarks: next,
+        updatedAt: Date.now(),
+      });
+      return next;
+    });
+    showNotice('已添加段落书签（已同步至练习模式）', 'Added section bookmark (synced to Practice)');
+  }, [locale, onUpdateProject, showNotice]);
+
+  const handleRenameBookmark = useCallback(
+    (id: string, label: string) => {
+      const next = bookmarks.map((b) => (b.id === id ? { ...b, label } : b));
+      persistBookmarks(next);
+    },
+    [bookmarks, persistBookmarks]
+  );
+
+  const handleDeleteBookmark = useCallback(
+    (id: string) => {
+      const next = bookmarks.filter((b) => b.id !== id);
+      persistBookmarks(next);
+    },
+    [bookmarks, persistBookmarks]
   );
 
   const updateConfig = <K extends keyof VisualizerConfig>(key: K, value: VisualizerConfig[K]) => {
@@ -1448,6 +1540,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       } else if (lower === 'h') {
         e.preventDefault();
         setEditingWidgetHandles((v) => !v);
+      } else if (lower === 'b') {
+        e.preventDefault();
+        handleAddBookmark();
       } else if (e.key === '[') {
         e.preventDefault();
         handleSetClipStart();
@@ -1472,6 +1567,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     togglePlay,
     handleScrub,
     handleRestart,
+    handleAddBookmark,
     handleSetClipStart,
     handleSetClipEnd,
   ]);
@@ -1573,7 +1669,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   })();
 
   return (
-    <div className="min-h-screen lg:h-screen w-full flex flex-col bg-[#08090D] text-zinc-100 lg:overflow-hidden">
+    <div className="h-[100dvh] w-full flex flex-col bg-[#08090D] text-zinc-100 overflow-hidden">
       {/* Hidden Replace MIDI File Input */}
       <input
         ref={replaceMidiInputRef}
@@ -1636,25 +1732,6 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {presetNotice && (
-            <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300 whitespace-nowrap">
-              <Check className="w-3.5 h-3.5" />
-              {L(presetNotice.cn, presetNotice.en)}
-              {presetNotice.canUndo && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleUndo();
-                    setPresetNotice(null);
-                  }}
-                  className="ml-1 underline text-[#F2B705] hover:text-white font-medium"
-                >
-                  {L('撤销', 'Undo')}
-                </button>
-              )}
-            </span>
-          )}
-
           {/* Undo / Redo History Controls (accessible on all viewports) */}
           <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.08] bg-[#08090D] p-0.5">
             <button
@@ -1790,7 +1867,21 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             </button>
 
             {isMoreMenuOpen && (
-              <div className="absolute right-0 mt-2 w-52 rounded-xl bg-[#12151F] border border-white/[0.12] shadow-2xl py-1.5 z-50 text-xs">
+              <div className="absolute right-0 mt-2 w-56 rounded-xl bg-[#12151F] border border-white/[0.12] shadow-2xl py-1.5 z-50 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMoreMenuOpen(false);
+                    stopAllAudio();
+                    setIsPlaying(false);
+                    onOpenInPractice();
+                  }}
+                  className="sm:hidden w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
+                >
+                  <GraduationCap className="w-3.5 h-3.5 text-[#F2B705]" />
+                  {L('去练琴模式', 'Open in Practice Mode')}
+                </button>
+                <div className="sm:hidden my-1 border-t border-white/[0.07]" />
                 <button
                   type="button"
                   onClick={() => {
@@ -1865,24 +1956,45 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   type="button"
                   onClick={() => {
                     setIsMoreMenuOpen(false);
-                    downloadScorePng(effectiveParsedMidi, config, localName || project.name, 'paper');
-                    showNotice('已导出高清对照乐谱 PNG', 'Exported HD printable sheet PNG');
+                    setIsSheetExportOpen(true);
                   }}
                   className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
                 >
-                  <FileMusic className="w-3.5 h-3.5 text-emerald-400" />
-                  {L('导出高清乐谱长图 (PNG)', 'Export HD Sheet Image (PNG)')}
+                  <Printer className="w-3.5 h-3.5 text-emerald-400" />
+                  {L('预览与导出乐谱 (PNG / PDF)', 'Preview & Export Sheet (PNG / PDF)')}
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     setIsMoreMenuOpen(false);
-                    printScorePdf(effectiveParsedMidi, config, localName || project.name, 'paper');
+                    try {
+                      const currentProjectSnapshot: SavedProject = {
+                        ...project,
+                        name: localName || project.name,
+                        presetId: activePresetTemplateId,
+                        config,
+                      };
+                      const { blob, filename } = await exportSingleProjectPackage(currentProjectSnapshot);
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = filename;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+                      showNotice(
+                        `已导出单工程包「${filename}」`,
+                        `Exported project package "${filename}"`
+                      );
+                    } catch {
+                      showNotice('单工程包导出失败', 'Project package export failed');
+                    }
                   }}
                   className="w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
                 >
-                  <Printer className="w-3.5 h-3.5 text-zinc-400" />
-                  {L('打印 / 存为乐谱 PDF', 'Print / Save Sheet PDF')}
+                  <Package className="w-3.5 h-3.5 text-sky-400" />
+                  {L('导出单工程包 (.chordvis.json)', 'Export Project Package (.chordvis.json)')}
                 </button>
                 <div className="my-1 border-t border-white/[0.07]" />
                 <button
@@ -1945,10 +2057,16 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
       </header>
 
       {/* Main Studio Split: Stage + Collapsible Right Inspector */}
-      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-x-hidden">
+      <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
         {/* Left/Center Canvas Stage + Transport */}
-        <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#05060A]">
-          <div className="relative flex-1 min-h-[340px] sm:min-h-[420px] lg:min-h-0 flex items-center justify-center overflow-hidden p-0 sm:p-2">
+        <div
+          className={`flex flex-col min-w-0 bg-[#05060A] ${
+            cinemaMode
+              ? 'flex-1 min-h-0'
+              : 'h-[45vh] min-h-[250px] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1 lg:shrink'
+          }`}
+        >
+          <div className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden p-0 sm:p-2">
             {/* Inner measurable viewport frame so aspect-ratio math matches exact inner content area */}
             <div ref={stageOuterRef} className="w-full h-full flex items-center justify-center">
               {/* Aspect-Ratio Locked Stage Box */}
@@ -2016,6 +2134,42 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             </div>
           </div>
 
+          {/* Dismissible First-Visit Studio Micro-Guide Strip */}
+          {!studioGuideDismissed && !cinemaMode && (
+            <div className="px-4 py-1.5 bg-[#0D1019] border-t border-white/[0.06] flex items-center justify-between gap-3 text-[11px] text-zinc-400 shrink-0">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
+                <span className="text-[#F2B705] font-semibold whitespace-nowrap">
+                  {L('快速上手', 'Quick Tips')}
+                </span>
+                <span className="truncate">
+                  {L('1. 空格播放 · [ / ] 设 A-B 导出片段', '1. Space play · [ / ] set A-B clip')}
+                </span>
+                <span className="hidden sm:inline truncate">
+                  {L('2. 乐谱浮层可在舞台直接拖拽与磁吸缩放', '2. Drag & resize score widgets directly on stage')}
+                </span>
+                <span className="hidden xl:inline truncate">
+                  {L('3. 拖放任意 .mid 文件至舞台即可替换曲目', '3. Drop any .mid onto stage to swap track')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setStudioGuideDismissed(true);
+                  try {
+                    localStorage.setItem('chordvis_studio_guide_dismissed_v1', '1');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="text-zinc-500 hover:text-white shrink-0 p-0.5 rounded"
+                aria-label={L('不再提示', 'Dismiss tips')}
+                title={L('不再显示引导条', 'Dismiss tips')}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Upgraded Transport Bar with Note-Density Minimap & A-B Clip Loop */}
           <StudioTimelineBar
             ref={timelineBarRef}
@@ -2049,6 +2203,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               setClipEndSec(null);
               setLoopClip(false);
             }}
+            bookmarks={bookmarks}
+            onAddBookmark={handleAddBookmark}
+            onRenameBookmark={handleRenameBookmark}
+            onDeleteBookmark={handleDeleteBookmark}
           />
         </div>
 
@@ -2081,12 +2239,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           )}
         </button>
 
-        {/* Right Parameter Inspector Sidebar (Smooth Rightward Collapse / Expand) */}
+        {/* Right Parameter Inspector Sidebar (Smooth Rightward Collapse on Desktop, Scrollable Split Pane on < lg) */}
         <div
-          className={`shrink-0 transition-[width] duration-300 ease-out ${
+          className={`transition-[width] duration-300 ease-out ${
             cinemaMode
-              ? 'hidden lg:block lg:w-0 overflow-hidden'
-              : 'w-full lg:w-[352px] overflow-visible'
+              ? 'hidden lg:block lg:w-0 lg:shrink-0 overflow-hidden'
+              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[352px] lg:h-full overflow-hidden lg:overflow-visible'
           }`}
         >
         <aside
@@ -2138,6 +2296,20 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               onChange={(e) => handleApplyPresetTemplate(e.target.value)}
               className="flex-1 min-w-0 bg-[#08090D] border border-white/[0.1] rounded-md px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#F2B705]"
             >
+              {favoritePresetsList.length > 0 && (
+                <optgroup
+                  label={L(
+                    `★ 我的收藏预设 (${favoritePresetsList.length})`,
+                    `★ My Favorite Presets (${favoritePresetsList.length})`
+                  )}
+                >
+                  {favoritePresetsList.map((fav) => (
+                    <option key={`fav-${fav.id}`} value={fav.id}>
+                      ★ {fav.label}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
               {PRESET_FAMILIES.map((family) => (
                 <optgroup
                   key={family.id}
@@ -2165,6 +2337,36 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                 </optgroup>
               )}
             </select>
+            <button
+              type="button"
+              onClick={() => {
+                const next = toggleFavoritePresetId(activePresetTemplateId);
+                setFavoritePresetIds(next);
+                const isNowFav = next.includes(activePresetTemplateId);
+                showNotice(
+                  isNowFav ? '已收藏当前预设到置顶分组' : '已取消收藏当前预设',
+                  isNowFav ? 'Added preset to ★ Favorites' : 'Removed preset from Favorites'
+                );
+              }}
+              className={`p-1.5 rounded-md border transition-colors shrink-0 ${
+                favoritePresetIds.includes(activePresetTemplateId)
+                  ? 'border-[#F2B705]/60 bg-[#F2B705]/15 text-[#F2B705]'
+                  : 'border-white/[0.1] bg-[#08090D] text-zinc-400 hover:text-white'
+              }`}
+              title={
+                favoritePresetIds.includes(activePresetTemplateId)
+                  ? L('取消收藏当前预设', 'Unfavorite current preset')
+                  : L('收藏当前预设到置顶分组', 'Favorite current preset')
+              }
+              aria-label={L('收藏预设', 'Favorite preset')}
+              aria-pressed={favoritePresetIds.includes(activePresetTemplateId)}
+            >
+              <Star
+                className={`w-3.5 h-3.5 ${
+                  favoritePresetIds.includes(activePresetTemplateId) ? 'fill-[#F2B705]' : ''
+                }`}
+              />
+            </button>
           </div>
 
           {/* Inspector Controls */}
@@ -2588,15 +2790,26 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   </div>
                 </div>
 
-                {/* Creator Packaging Suite: Custom BG Image, Chroma Key, Title Card & Optional Brand Badge */}
-                <div className="pt-4 border-t border-white/[0.08] space-y-3.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-white flex items-center gap-1.5">
-                      <ImageIcon className="w-3.5 h-3.5 text-[#F2B705]" />
-                      {L('成片包装（背景图 / 绿幕 / 字幕牌）', 'Creator Packaging')}
-                    </span>
-                  </div>
-
+                {/* Creator Packaging Suite: Collapsible Accordion with Active State Badge */}
+                <InspectorSection
+                  title={L('成片包装（背景图 / 绿幕 / 字幕牌）', 'Creator Packaging')}
+                  icon={<ImageIcon className="w-3.5 h-3.5 text-[#F2B705]" />}
+                  badge={(() => {
+                    const bgMode = config.creatorPackaging?.backgroundMode ?? 'default';
+                    const tags: string[] = [];
+                    if (bgMode === 'chroma-green') tags.push(L('绿幕', 'Green'));
+                    else if (bgMode === 'chroma-blue') tags.push(L('蓝幕', 'Blue'));
+                    else if (bgMode === 'image') tags.push(L('背景图', 'BG Img'));
+                    if (config.creatorPackaging?.titleCard?.enabled) tags.push(L('片头', 'Title'));
+                    if (config.creatorPackaging?.showBrandBadge) tags.push(L('角标', 'Badge'));
+                    return tags.length > 0 ? tags.join(' · ') : undefined;
+                  })()}
+                  defaultOpen={
+                    (config.creatorPackaging?.backgroundMode ?? 'default') !== 'default' ||
+                    Boolean(config.creatorPackaging?.titleCard?.enabled) ||
+                    Boolean(config.creatorPackaging?.showBrandBadge)
+                  }
+                >
                   {/* Background Source Mode */}
                   <div className="p-3 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
                     <span className="block text-[11px] font-medium text-zinc-300">
@@ -2890,10 +3103,22 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       }
                     />
                   </div>
-                </div>
+                </InspectorSection>
 
-                {/* Real-Hand Video / Webcam PiP Overlay */}
-                <div className="pt-3 border-t border-white/[0.08] space-y-3" data-pip-tick={pipReadyTick}>
+                {/* Real-Hand Video / Webcam PiP Overlay (Collapsible Accordion) */}
+                <InspectorSection
+                  title={L('实拍手部画中画 (PiP)', 'Real-Hand Video / Webcam PiP')}
+                  icon={<Camera className="w-3.5 h-3.5 text-[#F2B705]" />}
+                  badge={
+                    pipActiveSource === 'webcam'
+                      ? L('摄像头接入中', 'Webcam Live')
+                      : pipActiveSource === 'video'
+                      ? L('视频已绑定', 'Video Linked')
+                      : undefined
+                  }
+                  defaultOpen={pipActiveSource !== 'none'}
+                >
+                  <div className="space-y-3" data-pip-tick={pipReadyTick}>
                   <input
                     ref={pipVideoInputRef}
                     type="file"
@@ -2901,21 +3126,17 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     onChange={(e) => void handleImportHandVideoPip(e)}
                     className="hidden"
                   />
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
-                      <Camera className="w-3.5 h-3.5 text-[#F2B705]" />
-                      {L('实拍手部画中画 (PiP)', 'Real-Hand Video / Webcam PiP')}
-                    </span>
-                    {pipActiveSource !== 'none' && (
+                  {pipActiveSource !== 'none' && (
+                    <div className="flex justify-end">
                       <button
                         type="button"
                         onClick={() => stopPipMedia(true)}
                         className="text-[11px] text-rose-400 hover:text-rose-300 transition-colors"
                       >
-                        {L('关闭画面', 'Close')}
+                        {L('关闭画中画', 'Close PiP')}
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   <p className="text-[11px] text-zinc-500 leading-relaxed">
                     {L(
@@ -3062,7 +3283,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                       )}
                     </div>
                   )}
-                </div>
+                  </div>
+                </InspectorSection>
               </>
             )}
 
@@ -3598,19 +3820,24 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     />
                   </div>
 
-                  <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-white">
-                        {L('作品音频轨（电钢原声 / 本地导入）', 'Project Audio Track (Real Piano / Local)')}
-                      </span>
-                      <input
-                        ref={customAudioInputRef}
-                        type="file"
-                        accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac"
-                        onChange={handleUploadCustomAudioInStudio}
-                        className="hidden"
-                      />
-                    </div>
+                  <InspectorSection
+                    title={L('作品音频轨（电钢原声 / 本地导入）', 'Project Audio Track (Real / Local)')}
+                    badge={
+                      loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0
+                        ? audioSourceMode === 'custom'
+                          ? L('原声轨生效', 'Real Audio')
+                          : L('已绑定', 'Attached')
+                        : undefined
+                    }
+                    defaultOpen={Boolean(loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0)}
+                  >
+                    <input
+                      ref={customAudioInputRef}
+                      type="file"
+                      accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aac"
+                      onChange={handleUploadCustomAudioInStudio}
+                      className="hidden"
+                    />
 
                     {loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0 ? (
                       <div className="space-y-3">
@@ -3714,31 +3941,41 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         </button>
                       </div>
                     )}
-                  </div>
+                  </InspectorSection>
 
-                  {/* Multi-Track MIDI Mixer & Custom Hand Split Point */}
-                  <div className="p-3.5 rounded-xl bg-[#08090D] border border-white/[0.08] space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-white">
-                        {L('MIDI 音轨与左右手分界', 'MIDI Tracks & Hand Split')}
-                      </span>
+                  {/* Multi-Track MIDI Mixer & Custom Hand Split Point (Collapsible) */}
+                  <InspectorSection
+                    title={L('MIDI 音轨与左右手分界', 'MIDI Tracks & Hand Split')}
+                    badge={
+                      (config.hiddenTracks?.length ?? 0) > 0
+                        ? L(`静音 ${config.hiddenTracks?.length} 轨`, `${config.hiddenTracks?.length} muted`)
+                        : hasTrackOverrides
+                        ? L('已自定义', 'Custom')
+                        : trackInfos.length > 1
+                        ? L(`${trackInfos.length} 轨`, `${trackInfos.length} tracks`)
+                        : undefined
+                    }
+                    defaultOpen={hasTrackOverrides || trackInfos.length > 1}
+                  >
+                    <div className="space-y-3">
                       {hasTrackOverrides && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            commitConfigChange((prev) => ({
-                              ...prev,
-                              hiddenTracks: undefined,
-                              trackHandOverrides: undefined,
-                              handSplitMidi: undefined,
-                            }))
-                          }
-                          className="text-[11px] text-[#F2B705] hover:underline"
-                        >
-                          {L('恢复默认', 'Reset')}
-                        </button>
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitConfigChange((prev) => ({
+                                ...prev,
+                                hiddenTracks: undefined,
+                                trackHandOverrides: undefined,
+                                handSplitMidi: undefined,
+                              }))
+                            }
+                            className="text-[11px] text-[#F2B705] hover:underline"
+                          >
+                            {L('恢复默认音轨与分界', 'Reset Tracks & Split')}
+                          </button>
+                        </div>
                       )}
-                    </div>
 
                     <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
                       {trackInfos.map((trk) => {
@@ -3890,7 +4127,8 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                         <span>C5 (72)</span>
                       </div>
                     </div>
-                  </div>
+                    </div>
+                  </InspectorSection>
 
                   <div className="pt-1 space-y-2 text-xs text-zinc-400">
                     <div className="flex items-center justify-between gap-2 mb-1">
@@ -3966,7 +4204,53 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         </Suspense>
       )}
 
+      {/* Sheet Music Preview & Paginated Print / PNG Modal */}
+      {isSheetExportOpen && (
+        <Suspense fallback={null}>
+          <SheetExportModal
+            isOpen={isSheetExportOpen}
+            parsedMidi={effectiveParsedMidi}
+            config={config}
+            title={localName || project.name}
+            onClose={() => setIsSheetExportOpen(false)}
+            onExported={(cn, en) => showNotice(cn, en)}
+          />
+        </Suspense>
+      )}
+
       {/* Keyboard Shortcuts Reference Modal */}
+      {/* Universal Viewport Floating Feedback Toast (visible on mobile, laptop, desktop) */}
+      {presetNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-16 lg:bottom-20 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#121520]/95 backdrop-blur-md border border-emerald-400/35 shadow-[0_14px_40px_rgba(0,0,0,0.6)] text-xs text-emerald-200"
+        >
+          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <span className="truncate">{L(presetNotice.cn, presetNotice.en)}</span>
+          {presetNotice.canUndo && (
+            <button
+              type="button"
+              onClick={() => {
+                handleUndo();
+                setPresetNotice(null);
+              }}
+              className="ml-1 px-2 py-0.5 rounded-md bg-[#F2B705]/15 border border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/25 font-semibold shrink-0 transition-colors"
+            >
+              {L('撤销', 'Undo')}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setPresetNotice(null)}
+            className="ml-0.5 text-zinc-400 hover:text-white shrink-0"
+            aria-label={L('关闭提示', 'Dismiss notice')}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       <ShortcutsHelpModal
         isOpen={isShortcutsOpen}
         onClose={() => setIsShortcutsOpen(false)}
@@ -4110,5 +4394,45 @@ const ColorControl: React.FC<{
     </div>
   </label>
 );
+
+const InspectorSection: React.FC<{
+  title: string;
+  icon?: React.ReactNode;
+  badge?: string;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}> = ({ title, icon, badge, defaultOpen = false, children }) => {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="rounded-xl bg-[#0A0C12] border border-white/[0.08] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-white/[0.03] transition-colors"
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          {icon}
+          <span className="text-xs font-semibold text-zinc-100 truncate">{title}</span>
+          {badge && (
+            <span className="px-1.5 py-0.5 rounded bg-[#F2B705]/15 border border-[#F2B705]/35 text-[9px] font-semibold text-[#F2B705] whitespace-nowrap shrink-0">
+              {badge}
+            </span>
+          )}
+        </div>
+        {open ? (
+          <ChevronUp className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+        ) : (
+          <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+        )}
+      </button>
+      {open && (
+        <div className="px-3.5 pb-3.5 pt-2 border-t border-white/[0.06] space-y-3">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export default StudioEditorView;

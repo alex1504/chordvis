@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { GalleryView } from './components/GalleryView';
+import { OfflineIndicator } from './components/PwaControls';
 import { StudioLoadingScreen } from './components/StudioLoadingScreen';
 import { DEMO_MIDI_TRACKS } from './lib/demoMidis';
 import { useI18n } from './lib/i18n';
@@ -29,6 +30,9 @@ const PracticeLearnView = lazy(() => import('./components/PracticeLearnView'));
 const PresetGalleryView = lazy(() => import('./components/PresetGalleryView'));
 const CreateProjectModal = lazy(() =>
   import('./components/CreateProjectModal').then((m) => ({ default: m.CreateProjectModal }))
+);
+const RecipeArrivalModal = lazy(() =>
+  import('./components/RecipeArrivalModal').then((m) => ({ default: m.RecipeArrivalModal }))
 );
 
 const LAST_PROJECT_STORAGE_KEY = 'chordvis_last_project_id_v1';
@@ -412,8 +416,8 @@ export default function App() {
     setCustomPresets(reloadedPresets);
   };
 
-  const handleAcceptSharedRecipe = async () => {
-    if (!sharedRecipe) return;
+  const saveSharedRecipeAsPreset = async (): Promise<VisualizerPreset | null> => {
+    if (!sharedRecipe) return null;
     const now = Date.now();
     const savedPreset: VisualizerPreset = {
       id: `shared_${now}_${Math.random().toString(36).slice(2, 6)}`,
@@ -432,13 +436,37 @@ export default function App() {
     await handleSaveCustomPreset(savedPreset);
     clearRecipeParamFromUrl();
     setSharedRecipe(null);
+    return savedPreset;
+  };
 
-    const demo = DEMO_MIDI_TRACKS[0];
+  const handleApplySharedRecipeToCurrent = async () => {
+    const savedPreset = await saveSharedRecipeAsPreset();
+    if (!savedPreset || !activeProject) return;
+    const updated: SavedProject = {
+      ...activeProject,
+      presetId: savedPreset.id,
+      config: {
+        ...structuredClone(savedPreset.config),
+        hiddenTracks: activeProject.config.hiddenTracks,
+        trackHandOverrides: activeProject.config.trackHandOverrides,
+        handSplitMidi: activeProject.config.handSplitMidi,
+      },
+      updatedAt: Date.now(),
+    };
+    await handleUpdateProject(updated);
+    handleOpenProjectInEditor(updated, currentView === 'editor' ? fromView : currentView);
+  };
+
+  const handleCreateProjectWithSharedRecipe = async (demoId: string) => {
+    const savedPreset = await saveSharedRecipeAsPreset();
+    if (!savedPreset) return;
+    const now = Date.now();
+    const demo = DEMO_MIDI_TRACKS.find((d) => d.id === demoId) ?? DEMO_MIDI_TRACKS[0];
     const bytes = demo.getBytes();
     const parsedMidi = parseMidiFile(bytes, demo.title);
     const proj: SavedProject = {
       id: `proj-${now}-${Math.random().toString(36).slice(2, 7)}`,
-      name: `${sharedRecipe.name} · ${demo.title}`,
+      name: `${savedPreset.name} · ${demo.title}`,
       midiFileName: `${demo.id}.mid`,
       midiSourceType: 'builtin',
       builtinMidiId: demo.id,
@@ -450,6 +478,10 @@ export default function App() {
       updatedAt: now,
     };
     await handleCreateProject(proj);
+  };
+
+  const handleSaveSharedRecipeOnly = async () => {
+    await saveSharedRecipeAsPreset();
   };
 
   const handleNavigate = (
@@ -499,6 +531,7 @@ export default function App() {
           />
         ) : currentView === 'live-play' ? (
           <LivePlayView
+            projects={projects}
             customPresets={customPresets}
             projectCount={projects.length}
             activeProject={activeProject}
@@ -573,42 +606,21 @@ export default function App() {
       </Suspense>
 
       {sharedRecipe && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,540px)] rounded-2xl border border-[#F2B705]/45 bg-[#12131C]/95 backdrop-blur-xl shadow-[0_24px_60px_rgba(0,0,0,0.65)] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center gap-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#F2B705]">
-              {L('收到分享的视觉预设配方', 'Shared Visual Preset Recipe')}
-            </div>
-            <div className="text-sm font-semibold text-white truncate mt-0.5">
-              {sharedRecipe.name}
-            </div>
-            <div className="text-[11px] text-white/55 mt-0.5">
-              {L(
-                '将保存到本地自定义预设库，并用示范曲立即预览效果。',
-                'Saves to your local custom presets and opens a live preview project.'
-              )}
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                clearRecipeParamFromUrl();
-                setSharedRecipe(null);
-              }}
-              className="px-3 py-2 rounded-xl border border-white/12 bg-white/[0.04] hover:bg-white/[0.1] text-xs font-medium text-white/75 transition-colors cursor-pointer"
-            >
-              {L('忽略', 'Dismiss')}
-            </button>
-            <button
-              type="button"
-              onClick={handleAcceptSharedRecipe}
-              className="px-3.5 py-2 rounded-xl bg-[#F2B705] hover:bg-[#F5C536] text-[#111218] text-xs font-bold shadow-[0_6px_20px_rgba(242,183,5,0.28)] transition-all cursor-pointer"
-            >
-              {L('保存并立即试玩', 'Save & Preview')}
-            </button>
-          </div>
-        </div>
+        <Suspense fallback={null}>
+          <RecipeArrivalModal
+            recipe={sharedRecipe}
+            activeProject={activeProject}
+            onDismiss={() => {
+              clearRecipeParamFromUrl();
+              setSharedRecipe(null);
+            }}
+            onApplyToCurrent={handleApplySharedRecipeToCurrent}
+            onCreateNewWithDemo={handleCreateProjectWithSharedRecipe}
+            onSavePresetOnly={handleSaveSharedRecipeOnly}
+          />
+        </Suspense>
       )}
+      <OfflineIndicator />
     </>
   );
 }

@@ -57,6 +57,7 @@ export const ShortcutsHelpModal: React.FC<ShortcutsHelpModalProps> = ({
           { keys: ['Shift', '← / →'], desc: L('精细微调 ±1 秒', 'Fine seek ±1s') },
           { keys: ['0', 'Home'], desc: L('回到曲目开头', 'Jump to beginning') },
           { keys: ['M'], desc: L('静音 / 取消静音', 'Toggle mute') },
+          { keys: ['B'], desc: L('在当前播放位置添加段落书签', 'Add section bookmark at playhead') },
           { keys: ['[', ']'], desc: L('设定 A / B 片段起点与终点', 'Set A / B clip start & end') },
           { keys: ['F'], desc: L('展开 / 向右折叠操作面板', 'Toggle right inspector panel') },
           { keys: ['H'], desc: L('隐藏 / 显示教学组件拖拽边框', 'Toggle teaching widget handles') },
