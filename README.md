@@ -80,7 +80,6 @@ npm run build      # static bundle + bilingual SEO pages → dist/
 
 **Optional build environment variables:**
 - `VITE_SITE_URL` — canonical domain injected into generated `dist/en/**`, `dist/zh/**`, `sitemap.xml`, and `robots.txt` during `npm run build`.
-- `DISABLE_OBFUSCATION=true` — skip the production JS obfuscation pass for faster local/CI production builds.
 
 ---
 

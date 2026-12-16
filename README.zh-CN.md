@@ -82,7 +82,6 @@ npm run build      # 构建生产包 + 生成静态双语 SEO 页面 → dist/
 
 **可选构建环境变量**：
 - `VITE_SITE_URL`：在 `npm run build` 时注入到 `dist/en/**`、`dist/zh/**`、`sitemap.xml` 与 `robots.txt` 的规范站点域名。
-- `DISABLE_OBFUSCATION=true`：跳过生产包 JS 混淆步骤，加快本地或 CI 构建速度。
 
 ---
 

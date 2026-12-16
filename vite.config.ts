@@ -1,7 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
-import JavaScriptObfuscator from 'javascript-obfuscator';
 import path from 'path';
 import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
@@ -335,82 +334,12 @@ function seoStaticMultiRoutePlugin(): Plugin {
   };
 }
 
-/**
- * Production-only JavaScript obfuscation plugin balanced for 60fps Canvas, Web Audio,
- * and WebCodecs MP4 export performance.
- * - Never runs in `vite` dev server (`apply: 'build'`).
- * - Skips third-party `vendor-*` and `rolldown-runtime-*` chunks to avoid bundle bloat
- *   and keep React/Motion/ESM interop at native speed.
- * - Obfuscates proprietary app chunks with identifier mangling + rotated base64 string array,
- *   while keeping controlFlowFlattening / deadCodeInjection / debugProtection OFF for V8 JIT speed.
- */
-function prodObfuscatorPlugin(): Plugin {
-  const disabled = process.env.DISABLE_OBFUSCATION === 'true';
-
-  return {
-    name: 'chordvis-prod-obfuscator',
-    apply: 'build',
-    enforce: 'post',
-    generateBundle(_options, bundle) {
-      if (disabled) return;
-
-      for (const [fileName, output] of Object.entries(bundle)) {
-        if (output.type !== 'chunk' || !fileName.endsWith('.js')) continue;
-
-        const baseName = path.basename(fileName);
-        if (
-          baseName.startsWith('vendor-') ||
-          baseName.startsWith('rolldown-runtime') ||
-          baseName.startsWith('engine-core') ||
-          baseName.startsWith('workbox-') ||
-          baseName === 'sw.js' ||
-          baseName === 'registerSW.js'
-        ) {
-          continue;
-        }
-
-        const obfuscated = JavaScriptObfuscator.obfuscate(output.code, {
-          compact: true,
-          target: 'browser',
-          identifierNamesGenerator: 'hexadecimal',
-          renameGlobals: false,
-          renameProperties: false,
-          simplify: true,
-          stringArray: true,
-          stringArrayCallsTransform: true,
-          stringArrayCallsTransformThreshold: 0.5,
-          stringArrayEncoding: ['base64'],
-          stringArrayIndexShift: true,
-          stringArrayRotate: true,
-          stringArrayShuffle: true,
-          stringArrayThreshold: 0.75,
-          stringArrayWrappersCount: 1,
-          stringArrayWrappersType: 'variable',
-          // Performance-first guards for 60fps Canvas + WebAudio + WebCodecs MP4 rendering
-          controlFlowFlattening: false,
-          deadCodeInjection: false,
-          debugProtection: false,
-          selfDefending: false,
-          numbersToExpressions: false,
-          splitStrings: false,
-          transformObjectKeys: false,
-          unicodeEscapeSequence: false,
-          disableConsoleOutput: false,
-        });
-
-        output.code = obfuscated.getObfuscatedCode();
-      }
-    },
-  };
-}
-
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
       seoStaticMultiRoutePlugin(),
-      prodObfuscatorPlugin(),
       VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'site.webmanifest',
