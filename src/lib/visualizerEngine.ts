@@ -216,6 +216,24 @@ for (let i = 0; i < BG_EXP_LUT_SIZE; i++) {
 }
 
 const packagingImageCache = new Map<string, HTMLImageElement>();
+const packagingAssetListeners = new Set<() => void>();
+
+export function subscribePackagingAssetLoaded(listener: () => void): () => void {
+  packagingAssetListeners.add(listener);
+  return () => {
+    packagingAssetListeners.delete(listener);
+  };
+}
+
+function notifyPackagingAssetLoaded(): void {
+  packagingAssetListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
 
 function getPackagingBackgroundImage(dataUrl?: string): HTMLImageElement | null {
   if (!dataUrl || typeof Image === 'undefined') return null;
@@ -223,6 +241,9 @@ function getPackagingBackgroundImage(dataUrl?: string): HTMLImageElement | null 
   if (!img) {
     img = new Image();
     img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      notifyPackagingAssetLoaded();
+    };
     img.src = dataUrl;
     if (packagingImageCache.size > 16) {
       packagingImageCache.clear();
@@ -244,6 +265,7 @@ export async function preloadPackagingAssets(config: VisualizerConfig): Promise<
     el.crossOrigin = 'anonymous';
     el.onload = () => {
       packagingImageCache.set(dataUrl, el);
+      notifyPackagingAssetLoaded();
       resolve();
     };
     el.onerror = () => resolve();

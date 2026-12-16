@@ -90,15 +90,22 @@ export default function App() {
         scrollToProjects?: boolean;
         replace?: boolean;
         targetLocale?: 'cn' | 'en';
+        preserveSearch?: boolean;
       }
     ) => {
-      const nextUrl = buildAppHref({
+      const baseHref = buildAppHref({
         view,
         locale: options?.targetLocale ?? locale,
         projectId: options?.projectId,
         scrollToProjects: options?.scrollToProjects,
       });
-      const currentFull = `${window.location.pathname}${window.location.hash}`;
+      const search = options?.preserveSearch ? window.location.search : '';
+      const hashIdx = baseHref.indexOf('#');
+      const nextUrl =
+        search && hashIdx >= 0
+          ? `${baseHref.slice(0, hashIdx)}${search}${baseHref.slice(hashIdx)}`
+          : `${baseHref}${search}`;
+      const currentFull = `${window.location.pathname}${options?.preserveSearch ? window.location.search : ''}${window.location.hash}`;
       if (currentFull !== nextUrl) {
         if (options?.replace) {
           window.history.replaceState(null, '', nextUrl);
@@ -110,6 +117,9 @@ export default function App() {
     [locale]
   );
 
+  const syncBrowserUrlRef = useRef(syncBrowserUrl);
+  syncBrowserUrlRef.current = syncBrowserUrl;
+
   // Align URL language prefix (/en/... <-> /zh/...) whenever user switches language on a localized path
   useEffect(() => {
     const parsed = parseAppLocation(window.location.pathname, window.location.hash);
@@ -119,6 +129,7 @@ export default function App() {
         scrollToProjects: parsed.scrollToProjects,
         replace: true,
         targetLocale: locale,
+        preserveSearch: true,
       });
     }
   }, [locale, currentView, activeProject?.id, syncBrowserUrl]);
@@ -137,7 +148,7 @@ export default function App() {
     }
   }, [currentView, locale, activeProject?.id]);
 
-  // Load initial IndexedDB data & reconcile initial path/hash route
+  // Load initial IndexedDB data & reconcile initial path/hash route strictly once on mount
   useEffect(() => {
     let mounted = true;
     Promise.all([getAllProjects(), getAllCustomPresets()])
@@ -163,7 +174,7 @@ export default function App() {
           } else {
             // Stale or deleted project ID -> gracefully return to gallery
             setCurrentView('gallery');
-            syncBrowserUrl('gallery', { replace: true });
+            syncBrowserUrlRef.current('gallery', { replace: true });
           }
         } else {
           setCurrentView(initialRoute.view);
@@ -180,7 +191,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, [syncBrowserUrl]);
+  }, []);
 
   // Listen for browser Back/Forward path & hash navigation
   useEffect(() => {

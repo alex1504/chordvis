@@ -666,6 +666,7 @@ export async function exportMidiToMp4(options: {
         pipVideo.duration > 0
     );
     const pipOffsetSec = config.handPip?.videoOffsetSec ?? 0;
+    const savedPipTimeSec = shouldSyncPipVideo && pipVideo ? pipVideo.currentTime : null;
     if (shouldSyncPipVideo && pipVideo) {
       pipVideo.pause();
     }
@@ -751,6 +752,13 @@ export async function exportMidiToMp4(options: {
     } finally {
       if (videoEncoder.state !== 'closed') {
         videoEncoder.close();
+      }
+      if (shouldSyncPipVideo && pipVideo && savedPipTimeSec !== null) {
+        try {
+          pipVideo.currentTime = savedPipTimeSec;
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -981,6 +989,27 @@ async function exportViaMediaRecorderFallback(params: {
   const engine = new VisualizerEngine();
   engine.reset(clipStartSec - leadInSeconds);
 
+  const shouldSyncPipVideo = Boolean(
+    pipVideo &&
+      config.handPip?.enabled &&
+      config.handPip.source === 'video' &&
+      Number.isFinite(pipVideo.duration) &&
+      pipVideo.duration > 0
+  );
+  const pipOffsetSec = config.handPip?.videoOffsetSec ?? 0;
+  const savedPipTimeSec = shouldSyncPipVideo && pipVideo ? pipVideo.currentTime : null;
+  let pipStartedPlaying = false;
+  if (shouldSyncPipVideo && pipVideo) {
+    pipVideo.pause();
+    pipVideo.playbackRate = 1;
+    const initialPipTarget = clipStartSec - leadInSeconds + pipOffsetSec;
+    await seekVideoFrame(pipVideo, Math.max(0, initialPipTarget), 0.02);
+    if (initialPipTarget >= 0) {
+      pipVideo.play().catch(() => {});
+      pipStartedPlaying = true;
+    }
+  }
+
   const startMs = performance.now();
   const totalMs = totalDuration * 1000;
   let lastSec = clipStartSec - leadInSeconds;
@@ -995,6 +1024,27 @@ async function exportViaMediaRecorderFallback(params: {
       const songTime = clipStartSec - leadInSeconds + elapsedSec;
       const dt = Math.max(0.001, songTime - lastSec);
       lastSec = songTime;
+
+      if (shouldSyncPipVideo && pipVideo) {
+        const pipTarget = songTime + pipOffsetSec;
+        if (!pipStartedPlaying && pipTarget >= 0 && pipTarget < pipVideo.duration) {
+          try {
+            pipVideo.currentTime = pipTarget;
+          } catch {
+            // ignore
+          }
+          pipVideo.play().catch(() => {});
+          pipStartedPlaying = true;
+        } else if (pipStartedPlaying && pipTarget >= 0 && pipTarget < pipVideo.duration) {
+          if (Math.abs(pipVideo.currentTime - pipTarget) > 0.22) {
+            try {
+              pipVideo.currentTime = pipTarget;
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
 
       engine.renderFrame(
         ctx,
@@ -1026,6 +1076,16 @@ async function exportViaMediaRecorderFallback(params: {
       await new Promise((r) => setTimeout(r, Math.floor(1000 / fps)));
     }
   } finally {
+    if (shouldSyncPipVideo && pipVideo) {
+      pipVideo.pause();
+      if (savedPipTimeSec !== null) {
+        try {
+          pipVideo.currentTime = savedPipTimeSec;
+        } catch {
+          // ignore
+        }
+      }
+    }
     try {
       audioSourceNode?.stop();
     } catch {

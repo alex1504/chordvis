@@ -201,35 +201,22 @@ export function playIntervalAudioPrompt(
   const timers: number[] = [];
 
   if (direction === 'harmonic') {
-    audioEngine.noteOn(rootMidi, 0.8);
-    audioEngine.noteOn(targetMidi, 0.8);
-    timers.push(
-      window.setTimeout(() => {
-        audioEngine.noteOff(rootMidi);
-        audioEngine.noteOff(targetMidi);
-      }, slow ? 1100 : 750)
-    );
+    const durSec = slow ? 1.1 : 0.78;
+    audioEngine.scheduleNoteAt(rootMidi, 0.8, 0, durSec);
+    audioEngine.scheduleNoteAt(targetMidi, 0.8, 0, durSec);
   } else {
-    const gap = slow ? 750 : 480;
-    const hold = slow ? 650 : 420;
-    audioEngine.noteOn(rootMidi, 0.82);
-    timers.push(window.setTimeout(() => audioEngine.noteOff(rootMidi), hold));
+    const gapMs = slow ? 750 : 480;
+    const holdSec = slow ? 0.65 : 0.44;
+    audioEngine.scheduleNoteAt(rootMidi, 0.82, 0, holdSec);
     timers.push(
       window.setTimeout(() => {
-        audioEngine.noteOn(targetMidi, 0.82);
-      }, gap)
-    );
-    timers.push(
-      window.setTimeout(() => {
-        audioEngine.noteOff(targetMidi);
-      }, gap + hold + 120)
+        audioEngine.scheduleNoteAt(targetMidi, 0.82, 0, holdSec + 0.12);
+      }, gapMs)
     );
   }
 
   return () => {
     timers.forEach((id) => window.clearTimeout(id));
-    audioEngine.noteOff(rootMidi);
-    audioEngine.noteOff(targetMidi);
   };
 }
 

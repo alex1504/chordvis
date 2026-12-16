@@ -1,15 +1,27 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Minus, Plus, RotateCcw } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import { midiToNoteName } from '../lib/midiInput';
 import { resolveKeyboardMidiRange } from '../lib/visualizerEngine';
 import { KeyRangeMode, VisualizerConfig } from '../types/visualizer';
 
+function isBlackMidi(midi: number): boolean {
+  const pc = ((midi % 12) + 12) % 12;
+  return pc === 1 || pc === 3 || pc === 6 || pc === 8 || pc === 10;
+}
+
+function snapDownToWhiteMidi(midi: number): number {
+  let m = Math.max(21, Math.min(96, Math.round(midi)));
+  while (m > 21 && isBlackMidi(m)) {
+    m--;
+  }
+  return m;
+}
+
 const WHITE_START_OPTIONS: number[] = (() => {
   const res: number[] = [];
   for (let m = 21; m <= 96; m++) {
-    const pc = m % 12;
-    if (pc !== 1 && pc !== 3 && pc !== 6 && pc !== 8 && pc !== 10) {
+    if (!isBlackMidi(m)) {
       res.push(m);
     }
   }
@@ -78,10 +90,14 @@ export const KeyboardRangeHeightControl: React.FC<KeyboardRangeHeightControlProp
 
   const customCount = Math.max(12, Math.min(88, Math.round(config.customKeyCount ?? keyStats.total)));
   const maxValidStart = 108 - customCount + 1;
-  const customStart = Math.max(
-    21,
-    Math.min(maxValidStart, Math.round(config.customKeyStartMidi ?? resolvedRange.minMidi))
+  const customStart = snapDownToWhiteMidi(
+    Math.max(21, Math.min(maxValidStart, Math.round(config.customKeyStartMidi ?? resolvedRange.minMidi)))
   );
+
+  const [countDraft, setCountDraft] = useState<string>(String(customCount));
+  useEffect(() => {
+    setCountDraft(String(customCount));
+  }, [customCount]);
 
   const validStartOptions = useMemo(
     () => WHITE_START_OPTIONS.filter((m) => m <= maxValidStart),
@@ -95,7 +111,7 @@ export const KeyboardRangeHeightControl: React.FC<KeyboardRangeHeightControlProp
       onChange({
         keyRangeMode: 'custom',
         customKeyCount: config.customKeyCount ?? count,
-        customKeyStartMidi: config.customKeyStartMidi ?? cur.minMidi,
+        customKeyStartMidi: snapDownToWhiteMidi(config.customKeyStartMidi ?? cur.minMidi),
       });
     } else {
       onChange({ keyRangeMode: mode });
@@ -106,7 +122,7 @@ export const KeyboardRangeHeightControl: React.FC<KeyboardRangeHeightControlProp
     if (!Number.isFinite(nextRaw)) return;
     const nextCount = Math.max(12, Math.min(88, Math.round(nextRaw)));
     const nextMaxStart = 108 - nextCount + 1;
-    const nextStart = Math.max(21, Math.min(nextMaxStart, customStart));
+    const nextStart = snapDownToWhiteMidi(Math.max(21, Math.min(nextMaxStart, customStart)));
     onChange({
       keyRangeMode: 'custom',
       customKeyCount: nextCount,
@@ -114,8 +130,21 @@ export const KeyboardRangeHeightControl: React.FC<KeyboardRangeHeightControlProp
     });
   };
 
+  const commitCountDraft = () => {
+    const parsed = parseInt(countDraft, 10);
+    if (Number.isNaN(parsed)) {
+      setCountDraft(String(customCount));
+      return;
+    }
+    const clamped = Math.max(12, Math.min(88, parsed));
+    setCountDraft(String(clamped));
+    if (clamped !== customCount) {
+      updateCustomCount(clamped);
+    }
+  };
+
   const updateCustomStart = (nextRaw: number) => {
-    const nextStart = Math.max(21, Math.min(maxValidStart, Math.round(nextRaw)));
+    const nextStart = snapDownToWhiteMidi(Math.max(21, Math.min(maxValidStart, Math.round(nextRaw))));
     onChange({
       keyRangeMode: 'custom',
       customKeyCount: customCount,
@@ -203,10 +232,21 @@ export const KeyboardRangeHeightControl: React.FC<KeyboardRangeHeightControlProp
                     type="number"
                     min={12}
                     max={88}
-                    value={customCount}
+                    value={countDraft}
                     onChange={(e) => {
-                      const val = parseInt(e.target.value, 10);
-                      if (!Number.isNaN(val)) updateCustomCount(val);
+                      const raw = e.target.value;
+                      setCountDraft(raw);
+                      const val = parseInt(raw, 10);
+                      if (!Number.isNaN(val) && val >= 12 && val <= 88) {
+                        updateCustomCount(val);
+                      }
+                    }}
+                    onBlur={commitCountDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        commitCountDraft();
+                        e.currentTarget.blur();
+                      }
                     }}
                     className="w-12 h-6 rounded-md bg-[#11131B] border border-white/[0.12] text-center font-mono text-xs font-semibold text-[#F2B705] tabular-nums"
                     aria-label={L('按键数量', 'Key count')}

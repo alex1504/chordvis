@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { subscribeLocaleChange, useI18n } from '../lib/i18n';
 import { ParsedMidi, VisualizerConfig } from '../types/visualizer';
-import { VisualizerEngine } from '../lib/visualizerEngine';
+import { VisualizerEngine, subscribePackagingAssetLoaded } from '../lib/visualizerEngine';
 
 interface VisualizerCanvasProps {
   parsedMidi: ParsedMidi;
@@ -118,6 +118,21 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
     needsRenderRef.current = true;
     wakeLoopRef.current?.();
   }, [parsedMidi, config, speed, isPlaying, loopPreview, previewStartTime, previewDuration, pipVideo]);
+
+  // Trigger a redraw when an attached PiP video finishes an async seek or loads its first frame while paused
+  useEffect(() => {
+    if (!pipVideo) return;
+    const handleVideoFrameReady = () => {
+      needsRenderRef.current = true;
+      wakeLoopRef.current?.();
+    };
+    pipVideo.addEventListener('seeked', handleVideoFrameReady);
+    pipVideo.addEventListener('loadeddata', handleVideoFrameReady);
+    return () => {
+      pipVideo.removeEventListener('seeked', handleVideoFrameReady);
+      pipVideo.removeEventListener('loadeddata', handleVideoFrameReady);
+    };
+  }, [pipVideo]);
 
   useEffect(() => {
     if (!engineRef.current) {
@@ -300,6 +315,10 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
       needsRenderRef.current = true;
       scheduleNextFrame();
     });
+    const unsubscribePackaging = subscribePackagingAssetLoaded(() => {
+      needsRenderRef.current = true;
+      scheduleNextFrame();
+    });
 
     return () => {
       disposed = true;
@@ -307,6 +326,7 @@ export const VisualizerCanvas: React.FC<VisualizerCanvasProps> = ({
       if (rafId) cancelAnimationFrame(rafId);
       if (resizeRafId) cancelAnimationFrame(resizeRafId);
       unsubscribeLocale();
+      unsubscribePackaging();
       resizeObserver.disconnect();
       intersectionObserver?.disconnect();
     };

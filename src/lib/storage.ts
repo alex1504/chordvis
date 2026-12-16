@@ -107,6 +107,36 @@ function base64ToUint8(b64: string): Uint8Array {
   return bytes;
 }
 
+async function uint8ToBase64Async(bytes: Uint8Array): Promise<string> {
+  if (bytes.byteLength < 64 * 1024 || typeof FileReader === 'undefined') {
+    return uint8ToBase64(bytes);
+  }
+  return new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : uint8ToBase64(bytes));
+    };
+    reader.onerror = () => resolve(uint8ToBase64(bytes));
+    const slice = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    reader.readAsDataURL(new Blob([slice], { type: 'application/octet-stream' }));
+  });
+}
+
+async function base64ToUint8Async(b64: string): Promise<Uint8Array> {
+  if (b64.length < 128 * 1024 || typeof fetch === 'undefined') {
+    return base64ToUint8(b64);
+  }
+  try {
+    const resp = await fetch(`data:application/octet-stream;base64,${b64}`);
+    const buf = await resp.arrayBuffer();
+    return new Uint8Array(buf);
+  } catch {
+    return base64ToUint8(b64);
+  }
+}
+
 function readFallback(): SavedProject[] {
   try {
     const raw = localStorage.getItem(FALLBACK_KEY);
@@ -236,44 +266,79 @@ export async function getProjectById(id: string): Promise<SavedProject | null> {
   }
 }
 
-export async function saveProject(project: SavedProject): Promise<void> {
+export async function saveProject(
+  project: SavedProject,
+  options?: { preserveExistingAudio?: boolean }
+): Promise<void> {
+  const preserveExistingAudio = Boolean(options?.preserveExistingAudio);
   const hasInlineAudio = Boolean(project.customAudioBytes && project.customAudioBytes.byteLength > 0);
-  const explicitClearAudio = project.hasCustomAudio === false && !hasInlineAudio;
+  const explicitClearAudio = !preserveExistingAudio && project.hasCustomAudio === false && !hasInlineAudio;
   const effectiveHasAudio = hasInlineAudio || Boolean(project.hasCustomAudio);
 
   try {
     const db = await openDatabase();
     const { customAudioBytes, ...metaRecord } = project;
-    const storedMeta: SavedProject = {
-      ...metaRecord,
-      hasCustomAudio: effectiveHasAudio,
-    };
 
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction([STORE_NAME, AUDIO_STORE_NAME], 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       const audioStore = tx.objectStore(AUDIO_STORE_NAME);
 
-      store.put(storedMeta);
-      if (hasInlineAudio && customAudioBytes) {
-        const blobRec: StoredAudioBlob = {
-          projectId: project.id,
-          bytes: customAudioBytes,
-          mimeType: project.customAudioMimeType,
-          name: project.customAudioName,
-          updatedAt: project.updatedAt,
+      const writeRecord = (finalHasAudio: boolean, existingMeta?: SavedProject) => {
+        const storedMeta: SavedProject = {
+          ...metaRecord,
+          hasCustomAudio: finalHasAudio,
+          ...(preserveExistingAudio && finalHasAudio && existingMeta
+            ? {
+                customAudioName: metaRecord.customAudioName ?? existingMeta.customAudioName,
+                customAudioMimeType: metaRecord.customAudioMimeType ?? existingMeta.customAudioMimeType,
+                customAudioOffsetSec: metaRecord.customAudioOffsetSec ?? existingMeta.customAudioOffsetSec,
+              }
+            : {}),
         };
-        audioStore.put(blobRec);
-      } else if (explicitClearAudio) {
-        audioStore.delete(project.id);
+        store.put(storedMeta);
+        if (hasInlineAudio && customAudioBytes) {
+          const blobRec: StoredAudioBlob = {
+            projectId: project.id,
+            bytes: customAudioBytes,
+            mimeType: project.customAudioMimeType,
+            name: project.customAudioName,
+            updatedAt: project.updatedAt,
+          };
+          audioStore.put(blobRec);
+        } else if (explicitClearAudio) {
+          audioStore.delete(project.id);
+        }
+      };
+
+      if (preserveExistingAudio && !hasInlineAudio) {
+        const existingReq = store.get(project.id);
+        existingReq.onsuccess = () => {
+          const existing = existingReq.result as SavedProject | undefined;
+          writeRecord(Boolean(existing?.hasCustomAudio || effectiveHasAudio), existing);
+        };
+        existingReq.onerror = () => writeRecord(effectiveHasAudio);
+      } else {
+        writeRecord(effectiveHasAudio);
       }
 
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   } catch {
-    const list = readFallback().filter((p) => p.id !== project.id);
-    list.unshift({ ...project, hasCustomAudio: effectiveHasAudio });
+    const existingList = readFallback();
+    const existing = existingList.find((p) => p.id === project.id);
+    const list = existingList.filter((p) => p.id !== project.id);
+    const preservedAudio =
+      preserveExistingAudio && !hasInlineAudio ? existing?.customAudioBytes : undefined;
+    const finalHasAudio = Boolean(
+      effectiveHasAudio || (preserveExistingAudio && (existing?.hasCustomAudio || preservedAudio))
+    );
+    list.unshift({
+      ...project,
+      hasCustomAudio: finalHasAudio,
+      ...(preservedAudio ? { customAudioBytes: preservedAudio } : {}),
+    });
     writeFallback(list);
   }
 }
@@ -737,7 +802,7 @@ export async function importFullLibraryBackup(jsonText: string): Promise<{
         midiBytes: base64ToUint8(midiBytesBase64),
         hasCustomAudio: false,
       };
-      await saveProject(proj);
+      await saveProject(proj, { preserveExistingAudio: true });
       projectCount++;
     }
   }
@@ -826,13 +891,15 @@ export async function exportSingleProjectPackage(
   );
 
   const { midiBytes, customAudioBytes: _drop, ...rest } = project;
+  const [midiBytesBase64, customAudioBytesBase64] = await Promise.all([
+    uint8ToBase64Async(midiBytes),
+    includesAudio && audioBytes ? uint8ToBase64Async(audioBytes) : Promise.resolve(undefined),
+  ]);
   const serialized: SerializedProject = {
     ...rest,
     hasCustomAudio: includesAudio,
-    midiBytesBase64: uint8ToBase64(midiBytes),
-    ...(includesAudio && audioBytes
-      ? { customAudioBytesBase64: uint8ToBase64(audioBytes) }
-      : {}),
+    midiBytesBase64,
+    ...(customAudioBytesBase64 ? { customAudioBytesBase64 } : {}),
   };
 
   const pkg: ChordvisSingleProjectPackage = {
@@ -866,14 +933,15 @@ export async function importSingleProjectPackage(jsonText: string): Promise<Save
   const { midiBytesBase64, customAudioBytesBase64, ...rest } = raw;
   const now = Date.now();
   const freshId = `proj_${now}_${Math.random().toString(36).slice(2, 8)}`;
-  const customAudioBytes = customAudioBytesBase64
-    ? base64ToUint8(customAudioBytesBase64)
-    : undefined;
+  const [midiBytes, customAudioBytes] = await Promise.all([
+    base64ToUint8Async(midiBytesBase64),
+    customAudioBytesBase64 ? base64ToUint8Async(customAudioBytesBase64) : Promise.resolve(undefined),
+  ]);
 
   const project: SavedProject = {
     ...rest,
     id: freshId,
-    midiBytes: base64ToUint8(midiBytesBase64),
+    midiBytes,
     hasCustomAudio: Boolean(customAudioBytes && customAudioBytes.byteLength > 0),
     customAudioBytes,
     createdAt: now,

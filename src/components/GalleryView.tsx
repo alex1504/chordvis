@@ -20,9 +20,8 @@ import {
   X,
 } from 'lucide-react';
 import { MidiAudioEngine } from '../lib/audioEngine';
-import { DEMO_MIDI_TRACKS } from '../lib/demoMidis';
+import { DEMO_MIDI_TRACKS, getParsedDemoMidi } from '../lib/demoMidis';
 import { useI18n } from '../lib/i18n';
-import { parseMidiFile } from '../lib/midiParser';
 import { buildAppHref, SEO_ROUTE_COPY } from '../lib/seoData';
 import {
   getDemoTrackDisplay,
@@ -40,7 +39,7 @@ import {
   exportPresetToFile,
   getPresetById,
 } from '../lib/presets';
-import { AppView, ParsedMidi, SavedProject } from '../types/visualizer';
+import { AppView, SavedProject } from '../types/visualizer';
 import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import {
   filterAndSortProjects,
@@ -170,18 +169,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
   const audioRef = useRef<MidiAudioEngine | null>(null);
 
-  // Parse all built-in demo MIDIs once in memory for smooth instant switching
-  const parsedDemoMap = useMemo(() => {
-    const map = new Map<string, ParsedMidi>();
-    for (const track of DEMO_MIDI_TRACKS) {
-      map.set(track.id, parseMidiFile(track.getBytes(), track.title));
-    }
-    return map;
-  }, []);
-
   const activeDemo = DEMO_MIDI_TRACKS.find((d) => d.id === activeDemoId) ?? DEMO_MIDI_TRACKS[0];
   const activeDemoDisplay = getDemoTrackDisplay(activeDemo, locale);
-  const activeParsedMidi = parsedDemoMap.get(activeDemo.id)!;
+  const activeParsedMidi = useMemo(() => getParsedDemoMidi(activeDemo.id), [activeDemo.id]);
   const auditionPreset = getPresetById(auditionPresetId);
 
   useEffect(() => {

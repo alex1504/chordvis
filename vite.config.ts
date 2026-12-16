@@ -400,6 +400,15 @@ export default defineConfig(() => {
               },
             },
             {
+              urlPattern: /\/instrument-samples\/.*\.mp3$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'chordvis-instrument-samples',
+                expiration: { maxEntries: 160, maxAgeSeconds: 60 * 60 * 24 * 365 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
               urlPattern: /\.(?:png|jpg|jpeg|svg|gif|webp|ico)$/i,
               handler: 'CacheFirst',
               options: {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   CheckCircle2,
   Eye,
   Flame,
@@ -7,16 +8,20 @@ import {
   RotateCcw,
   SkipForward,
   Sparkles,
+  Target,
+  Trash2,
   Volume2,
+  X,
 } from 'lucide-react';
 import { LivePianoAudioEngine } from '../lib/audioEngine';
 import { useI18n } from '../lib/i18n';
 import { midiToNoteName } from '../lib/midiInput';
-import { recordDrillAttemptsBatch } from '../lib/storage';
+import { clearAllDrillStats, getAllDrillStats, recordDrillAttemptsBatch } from '../lib/storage';
 import { VisualizerEngine, resolveKeyboardMidiRange } from '../lib/visualizerEngine';
 import {
   ChordDrillConfig,
   ChordDrillTier,
+  DrillWeakStat,
   ParsedMidi,
   PracticeRenderOverlay,
   VisualizerConfig,
@@ -76,18 +81,44 @@ function getQualitiesForTier(tier: ChordDrillTier): ChordQualitySpec[] {
   return CHORD_QUALITIES;
 }
 
+function pickWeightedChordQuality(
+  pool: ChordQualitySpec[],
+  weakStats: DrillWeakStat[],
+  focusWeak: boolean
+): ChordQualitySpec {
+  const statMap = new Map(weakStats.map((s) => [s.key, s]));
+  const weights = pool.map((q) => {
+    const st = statMap.get(`chord:${q.id}`);
+    if (!st || st.attempts === 0) return focusWeak ? 1.15 : 1;
+    const errRate = st.mistakes / st.attempts;
+    if (errRate >= 0.2) {
+      return focusWeak ? 1 + errRate * 6 : 1 + errRate * 1.5;
+    }
+    return 1;
+  });
+  const total = weights.reduce((acc, w) => acc + w, 0);
+  let r = Math.random() * total;
+  for (let i = 0; i < pool.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return pool[i];
+  }
+  return pool[pool.length - 1];
+}
+
 function generateChordQuestion(
   config: ChordDrillConfig,
   prevSignature: string,
-  seqId: number
+  seqId: number,
+  weakStats: DrillWeakStat[] = [],
+  focusWeak = false
 ): ChordQuestion {
   const pool = getQualitiesForTier(config.tier);
-  let chosenQuality = pool[Math.floor(Math.random() * pool.length)];
+  let chosenQuality = pickWeightedChordQuality(pool, weakStats, focusWeak);
   let rootPc = Math.floor(Math.random() * 12);
   let inversion: 0 | 1 | 2 = 0;
 
   for (let tries = 0; tries < 6; tries++) {
-    chosenQuality = pool[Math.floor(Math.random() * pool.length)];
+    chosenQuality = pickWeightedChordQuality(pool, weakStats, focusWeak);
     rootPc = Math.floor(Math.random() * 12);
     inversion =
       config.inversions && config.subMode === 'read-play'
@@ -192,6 +223,30 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
     en: 'Play all notes of the chord on your MIDI keyboard or on-screen keys',
   });
 
+  const [weakStats, setWeakStats] = useState<DrillWeakStat[]>([]);
+  const [showWeakDrawer, setShowWeakDrawer] = useState(false);
+  const [focusWeakChords, setFocusWeakChords] = useState(false);
+  const weakStatsRef = useRef<DrillWeakStat[]>(weakStats);
+  weakStatsRef.current = weakStats;
+  const focusWeakRef = useRef<boolean>(focusWeakChords);
+  focusWeakRef.current = focusWeakChords;
+
+  useEffect(() => {
+    void getAllDrillStats().then(setWeakStats);
+  }, []);
+
+  const recordChordStat = useCallback((quality: ChordQualitySpec, isCorrect: boolean, reactionMs: number) => {
+    void recordDrillAttemptsBatch([
+      {
+        key: `chord:${quality.id}`,
+        kind: 'chord',
+        label: quality.en,
+        isCorrect,
+        reactionMs,
+      },
+    ]).then((next) => setWeakStats(next));
+  }, []);
+
   const matchedPcsRef = useRef<Set<number>>(new Set());
   const questionRef = useRef(question);
   questionRef.current = question;
@@ -213,16 +268,12 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
       clearAudioTimers();
       if (style === 'block') {
         midis.forEach((m) => {
-          liveAudioEngine.noteOn(m, 0.72);
-          const offTimer = window.setTimeout(() => liveAudioEngine.noteOff(m), 950);
-          arpeggioTimersRef.current.push(offTimer);
+          liveAudioEngine.scheduleNoteAt(m, 0.72, 0, 0.95);
         });
       } else {
         midis.forEach((m, idx) => {
           const onTimer = window.setTimeout(() => {
-            liveAudioEngine.noteOn(m, 0.76);
-            const offTimer = window.setTimeout(() => liveAudioEngine.noteOff(m), 700);
-            arpeggioTimersRef.current.push(offTimer);
+            liveAudioEngine.scheduleNoteAt(m, 0.76, 0, 0.72);
           }, idx * 140);
           arpeggioTimersRef.current.push(onTimer);
         });
@@ -237,10 +288,17 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
         window.clearTimeout(autoAdvanceTimerRef.current);
         autoAdvanceTimerRef.current = null;
       }
+      clearAudioTimers();
       seqRef.current += 1;
       const cur = questionRef.current;
       const sig = `${cur.rootPc}:${cur.quality.id}:${cur.inversion}`;
-      const q = generateChordQuestion(chordConfigRef.current, sig, seqRef.current);
+      const q = generateChordQuestion(
+        chordConfigRef.current,
+        sig,
+        seqRef.current,
+        weakStatsRef.current,
+        focusWeakRef.current
+      );
       setQuestion(q);
       matchedPcsRef.current.clear();
       setMatchedPcs([]);
@@ -266,10 +324,14 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
             }
       );
       if (autoPlayAudio && chordConfigRef.current.subMode === 'ear-choice') {
-        window.setTimeout(() => playChordAudio(q.targetMidis, 'block'), 120);
+        const delayedPlayTimer = window.setTimeout(
+          () => playChordAudio(q.targetMidis, 'block'),
+          120
+        );
+        arpeggioTimersRef.current.push(delayedPlayTimer);
       }
     },
-    [playChordAudio]
+    [clearAudioTimers, playChordAudio]
   );
 
   // Reset question when subMode / tier / inversions changes
@@ -322,15 +384,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
           cn: `${midiToNoteName(midi)} 不是 ${q.symbol} 的构成音`,
           en: `${midiToNoteName(midi)} is not in ${q.symbol}`,
         });
-        void recordDrillAttemptsBatch([
-          {
-            key: `chord:${q.quality.id}`,
-            kind: 'chord',
-            label: q.quality.en,
-            isCorrect: false,
-            reactionMs: Date.now() - questionStartMsRef.current,
-          },
-        ]);
+        recordChordStat(q.quality, false, Date.now() - questionStartMsRef.current);
         return false;
       }
 
@@ -363,15 +417,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
           cn: `完美命中 ${q.symbol}！构成音：${q.targetMidis.map(midiToNoteName).join(' · ')}`,
           en: `Nailed ${q.symbol}! Notes: ${q.targetMidis.map(midiToNoteName).join(' · ')}`,
         });
-        void recordDrillAttemptsBatch([
-          {
-            key: `chord:${q.quality.id}`,
-            kind: 'chord',
-            label: q.quality.en,
-            isCorrect: true,
-            reactionMs: Date.now() - questionStartMsRef.current,
-          },
-        ]);
+        recordChordStat(q.quality, true, Date.now() - questionStartMsRef.current);
         autoAdvanceTimerRef.current = window.setTimeout(() => nextQuestion(false), 900);
       } else {
         const missingCount = q.requiredPcs.length - nextMatched.length;
@@ -385,7 +431,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
     return () => {
       drillInputHandlerRef.current = null;
     };
-  }, [drillInputHandlerRef, nextQuestion]);
+  }, [drillInputHandlerRef, nextQuestion, recordChordStat]);
 
   const handleEarChoice = (choice: ChordQualitySpec) => {
     if (status !== 'active') return;
@@ -393,15 +439,7 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
     const isCorrect = choice.id === question.quality.id;
     const reactionMs = Date.now() - questionStartMsRef.current;
 
-    void recordDrillAttemptsBatch([
-      {
-        key: `chord:${question.quality.id}`,
-        kind: 'chord',
-        label: question.quality.en,
-        isCorrect,
-        reactionMs,
-      },
-    ]);
+    recordChordStat(question.quality, isCorrect, reactionMs);
 
     if (isCorrect) {
       setStatus('correct');
@@ -545,6 +583,24 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
   const accuracyPct =
     hits + mistakes > 0 ? Math.round((hits / (hits + mistakes)) * 100) : 100;
 
+  const chordWeakStats = useMemo(
+    () =>
+      [...weakStats]
+        .filter((s) => s.kind === 'chord' && s.attempts > 0)
+        .sort((a, b) => {
+          const errA = a.mistakes / a.attempts;
+          const errB = b.mistakes / b.attempts;
+          if (Math.abs(errB - errA) > 0.04) return errB - errA;
+          return b.mistakes - a.mistakes;
+        }),
+    [weakStats]
+  );
+
+  const weakChordsCount = useMemo(
+    () => chordWeakStats.filter((s) => s.mistakes / s.attempts >= 0.2).length,
+    [chordWeakStats]
+  );
+
   const clampedKbRatio = Math.max(0.08, Math.min(0.38, config.keyboardHeightRatio));
   const kbPercentHeight = Math.round(Math.max(10, Math.min(42, clampedKbRatio * 118)) * 10) / 10;
 
@@ -636,11 +692,116 @@ export const ChordDrillStage: React.FC<ChordDrillStageProps> = ({
               ({L(`最高 ${bestStreak}`, `Best ${bestStreak}`)})
             </span>
           </div>
+          <button
+            type="button"
+            onClick={() => setShowWeakDrawer((v) => !v)}
+            className={`px-2 py-1 rounded-md border text-[11px] font-sans font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+              showWeakDrawer || focusWeakChords
+                ? 'bg-[#F2B705]/12 border-[#F2B705]/60 text-[#F2B705]'
+                : 'bg-[#08090D] border-white/[0.1] text-zinc-300 hover:text-white'
+            }`}
+          >
+            <BarChart3 className="w-3 h-3" />
+            {L('薄弱', 'Weak')} ({weakChordsCount})
+          </button>
         </div>
       </div>
 
       {/* Main Prompt Card (my-auto prevents top clipping on compact laptop viewports) */}
-      <div className="flex-1 min-h-0 overflow-y-auto studio-scroll px-3.5 py-3 sm:px-6 sm:py-4 [@media(max-height:820px)]:py-2 flex flex-col">
+      <div className="flex-1 min-h-0 overflow-y-auto studio-scroll px-3.5 py-3 sm:px-6 sm:py-4 [@media(max-height:820px)]:py-2 flex flex-col relative">
+        {showWeakDrawer && (
+          <div className="mb-3 mx-auto w-full max-w-2xl rounded-xl border border-[#F2B705]/30 bg-[#0D1018] p-3.5 space-y-2.5 shadow-xl shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <BarChart3 className="w-3.5 h-3.5 text-[#F2B705]" />
+                {L('和弦薄弱项档案（自动持久化）', 'Weak Chord Analytics (Saved Locally)')}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setFocusWeakChords((v) => !v)}
+                  className={`px-2 py-1 rounded-md border text-[11px] font-medium flex items-center gap-1 transition-colors ${
+                    focusWeakChords
+                      ? 'bg-[#F2B705] border-[#F2B705] text-[#08090D] font-semibold'
+                      : 'bg-[#08090D] border-white/[0.1] text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  <Target className="w-3 h-3" />
+                  {focusWeakChords ? L('专攻薄弱: 开', 'Focus Weak: On') : L('专攻薄弱和弦', 'Focus Weak Chords')}
+                </button>
+                {chordWeakStats.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void clearAllDrillStats().then(() => setWeakStats([]));
+                    }}
+                    className="p-1 rounded-md text-zinc-400 hover:text-rose-400 transition-colors"
+                    title={L('清空全部特训薄弱项统计', 'Clear all drill stats')}
+                    aria-label={L('清空薄弱项统计', 'Clear drill stats')}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowWeakDrawer(false)}
+                  className="p-1 rounded-md text-zinc-400 hover:text-white transition-colors"
+                  aria-label={L('关闭薄弱项面板', 'Close weak-spot analytics')}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {chordWeakStats.length === 0 ? (
+              <div className="text-xs text-zinc-400 py-1">
+                {L(
+                  '暂无和弦特训历史，完成几题后会自动统计各和弦性质的错误率与平均反应时间。',
+                  'No chord drill stats yet — complete a few questions to track error rates and reaction time.'
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {chordWeakStats.slice(0, 6).map((st) => {
+                  const qId = st.key.split(':')[1] ?? '';
+                  const spec = CHORD_QUALITIES.find((item) => item.id === qId);
+                  const errPct = Math.round((st.mistakes / Math.max(1, st.attempts)) * 100);
+                  const avgMs =
+                    st.totalReactionMs > 0
+                      ? Math.round(st.totalReactionMs / Math.max(1, st.attempts))
+                      : null;
+                  return (
+                    <div
+                      key={st.key}
+                      className="rounded-lg bg-[#08090D] border border-white/[0.08] px-2.5 py-2 font-mono tabular-nums"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold text-white truncate font-sans">
+                          {spec ? L(spec.cn, spec.en) : st.label}
+                        </span>
+                        <span
+                          className={`text-[11px] font-semibold shrink-0 ${
+                            errPct >= 30
+                              ? 'text-rose-400'
+                              : errPct >= 15
+                              ? 'text-[#F2B705]'
+                              : 'text-emerald-400'
+                          }`}
+                        >
+                          {L(`错 ${errPct}%`, `${errPct}% err`)}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5">
+                        {L(`${st.attempts} 次作答`, `${st.attempts} tries`)}
+                        {avgMs !== null ? L(` · 均 ${avgMs}ms`, ` · avg ${avgMs}ms`) : ''}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
         <div className="my-auto mx-auto w-full max-w-2xl rounded-2xl border border-white/[0.08] bg-[#0B0D14] p-4 sm:p-6 [@media(max-height:820px)]:p-3.5 flex flex-col items-center text-center shadow-2xl space-y-3.5 [@media(max-height:820px)]:space-y-2.5">
           {chordConfig.subMode === 'read-play' ? (
             <>

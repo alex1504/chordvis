@@ -1,4 +1,5 @@
-import { DemoMidiTrack } from '../types/visualizer';
+import { DemoMidiTrack, ParsedMidi } from '../types/visualizer';
+import { parseMidiFile } from './midiParser';
 
 interface NoteBlueprint {
   midi: number;
@@ -350,3 +351,17 @@ export const DEMO_MIDI_TRACKS: DemoMidiTrack[] = [
     getBytes: generateDawnPrelude,
   },
 ];
+
+const parsedDemoCache = new Map<string, ParsedMidi>();
+
+/** Lazily parses and caches a built-in demo track on first request to keep initial page load fast. */
+export function getParsedDemoMidi(trackId: string): ParsedMidi {
+  const track = DEMO_MIDI_TRACKS.find((d) => d.id === trackId) ?? DEMO_MIDI_TRACKS[0];
+  let cached = parsedDemoCache.get(track.id);
+  if (!cached) {
+    cached = parseMidiFile(track.getBytes(), track.title);
+    parsedDemoCache.set(track.id, cached);
+  }
+  return cached;
+}
+

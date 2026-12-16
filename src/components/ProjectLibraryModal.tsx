@@ -157,17 +157,35 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
   const [isBackupBusy, setIsBackupBusy] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      setQuery(initialQuery);
+      setFilter(initialFilter);
+      setSelectMode(false);
+      setSelectedIds(new Set());
+      setConfirmBatchDelete(false);
+      setConfirmSingleDeleteId(null);
+      setBackupNotice(null);
+    }
+    wasOpenRef.current = isOpen;
+  }, [isOpen, initialFilter, initialQuery]);
+
   useEffect(() => {
     if (!isOpen) return;
-    setQuery(initialQuery);
-    setFilter(initialFilter);
-    setSelectMode(false);
-    setSelectedIds(new Set());
-    setConfirmBatchDelete(false);
-    setConfirmSingleDeleteId(null);
-    setBackupNotice(null);
     void estimateLocalStorageUsage().then(setStorageInfo);
-  }, [isOpen, initialFilter, initialQuery, projects.length]);
+    const validIds = new Set(projects.map((p) => p.id));
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [isOpen, projects]);
 
   const handleExportBackup = async () => {
     if (isBackupBusy) return;

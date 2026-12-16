@@ -1302,6 +1302,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       onNoteOff: (midi) => handleUserNoteOff(midi),
       onSustainChange: (pressed) => liveAudio.setSustain(pressed),
       onDevicesChange: (devices) => setMidiDevices(devices),
+      onSelectedDeviceChange: (id) => setSelectedDeviceId(id),
     });
     midiCtrlRef.current = midiCtrl;
     if (midiCtrl.isSupported()) {

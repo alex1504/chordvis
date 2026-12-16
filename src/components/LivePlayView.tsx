@@ -733,8 +733,14 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
             cn: `已连接 ${devices.length} 台 MIDI 设备`,
             en: `${devices.length} MIDI device(s) connected`,
           });
+        } else {
+          setMidiStatusMsg({
+            cn: '未检测到外接 MIDI 设备，可使用电脑键盘或屏幕琴键弹奏',
+            en: 'No MIDI keyboard detected — play with QWERTY or on-screen keys',
+          });
         }
       },
+      onSelectedDeviceChange: (id) => setSelectedDeviceId(id),
       onStatusChange: (st, msg) => {
         setMidiStatus(st);
         if (msg) setMidiStatusMsg({ cn: msg, en: msg });

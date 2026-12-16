@@ -102,7 +102,7 @@ interface DrillStaffSvgProps {
   phrase?: SightPhrase | null;
   activeStepIndex?: number;
   stepOutcomes?: ('pending' | 'hit' | 'miss')[];
-  metroBeatPos?: number | null; // 0..totalBeats
+  metroCursorRef?: React.RefObject<SVGLineElement | null>;
   singleGroupNotes?: { midi: number; color: string; hollow?: boolean }[];
   hideTargetHint?: boolean;
   userWrongMidis?: number[];
@@ -117,7 +117,7 @@ const DrillStaffSvg: React.FC<DrillStaffSvgProps> = ({
   phrase = null,
   activeStepIndex = 0,
   stepOutcomes = [],
-  metroBeatPos = null,
+  metroCursorRef,
   singleGroupNotes = [],
   hideTargetHint = false,
   userWrongMidis = [],
@@ -470,18 +470,20 @@ const DrillStaffSvg: React.FC<DrillStaffSvgProps> = ({
               />
             )}
 
-            {/* Metronome beat cursor line */}
-            {metroBeatPos !== null && metroBeatPos >= 0 && metroBeatPos <= phrase.totalBeats && (
-              <line
-                x1={leftStart + (metroBeatPos / phrase.totalBeats) * plotW}
-                y1={12}
-                x2={leftStart + (metroBeatPos / phrase.totalBeats) * plotW}
-                y2={svgH - 12}
-                stroke="#F2B705"
-                strokeWidth="2"
-                strokeOpacity="0.85"
-              />
-            )}
+            {/* Metronome beat cursor line (imperatively moved via ref for zero-jank 60fps) */}
+            <line
+              ref={metroCursorRef}
+              data-left-start={leftStart}
+              data-plot-w={plotW}
+              x1={leftStart}
+              y1={12}
+              x2={leftStart}
+              y2={svgH - 12}
+              stroke="#F2B705"
+              strokeWidth="2"
+              strokeOpacity="0.85"
+              style={{ display: 'none' }}
+            />
 
             {/* All phrase steps */}
             {phrase.steps.map((st) => {
@@ -672,8 +674,25 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
   const [metroRunning, setMetroRunning] = useState(false);
   const [metroPhase, setMetroPhase] = useState<'idle' | 'count-in' | 'playing'>('idle');
   const [metroCountInBeat, setMetroCountInBeat] = useState(0); // 1..4
-  const [metroBeatPos, setMetroBeatPos] = useState<number | null>(null);
   const [metroCurrentBeatNum, setMetroCurrentBeatNum] = useState(1);
+  const metroBeatPosRef = useRef<number | null>(null);
+  const metroCursorLineRef = useRef<SVGLineElement | null>(null);
+
+  const updateMetroCursorDom = useCallback((beatPos: number | null, totalBeats: number) => {
+    metroBeatPosRef.current = beatPos;
+    const line = metroCursorLineRef.current;
+    if (!line) return;
+    if (beatPos === null || beatPos < 0 || beatPos > totalBeats || totalBeats <= 0) {
+      line.style.display = 'none';
+      return;
+    }
+    const leftStart = Number(line.dataset.leftStart ?? 90);
+    const plotW = Number(line.dataset.plotW ?? 600);
+    const x = leftStart + (beatPos / totalBeats) * plotW;
+    line.setAttribute('x1', x.toFixed(1));
+    line.setAttribute('x2', x.toFixed(1));
+    line.style.display = '';
+  }, []);
 
   // Delayed gentle hint + wrong-note staff feedback
   const [hintRevealed, setHintRevealed] = useState(false);
@@ -748,13 +767,9 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
           intervalSlowPlay
         );
       } else if (autoPlay && intervalConfig.subMode === 'read-play' && liveAudioEngine) {
-        // Play just the anchor root tone gently as pitch reference
-        liveAudioEngine.noteOn(q.rootMidi, 0.72);
-        const tid = window.setTimeout(() => liveAudioEngine.noteOff(q.rootMidi), 450);
-        cancelAudioRef.current = () => {
-          window.clearTimeout(tid);
-          liveAudioEngine.noteOff(q.rootMidi);
-        };
+        // Play just the anchor root tone gently on the independent prompt bus
+        liveAudioEngine.scheduleNoteAt(q.rootMidi, 0.72, 0, 0.48);
+        cancelAudioRef.current = null;
       }
     },
     [clearScheduledAdvance, intervalConfig, intervalSlowPlay, liveAudioEngine, weakStats]
@@ -802,7 +817,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
       if (keepMetroStopped) {
         setMetroRunning(false);
         setMetroPhase('idle');
-        setMetroBeatPos(null);
+        updateMetroCursorDom(null, p.totalBeats);
       }
       setFeedbackTone('neutral');
       setFeedbackMsg(
@@ -834,7 +849,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
     setSessionWeakNotes([]);
     setMetroRunning(false);
     setMetroPhase('idle');
-    setMetroBeatPos(null);
+    updateMetroCursorDom(null, 1);
 
     if (mode === 'intervals') {
       spawnNextInterval(true);
@@ -902,12 +917,8 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
     if (!intervalQuestion) return;
     cancelAudioRef.current?.();
     if (intervalConfig.subMode === 'read-play') {
-      liveAudioEngine?.noteOn(intervalQuestion.rootMidi, 0.72);
-      const tid = window.setTimeout(() => liveAudioEngine?.noteOff(intervalQuestion.rootMidi), 450);
-      cancelAudioRef.current = () => {
-        window.clearTimeout(tid);
-        liveAudioEngine?.noteOff(intervalQuestion.rootMidi);
-      };
+      liveAudioEngine?.scheduleNoteAt(intervalQuestion.rootMidi, 0.72, 0, 0.48);
+      cancelAudioRef.current = null;
       return;
     }
     cancelAudioRef.current = playIntervalAudioPrompt(
@@ -934,11 +945,13 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
     const startPerf = performance.now();
     let lastCountInBeat = 0;
     let lastPlayingBeat = -1;
+    let enteredPlaying = false;
+    let lastActiveStepIdx = -1;
     let rafId = 0;
 
     setMetroPhase('count-in');
     setMetroCountInBeat(1);
-    setMetroBeatPos(0);
+    updateMetroCursorDom(0, phrase.totalBeats);
 
     const tick = (now: number) => {
       rafId = requestAnimationFrame(tick);
@@ -986,6 +999,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
           }
         }
 
+        metroOutcomesRef.current = finalOutcomes;
         if (newlyMissed > 0) {
           setMistakeCount((c) => c + newlyMissed);
           setStreak(0);
@@ -995,13 +1009,16 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
         setPhraseStepOutcomes(finalOutcomes);
         setMetroRunning(false);
         setMetroPhase('idle');
-        setMetroBeatPos(null);
+        updateMetroCursorDom(null, phrase.totalBeats);
         setSessionCompleted(true);
         return;
       }
 
-      setMetroPhase('playing');
-      setMetroBeatPos(playBeats);
+      if (!enteredPlaying) {
+        enteredPlaying = true;
+        setMetroPhase('playing');
+      }
+      updateMetroCursorDom(playBeats, phrase.totalBeats);
 
       const globalBeatFloor = Math.floor(playBeats);
       if (globalBeatFloor !== lastPlayingBeat) {
@@ -1044,18 +1061,26 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
       }
 
       if (outcomesChanged) {
+        // Write ref synchronously so subsequent rAF ticks before React commit never double-count misses
+        metroOutcomesRef.current = updatedOutcomes;
         setPhraseStepOutcomes(updatedOutcomes);
         if (missedNoteLabels.length > 0) {
           appendSessionWeak(missedNoteLabels);
           recordStat(missedBatch);
         }
       }
-      setPhraseStepIdx(nextActiveIdx);
+      if (nextActiveIdx !== lastActiveStepIdx) {
+        lastActiveStepIdx = nextActiveIdx;
+        setPhraseStepIdx(nextActiveIdx);
+      }
     };
 
     rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [appendSessionWeak, liveAudioEngine, mode, metroRunning, phrase, recordStat, sightConfig.bpm, sightConfig.subMode]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      updateMetroCursorDom(null, phrase.totalBeats);
+    };
+  }, [appendSessionWeak, liveAudioEngine, mode, metroRunning, phrase, recordStat, sightConfig.bpm, sightConfig.subMode, updateMetroCursorDom]);
 
   // Handle Interval Choice Click (for ear-choice or manual answer)
   const handleSelectIntervalChoice = useCallback(
@@ -1366,15 +1391,16 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
 
       // 4. SIGHT-READING PHRASE METRONOME INPUT
       if (mode === 'sight-reading' && sightConfig.subMode === 'phrase-metro' && phrase) {
-        if (!metroRunning || metroPhase !== 'playing' || metroBeatPos === null) {
+        const curBeatPos = metroBeatPosRef.current;
+        if (!metroRunning || metroPhase !== 'playing' || curBeatPos === null) {
           return true;
         }
-        // Find matching step within ±0.65 beats of metroBeatPos
+        // Find matching step within ±0.65 beats of curBeatPos
         let matchedSt: (typeof phrase.steps)[number] | null = null;
         for (let i = Math.max(0, phraseStepIdx - 2); i < Math.min(phrase.steps.length, phraseStepIdx + 3); i++) {
           const st = phrase.steps[i];
           const stBeat = st.barIndex * phrase.beatsPerBar + st.beatOffset;
-          if (Math.abs(stBeat - metroBeatPos) <= 0.65 && st.midis.includes(midi)) {
+          if (Math.abs(stBeat - curBeatPos) <= 0.65 && st.midis.includes(midi)) {
             matchedSt = st;
             break;
           }
@@ -1387,9 +1413,10 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
           }
           setForStep.add(midi);
           const allHit = matchedSt.midis.every((m) => setForStep!.has(m));
-          if (allHit && phraseStepOutcomes[matchedSt.stepIndex] === 'pending') {
-            const nextOutcomes = [...phraseStepOutcomes];
+          if (allHit && metroOutcomesRef.current[matchedSt.stepIndex] === 'pending') {
+            const nextOutcomes = [...metroOutcomesRef.current];
             nextOutcomes[matchedSt.stepIndex] = 'hit';
+            metroOutcomesRef.current = nextOutcomes;
             setPhraseStepOutcomes(nextOutcomes);
             setHitCount((c) => c + 1);
             setStreak((s) => {
@@ -1443,7 +1470,6 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
     intervalConfig.subMode,
     intervalQuestion,
     intervalSolved,
-    metroBeatPos,
     metroPhase,
     metroRunning,
     mode,
@@ -1469,7 +1495,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
         if (metroRunning) {
           setMetroRunning(false);
           setMetroPhase('idle');
-          setMetroBeatPos(null);
+          updateMetroCursorDom(null, phrase?.totalBeats ?? 1);
         } else {
           spawnNextPhrase(false);
           setMetroRunning(true);
@@ -1484,8 +1510,10 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
     handleReplayInterval,
     metroRunning,
     mode,
+    phrase?.totalBeats,
     sightConfig.subMode,
     spawnNextPhrase,
+    updateMetroCursorDom,
   ]);
 
   // Normalize keyboard config for drills so concert-pitch sight-reading always aligns 1:1 with clickable keys
@@ -2120,7 +2148,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
                   if (metroRunning) {
                     setMetroRunning(false);
                     setMetroPhase('idle');
-                    setMetroBeatPos(null);
+                    updateMetroCursorDom(null, phrase?.totalBeats ?? 1);
                   } else {
                     spawnNextPhrase(false);
                     setMetroRunning(true);
@@ -2166,7 +2194,7 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
           phrase={phrase}
           activeStepIndex={phraseStepIdx}
           stepOutcomes={phraseStepOutcomes}
-          metroBeatPos={metroBeatPos}
+          metroCursorRef={metroCursorLineRef}
           singleGroupNotes={singleStaffNotes}
           hideTargetHint={
             mode === 'intervals' &&
@@ -2289,6 +2317,17 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
                     st.totalReactionMs > 0
                       ? Math.round(st.totalReactionMs / Math.max(1, st.attempts))
                       : null;
+                  const CHORD_ZH_LABELS: Record<string, string> = {
+                    maj: '大三和弦',
+                    min: '小三和弦',
+                    dim: '减三和弦',
+                    aug: '增三和弦',
+                    sus4: '挂四和弦',
+                    maj7: '大七和弦',
+                    min7: '小七和弦',
+                    dom7: '属七和弦',
+                    m7b5: '半减七和弦',
+                  };
                   const statDisplayLabel =
                     st.kind === 'interval'
                       ? (() => {
@@ -2296,6 +2335,10 @@ export const DrillPracticeStage: React.FC<DrillPracticeStageProps> = ({
                           const spec = Number.isFinite(semi) ? getIntervalSpec(semi) : undefined;
                           return spec ? getIntervalName(spec, locale) : st.label;
                         })()
+                      : st.kind === 'chord'
+                      ? locale === 'cn'
+                        ? CHORD_ZH_LABELS[st.key.split(':')[1] ?? ''] ?? st.label
+                        : st.label
                       : st.label;
                   return (
                     <div

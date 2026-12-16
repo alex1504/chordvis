@@ -106,6 +106,7 @@ export interface MidiMessageCallbacks {
   onNoteOff: (midi: number, source: 'midi' | 'qwerty' | 'pointer') => void;
   onSustainChange?: (pressed: boolean) => void;
   onDevicesChange?: (devices: MidiInputDeviceInfo[]) => void;
+  onSelectedDeviceChange?: (deviceId: string | 'all') => void;
   onStatusChange?: (status: 'unsupported' | 'denied' | 'ready' | 'idle', message?: string) => void;
 }
 
@@ -177,20 +178,34 @@ export class WebMidiController {
     }
     this.activeInputs = [];
 
-    const devices: MidiInputDeviceInfo[] = [];
+    const connectedInputs: MIDIInput[] = [];
     this.access.inputs.forEach((input) => {
-      devices.push({
-        id: input.id,
-        name: input.name || tl('MIDI 键盘设备', 'MIDI Keyboard'),
-        manufacturer: input.manufacturer || '',
-        state: input.state,
-      });
+      if (input.state === 'connected') {
+        connectedInputs.push(input);
+      }
+    });
 
+    if (
+      this.selectedDeviceId !== 'all' &&
+      !connectedInputs.some((inp) => inp.id === this.selectedDeviceId)
+    ) {
+      this.selectedDeviceId = 'all';
+      this.callbacks.onSelectedDeviceChange?.('all');
+    }
+
+    const devices: MidiInputDeviceInfo[] = connectedInputs.map((input) => ({
+      id: input.id,
+      name: input.name || tl('MIDI 键盘设备', 'MIDI Keyboard'),
+      manufacturer: input.manufacturer || '',
+      state: input.state,
+    }));
+
+    for (const input of connectedInputs) {
       if (this.selectedDeviceId === 'all' || this.selectedDeviceId === input.id) {
         input.onmidimessage = (ev: MIDIMessageEvent) => this.handleMidiMessage(ev);
         this.activeInputs.push(input);
       }
-    });
+    }
 
     this.callbacks.onDevicesChange?.(devices);
   }
