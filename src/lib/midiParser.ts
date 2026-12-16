@@ -86,7 +86,19 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
 
   // Handle ticks per quarter note vs SMPTE timecode
   const isSmpte = (division & 0x8000) !== 0;
-  const ticksPerQuarter = isSmpte ? 480 : division & 0x7fff || 480;
+  let smpteTicksPerSec = 0;
+  let ticksPerQuarter = 480;
+  if (isSmpte) {
+    // Upper byte is negative two's-complement FPS (-24, -25, -29 => 29.97 drop-frame, -30)
+    const rawFps = ((division >> 8) & 0xff) - 256;
+    const smpteFps = rawFps === -29 ? 29.97 : Math.max(1, -rawFps);
+    const ticksPerFrame = Math.max(1, division & 0xff);
+    smpteTicksPerSec = smpteFps * ticksPerFrame;
+    // Equivalent ticks per quarter note at 120 BPM (0.5s per quarter) for metadata fallback
+    ticksPerQuarter = Math.max(1, Math.round(smpteTicksPerSec * 0.5));
+  } else {
+    ticksPerQuarter = division & 0x7fff || 480;
+  }
 
   const tempoEvents: RawTempoEvent[] = [{ tick: 0, microsecondsPerQuarter: 500000 }]; // 120 BPM default
   const rawSpans: RawNoteSpan[] = [];
@@ -279,6 +291,9 @@ export function parseMidiFile(bytes: Uint8Array, fallbackName = 'Untitled MIDI')
   }
 
   const tickToSeconds = (tick: number): number => {
+    if (isSmpte && smpteTicksPerSec > 0) {
+      return tick / smpteTicksPerSec;
+    }
     let low = 0;
     let high = cleanTempos.length - 1;
     let idx = 0;

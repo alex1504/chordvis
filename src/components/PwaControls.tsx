@@ -7,44 +7,73 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
+// Module-level singleton store so beforeinstallprompt is never lost across view/route switches
+let globalDeferredPrompt: BeforeInstallPromptEvent | null = null;
+let globalIsInstalled = false;
+let globalListenersAttached = false;
+const pwaListeners = new Set<() => void>();
+
+function notifyPwaListeners() {
+  pwaListeners.forEach((fn) => fn());
+}
+
+function initGlobalPwaListeners() {
+  if (globalListenersAttached || typeof window === 'undefined') return;
+  globalListenersAttached = true;
+
+  globalIsInstalled =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+
+  window.addEventListener('beforeinstallprompt', (e: Event) => {
+    e.preventDefault();
+    globalDeferredPrompt = e as BeforeInstallPromptEvent;
+    notifyPwaListeners();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    globalIsInstalled = true;
+    globalDeferredPrompt = null;
+    notifyPwaListeners();
+  });
+}
+
+// Attach immediately on module import so early browser events are captured even on views without TopNavHeader
+initGlobalPwaListeners();
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
+    () => globalDeferredPrompt
+  );
+  const [isInstalled, setIsInstalled] = useState(() => globalIsInstalled);
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
-    const standalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
-    setIsInstalled(standalone);
+    initGlobalPwaListeners();
 
     const ios =
       /iPad|iPhone|iPod/.test(navigator.userAgent) &&
       !(window as unknown as { MSStream?: unknown }).MSStream;
     setIsIOS(ios);
 
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
+    const sync = () => {
+      setDeferredPrompt(globalDeferredPrompt);
+      setIsInstalled(globalIsInstalled);
     };
-    const onAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
-    window.addEventListener('appinstalled', onAppInstalled);
+    sync();
+    pwaListeners.add(sync);
     return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      window.removeEventListener('appinstalled', onAppInstalled);
+      pwaListeners.delete(sync);
     };
   }, []);
 
   const promptInstall = async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    setDeferredPrompt(null);
+    const promptEvent = globalDeferredPrompt;
+    if (!promptEvent) return false;
+    await promptEvent.prompt();
+    const { outcome } = await promptEvent.userChoice;
+    globalDeferredPrompt = null;
+    notifyPwaListeners();
     return outcome === 'accepted';
   };
 
@@ -74,11 +103,13 @@ export const PWAInstallButton: React.FC = () => {
             setShowIOSGuide(true);
           }
         }}
-        className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#F2B705]/40 bg-[#F2B705]/10 text-[#F2B705] hover:bg-[#F2B705]/20 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+        className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border border-[#F2B705]/40 bg-[#F2B705]/10 text-[#F2B705] hover:bg-[#F2B705]/20 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
         title={L('安装为离线桌面应用（无网络也能练琴和导出视频）', 'Install offline desktop/home-screen app')}
+        aria-label={L('安装离线版', 'Install App')}
       >
-        <Download className="w-3.5 h-3.5" />
-        <span>{L('安装离线版', 'Install App')}</span>
+        <Download className="w-3.5 h-3.5 shrink-0" />
+        <span className="hidden sm:inline">{L('安装离线版', 'Install App')}</span>
+        <span className="sm:hidden text-[11px]">{L('安装', 'Install')}</span>
       </button>
 
       {showIOSGuide && (

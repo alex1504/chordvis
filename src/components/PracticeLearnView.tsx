@@ -54,6 +54,7 @@ import {
   getVisualSemitoneShift,
 } from '../lib/presets';
 import { VisualizerEngine } from '../lib/visualizerEngine';
+import { findBarIndexForTime, getMidiBarBoundaries } from '../lib/scoreNotation';
 import { getStoredInstrumentId, saveStoredInstrumentId } from '../lib/instruments';
 import {
   clearAllPracticeRecords,
@@ -387,7 +388,9 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
 
   // Right inspector tab & collapse state
   const [rightTab, setRightTab] = useState<'mode' | 'loop' | 'device'>('mode');
-  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth < 1024
+  );
   const [compactHeader, setCompactHeader] = useState(false);
   const [projectActionNotice, setProjectActionNotice] = useState<{ cn: string; en: string } | null>(
     null
@@ -915,13 +918,12 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     void getAllPracticeRecords().then(setPracticeRecords);
   }, []);
 
-  const barDurationSec = useMemo(() => {
-    const bpm = Math.max(30, activeParsedMidi.bpm || 120);
-    const beatsPerBar = Math.max(1, activeParsedMidi.timeSignature?.[0] || 4);
-    return (60 / bpm) * beatsPerBar;
-  }, [activeParsedMidi.bpm, activeParsedMidi.timeSignature]);
-  const barDurationSecRef = useRef(barDurationSec);
-  barDurationSecRef.current = barDurationSec;
+  const barBoundaries = useMemo(
+    () => getMidiBarBoundaries(activeParsedMidi),
+    [activeParsedMidi]
+  );
+  const barBoundariesRef = useRef(barBoundaries);
+  barBoundariesRef.current = barBoundaries;
 
   const persistCurrentPracticeSession = useCallback(async (force = false) => {
     if (sessionSavedRef.current) return;
@@ -952,8 +954,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
   }, [isCompleted, persistCurrentPracticeSession]);
 
   const recordBarMistake = useCallback((atSec: number) => {
-    const bDur = Math.max(0.5, barDurationSecRef.current);
-    const barIdx = Math.max(0, Math.floor(atSec / bDur));
+    const barIdx = findBarIndexForTime(barBoundariesRef.current, atSec);
     setBarMistakes((prev) => ({
       ...prev,
       [barIdx]: (prev[barIdx] ?? 0) + 1,
@@ -962,11 +963,14 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
 
   const handleFocusWeakBar = useCallback(
     (barIdx: number) => {
-      const bDur = Math.max(0.5, barDurationSecRef.current);
-      const startSec = Math.max(0, Number((barIdx * bDur - 0.35).toFixed(2)));
+      const bounds = barBoundariesRef.current;
+      const barStart = bounds[barIdx] ?? 0;
+      const barEnd =
+        bounds[barIdx + 1] ?? Math.min(parsedMidiRef.current.duration, barStart + 2);
+      const startSec = Math.max(0, Number((barStart - 0.35).toFixed(2)));
       const endSec = Math.min(
         parsedMidiRef.current.duration,
-        Number(((barIdx + 1) * bDur + 0.35).toFixed(2))
+        Number((barEnd + 0.35).toFixed(2))
       );
       if (endSec <= startSec + 0.3) return;
       setLoopA(startSec);
@@ -2608,12 +2612,18 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                       }}
                     />
                   )}
-                  {/* Mistake Heatmap markers (click any hot bar to loop it) */}
+                  {/* Mistake Heatmap markers aligned to tempoMap measure boundaries */}
                   {Object.entries(barMistakes).map(([barStr, count]) => {
                     const barIdx = Number(barStr);
                     const totalDur = Math.max(1, activeParsedMidi.duration);
-                    const leftPct = Math.min(99, (barIdx * barDurationSec / totalDur) * 100);
-                    const widthPct = Math.max(1.2, Math.min(100 - leftPct, (barDurationSec / totalDur) * 100));
+                    const barStart = barBoundaries[barIdx] ?? 0;
+                    const barEnd =
+                      barBoundaries[barIdx + 1] ?? Math.min(totalDur, barStart + 2);
+                    const leftPct = Math.min(99, (barStart / totalDur) * 100);
+                    const widthPct = Math.max(
+                      1.2,
+                      Math.min(100 - leftPct, ((barEnd - barStart) / totalDur) * 100)
+                    );
                     const isHot = count >= 3;
                     return (
                       <button
@@ -2707,6 +2717,19 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
           )}
         </button>
 
+        {/* Mobile Floating Drawer Trigger when Collapsed */}
+        {rightPanelCollapsed && (
+          <button
+            type="button"
+            onClick={() => setRightPanelCollapsed(false)}
+            className="lg:hidden fixed bottom-4 right-4 z-30 flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#11131B]/95 border border-[#F2B705]/50 text-[#F2B705] text-xs font-semibold shadow-2xl backdrop-blur-md"
+            aria-label={L('展开练琴控制面板', 'Open practice controls')}
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>{L('练琴设置', 'Controls')}</span>
+          </button>
+        )}
+
         {/* Right Panel: Practice Control Dock (304px on laptops, 344px on wide desktops; hides song-only Loop tab in drills) */}
         <div
           className={`transition-[width] duration-300 ease-out ${
@@ -2760,7 +2783,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
             })}
           </div>
 
-          <div className="flex-1 lg:overflow-y-auto studio-scroll p-4 space-y-4">
+          <div className="flex-1 overflow-y-auto studio-scroll p-4 space-y-4">
             {/* TAB 1: Track + Practice Mode + Mode Settings */}
             {rightTab === 'mode' && (
               <>

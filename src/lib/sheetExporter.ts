@@ -260,11 +260,36 @@ function drawMeasureCell(
   ctx.textBaseline = 'top';
   ctx.fillText(`${measure.barNumber}`, x + 10, y + 8);
 
-  const primaryChord = measure.chords.find((c) => c.symbol && c.symbol !== 'N.C.');
-  if (primaryChord) {
+  // Render up to 3 distinct chords per measure at beat-proportional positions
+  const barDurForChords = Math.max(0.1, measure.endTime - measure.startTime);
+  const distinctChords: { symbol: string; normX: number }[] = [];
+  for (const c of measure.chords) {
+    if (!c.symbol || c.symbol === 'N.C.') continue;
+    const prev = distinctChords[distinctChords.length - 1];
+    if (prev && prev.symbol === c.symbol) continue;
+    const normX = Math.max(0, Math.min(0.85, (c.time - measure.startTime) / barDurForChords));
+    distinctChords.push({ symbol: c.symbol, normX });
+    if (distinctChords.length >= 3) break;
+  }
+  if (distinctChords.length > 0) {
     ctx.fillStyle = pal.chord;
-    ctx.font = '700 18px "Outfit", "Plus Jakarta Sans", sans-serif';
-    ctx.fillText(primaryChord.symbol, x + 40, y + 5);
+    ctx.font =
+      distinctChords.length > 1
+        ? '700 16px "Outfit", "Plus Jakarta Sans", sans-serif'
+        : '700 18px "Outfit", "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    let minNextX = x + 38;
+    const maxRightX = x + w - 8;
+    for (let i = 0; i < distinctChords.length; i++) {
+      const ch = distinctChords[i];
+      const desiredX = i === 0 ? x + 38 : x + 18 + ch.normX * Math.max(40, w - 36);
+      const drawX = Math.max(minNextX, desiredX);
+      const textW = ctx.measureText(ch.symbol).width;
+      if (drawX + textW > maxRightX && i > 0) break;
+      ctx.fillText(ch.symbol, drawX, y + 6);
+      minNextX = drawX + textW + 10;
+    }
   }
 
   const lineGap = 7;
@@ -296,6 +321,8 @@ function drawMeasureCell(
     const barDur = Math.max(0.1, measure.endTime - measure.startTime);
     const plotW = Math.max(40, w - 36);
     const seenSlots = new Set<string>();
+    const minStaffY = trebleTop - 22;
+    const maxStaffY = bassTop + 4 * lineGap + 22;
     for (const note of measure.notes) {
       const normX = Math.max(0, Math.min(0.96, (note.time - measure.startTime) / barDur));
       const slotKey = `${Math.round(normX * 16)}_${note.midi}`;
@@ -303,22 +330,74 @@ function drawMeasureCell(
       seenSlots.add(slotKey);
 
       const info = midiToKeySigStaffNote(note.midi, tonicPc);
-      const isTreble = note.midi >= 60;
+      // Hand-aware clef assignment within comfortable ledger range (RH down to G3=55, LH up to E4=64)
+      const isTreble =
+        note.hand === 'right'
+          ? note.midi >= 55
+          : note.hand === 'left'
+          ? note.midi > 64
+          : note.midi >= 60;
       const nx = x + 18 + normX * plotW;
 
-      const ny = isTreble
-        ? trebleTop + 4 * lineGap - (info.diatonicStep - 2) * (lineGap / 2)
-        : bassTop - (info.diatonicStep - -2) * (lineGap / 2);
+      const stepToY = (step: number): number =>
+        isTreble
+          ? trebleTop + 4 * lineGap - (step - 2) * (lineGap / 2)
+          : bassTop - (step - -2) * (lineGap / 2);
 
-      const clampedY = Math.max(trebleTop - 16, Math.min(bassTop + 4 * lineGap + 16, ny));
+      const ny = stepToY(info.diatonicStep);
+      const clampedY = Math.max(minStaffY, Math.min(maxStaffY, ny));
 
-      if (info.diatonicStep === 0) {
-        ctx.strokeStyle = pal.staffLine;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(nx - 7, clampedY);
-        ctx.lineTo(nx + 7, clampedY);
-        ctx.stroke();
+      // Draw all required upper and lower ledger lines (even diatonic steps outside the 5 staff lines)
+      ctx.strokeStyle = pal.staffLine;
+      ctx.lineWidth = 1;
+      if (isTreble) {
+        if (info.diatonicStep >= 12) {
+          const maxStep = Math.min(20, info.diatonicStep);
+          for (let s = 12; s <= maxStep; s += 2) {
+            const ly = stepToY(s);
+            if (ly >= minStaffY && ly <= maxStaffY) {
+              ctx.beginPath();
+              ctx.moveTo(nx - 7, ly);
+              ctx.lineTo(nx + 7, ly);
+              ctx.stroke();
+            }
+          }
+        } else if (info.diatonicStep <= 0) {
+          const minStep = Math.max(-6, info.diatonicStep);
+          for (let s = 0; s >= minStep; s -= 2) {
+            const ly = stepToY(s);
+            if (ly >= minStaffY && ly <= maxStaffY) {
+              ctx.beginPath();
+              ctx.moveTo(nx - 7, ly);
+              ctx.lineTo(nx + 7, ly);
+              ctx.stroke();
+            }
+          }
+        }
+      } else {
+        if (info.diatonicStep >= 0) {
+          const maxStep = Math.min(6, info.diatonicStep);
+          for (let s = 0; s <= maxStep; s += 2) {
+            const ly = stepToY(s);
+            if (ly >= minStaffY && ly <= maxStaffY) {
+              ctx.beginPath();
+              ctx.moveTo(nx - 7, ly);
+              ctx.lineTo(nx + 7, ly);
+              ctx.stroke();
+            }
+          }
+        } else if (info.diatonicStep <= -12) {
+          const minStep = Math.max(-20, info.diatonicStep);
+          for (let s = -12; s >= minStep; s -= 2) {
+            const ly = stepToY(s);
+            if (ly >= minStaffY && ly <= maxStaffY) {
+              ctx.beginPath();
+              ctx.moveTo(nx - 7, ly);
+              ctx.lineTo(nx + 7, ly);
+              ctx.stroke();
+            }
+          }
+        }
       }
 
       ctx.fillStyle = note.hand === 'left' ? pal.lhNote : pal.rhNote;
@@ -326,15 +405,16 @@ function drawMeasureCell(
       ctx.ellipse(nx, clampedY, 4.4, 3.2, -0.35, 0, Math.PI * 2);
       ctx.fill();
 
+      const stemUp = isTreble ? info.diatonicStep < 6 : info.diatonicStep <= -6;
       ctx.strokeStyle = note.hand === 'left' ? pal.lhNote : pal.rhNote;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
-      if (isTreble) {
+      if (stemUp) {
         ctx.moveTo(nx + 4, clampedY);
-        ctx.lineTo(nx + 4, clampedY - 18);
+        ctx.lineTo(nx + 4, clampedY - 17);
       } else {
         ctx.moveTo(nx - 4, clampedY);
-        ctx.lineTo(nx - 4, clampedY + 18);
+        ctx.lineTo(nx - 4, clampedY + 17);
       }
       ctx.stroke();
 
@@ -432,12 +512,21 @@ function renderScorePageCanvas(params: {
   const contentH = headerH + rows * rowH + Math.max(0, rows - 1) * rowGap + footerH;
   const canvasH = fixedA4Height ? Math.max(fixedA4Height, contentH) : contentH;
 
+  // Guard against Safari / iOS WebKit ~16.7M max canvas pixel area limit on very tall full-score PNGs
+  const MAX_SAFE_CANVAS_PIXELS = 14_000_000;
+  const rawPixels = canvasW * canvasH;
+  const safeScale =
+    rawPixels > MAX_SAFE_CANVAS_PIXELS ? Math.sqrt(MAX_SAFE_CANVAS_PIXELS / rawPixels) : 1;
+
   const canvas = document.createElement('canvas');
-  canvas.width = canvasW;
-  canvas.height = canvasH;
+  canvas.width = Math.max(800, Math.floor(canvasW * safeScale));
+  canvas.height = Math.max(600, Math.floor(canvasH * safeScale));
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error(tl('无法创建乐谱导出画布', 'Failed to create score export canvas'));
+  }
+  if (safeScale < 1) {
+    ctx.scale(canvas.width / canvasW, canvas.height / canvasH);
   }
 
   ctx.fillStyle = pal.bg;
@@ -544,7 +633,7 @@ export function renderPaginatedScoreCanvases(
   const resolvedTitle = title.trim() || parsedMidi.name || 'Untitled Score';
 
   const score = analyzeMidiMeasureScore(parsedMidi, tonicPc, {
-    chordGranularity: 'bar',
+    chordGranularity: 'half-bar',
     taiwanVoice: 'grand',
     semitoneShift: visualShift,
   });
@@ -615,7 +704,7 @@ export function renderFullScoreCanvas(
   const resolvedTitle = title.trim() || parsedMidi.name || 'Untitled Score';
 
   const score = analyzeMidiMeasureScore(parsedMidi, tonicPc, {
-    chordGranularity: 'bar',
+    chordGranularity: 'half-bar',
     taiwanVoice: 'grand',
     semitoneShift: visualShift,
   });

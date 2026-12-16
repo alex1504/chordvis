@@ -235,7 +235,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
   const [loopClip, setLoopClip] = useState(false);
 
   // Cinema fullscreen & UI modals
-  const [cinemaMode, setCinemaMode] = useState(false);
+  const [cinemaMode, setCinemaMode] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth < 1024
+  );
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
 
@@ -416,28 +418,12 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     let cancelled = false;
     if (project.customAudioBytes && project.customAudioBytes.byteLength > 0) {
       setLoadedCustomAudioBytes(project.customAudioBytes);
-      void customPlayer
-        .loadBytes(project.customAudioBytes)
-        .then((dur) => {
-          if (!cancelled) setCustomAudioDuration(dur);
-        })
-        .catch(() => {
-          if (!cancelled) setCustomAudioDuration(null);
-        });
     } else if (project.hasCustomAudio) {
       setLoadedCustomAudioBytes(undefined);
       setCustomAudioDuration(null);
       void loadProjectAudioBytes(project.id).then((bytes) => {
         if (cancelled || !bytes) return;
         setLoadedCustomAudioBytes(bytes);
-        void customPlayer
-          .loadBytes(bytes)
-          .then((dur) => {
-            if (!cancelled) setCustomAudioDuration(dur);
-          })
-          .catch(() => {
-            if (!cancelled) setCustomAudioDuration(null);
-          });
       });
     } else {
       setLoadedCustomAudioBytes(undefined);
@@ -464,20 +450,28 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     audioRef.current?.setInstrument(normalizeInstrumentId(config.instrumentId));
   }, [config.instrumentId]);
 
-  // Reload custom audio buffer when loadedCustomAudioBytes changes on same project
+  // Single authoritative loader for custom audio track (avoids double decoding on project open)
   useEffect(() => {
     const player = customAudioPlayerRef.current;
     if (!player) return;
+    let cancelled = false;
     if (loadedCustomAudioBytes && loadedCustomAudioBytes.byteLength > 0) {
       void player
         .loadBytes(loadedCustomAudioBytes)
-        .then((dur) => setCustomAudioDuration(dur))
-        .catch(() => setCustomAudioDuration(null));
+        .then((dur) => {
+          if (!cancelled) setCustomAudioDuration(dur);
+        })
+        .catch(() => {
+          if (!cancelled) setCustomAudioDuration(null);
+        });
     } else {
       void player.loadBytes(null);
       setCustomAudioDuration(null);
     }
-  }, [loadedCustomAudioBytes]);
+    return () => {
+      cancelled = true;
+    };
+  }, [loadedCustomAudioBytes, project.id]);
 
   // Close More menu on outside click
   useEffect(() => {
@@ -576,6 +570,40 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     },
     [onUpdateProject]
   );
+
+  const flushPendingSave = useCallback(
+    (forceWithThumbnail = false) => {
+      const hasPending = saveTimeoutRef.current !== null;
+      if (saveTimeoutRef.current !== null) {
+        window.clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      if (!hasPending && !forceWithThumbnail) return;
+      const thumb = forceWithThumbnail
+        ? captureStageThumbnail(stageCanvasRef.current) ?? projectRef.current.thumbnailDataUrl
+        : projectRef.current.thumbnailDataUrl;
+      void onUpdateProject({
+        ...projectRef.current,
+        name: localNameRef.current.trim() || projectRef.current.name,
+        config: configRef.current,
+        thumbnailDataUrl: thumb,
+        updatedAt: Date.now(),
+      });
+    },
+    [onUpdateProject]
+  );
+
+  // Flush any pending debounced edits on tab close / reload or component unmount
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      flushPendingSave(false);
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      flushPendingSave(false);
+    };
+  }, [flushPendingSave]);
 
   const commitConfigChange = useCallback(
     (updater: (prev: VisualizerConfig) => VisualizerConfig, coalesceKey?: string) => {
@@ -1688,20 +1716,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             onClick={() => {
               stopAllAudio();
               setIsPlaying(false);
-              if (saveTimeoutRef.current !== null) {
-                window.clearTimeout(saveTimeoutRef.current);
-                saveTimeoutRef.current = null;
-              }
-              const freshThumb =
-                captureStageThumbnail(stageCanvasRef.current) ??
-                projectRef.current.thumbnailDataUrl;
-              void onUpdateProject({
-                ...projectRef.current,
-                name: localNameRef.current.trim() || projectRef.current.name,
-                config: configRef.current,
-                thumbnailDataUrl: freshThumb,
-                updatedAt: Date.now(),
-              });
+              flushPendingSave(true);
               onBack();
             }}
             className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
@@ -1846,6 +1861,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
             onClick={() => {
               stopAllAudio();
               setIsPlaying(false);
+              flushPendingSave(false);
               onOpenInPractice();
             }}
             className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 hover:text-white border border-white/[0.1] hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0"
@@ -1875,6 +1891,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                     setIsMoreMenuOpen(false);
                     stopAllAudio();
                     setIsPlaying(false);
+                    flushPendingSave(false);
                     onOpenInPractice();
                   }}
                   className="sm:hidden w-full px-3.5 py-2 text-left text-zinc-200 hover:bg-white/[0.06] flex items-center gap-2.5"
@@ -2215,11 +2232,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         <button
           type="button"
           onClick={() => setCinemaMode((v) => !v)}
-          style={{ right: cinemaMode ? 0 : 352 }}
           className={`hidden lg:flex items-center justify-center absolute top-1/2 -translate-y-1/2 z-30 h-14 rounded-l-xl border border-r-0 backdrop-blur-md shadow-lg transition-[right,background-color,border-color,color,width] duration-300 ease-out group ${
             cinemaMode
-              ? 'w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
-              : 'w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
+              ? 'right-0 w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
+              : 'lg:right-[316px] 2xl:right-[352px] w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
           }`}
           title={
             cinemaMode
@@ -2240,17 +2256,30 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           )}
         </button>
 
-        {/* Right Parameter Inspector Sidebar (Smooth Rightward Collapse on Desktop, Scrollable Split Pane on < lg) */}
+        {/* Mobile Floating Drawer Trigger when Collapsed */}
+        {cinemaMode && (
+          <button
+            type="button"
+            onClick={() => setCinemaMode(false)}
+            className="lg:hidden fixed bottom-16 right-4 z-30 flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#11131B]/95 border border-[#F2B705]/50 text-[#F2B705] text-xs font-semibold shadow-2xl backdrop-blur-md"
+            aria-label={L('展开参数面板', 'Open parameter controls')}
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>{L('调参面板', 'Controls')}</span>
+          </button>
+        )}
+
+        {/* Right Parameter Inspector Sidebar (316px laptop / 352px wide desktop, Collapsible Drawer on < lg) */}
         <div
           className={`transition-[width] duration-300 ease-out ${
             cinemaMode
               ? 'hidden lg:block lg:w-0 lg:shrink-0 overflow-hidden'
-              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[352px] lg:h-full overflow-hidden lg:overflow-visible'
+              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[316px] 2xl:w-[352px] lg:h-full overflow-hidden lg:overflow-visible'
           }`}
         >
         <aside
           aria-hidden={cinemaMode}
-          className={`w-full lg:w-[352px] h-full border-t lg:border-t-0 lg:border-l border-white/[0.08] bg-[#0E1017] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
+          className={`w-full lg:w-[316px] 2xl:w-[352px] h-full border-t lg:border-t-0 lg:border-l border-white/[0.08] bg-[#0E1017] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
             cinemaMode
               ? 'lg:translate-x-full lg:opacity-0 lg:pointer-events-none'
               : 'translate-x-0 opacity-100'
@@ -2371,7 +2400,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
           </div>
 
           {/* Inspector Controls */}
-          <div className="flex-1 lg:overflow-y-auto studio-scroll p-5 space-y-5">
+          <div className="flex-1 overflow-y-auto studio-scroll p-4 2xl:p-5 space-y-5">
             {activeTab === 'visual' && (
               <>
                 {/* One-Click Creator Scene Recipes */}

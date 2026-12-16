@@ -961,9 +961,12 @@ export class MidiAudioEngine {
 export class LivePianoAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
-  private pianoMuteGain: GainNode | null = null;
+  private pianoDryMuteGain: GainNode | null = null;
+  private pianoWetMuteGain: GainNode | null = null;
   private dryBus: GainNode | null = null;
   private wetBus: GainNode | null = null;
+  private playbackDryBus: GainNode | null = null;
+  private playbackWetBus: GainNode | null = null;
   private instrumentId: InstrumentId = DEFAULT_INSTRUMENT_ID;
   private volume = 0.85;
   private muted = false;
@@ -988,8 +991,13 @@ export class LivePianoAudioEngine {
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : this.volume;
 
-      this.pianoMuteGain = this.ctx.createGain();
-      this.pianoMuteGain.gain.value = this.pianoMuted ? 0 : 1;
+      // Live keystroke mute gates (used when hardware direct-monitoring is enabled so live keys don't double-sound,
+      // while Loop Station & preview playback remain audible through playbackDryBus / playbackWetBus)
+      this.pianoDryMuteGain = this.ctx.createGain();
+      this.pianoDryMuteGain.gain.value = this.pianoMuted ? 0 : 1;
+
+      this.pianoWetMuteGain = this.ctx.createGain();
+      this.pianoWetMuteGain.gain.value = this.pianoMuted ? 0 : 1;
 
       this.dryBus = this.ctx.createGain();
       this.dryBus.gain.value = 0.88;
@@ -997,14 +1005,27 @@ export class LivePianoAudioEngine {
       this.wetBus = this.ctx.createGain();
       this.wetBus.gain.value = 0.82;
 
+      this.playbackDryBus = this.ctx.createGain();
+      this.playbackDryBus.gain.value = 0.88;
+
+      this.playbackWetBus = this.ctx.createGain();
+      this.playbackWetBus.gain.value = 0.82;
+
       const convolver = this.ctx.createConvolver();
       convolver.buffer = createReverbImpulse(this.ctx, 1.75, 2.75);
 
-      this.dryBus.connect(compressor);
-      this.wetBus.connect(convolver);
+      // Live keystroke path (gated by pianoMuted)
+      this.dryBus.connect(this.pianoDryMuteGain);
+      this.pianoDryMuteGain.connect(compressor);
+      this.wetBus.connect(this.pianoWetMuteGain);
+      this.pianoWetMuteGain.connect(convolver);
+
+      // Loop Station & preview path (bypasses pianoMuted, still respects masterGain / muted)
+      this.playbackDryBus.connect(compressor);
+      this.playbackWetBus.connect(convolver);
+
       convolver.connect(compressor);
-      compressor.connect(this.pianoMuteGain);
-      this.pianoMuteGain.connect(this.masterGain);
+      compressor.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
@@ -1035,20 +1056,26 @@ export class LivePianoAudioEngine {
 
   public setPianoMuted(pianoMuted: boolean): void {
     this.pianoMuted = pianoMuted;
-    if (this.pianoMuteGain && this.ctx) {
-      this.pianoMuteGain.gain.setTargetAtTime(pianoMuted ? 0 : 1, this.ctx.currentTime, 0.015);
+    if (this.ctx) {
+      const target = pianoMuted ? 0 : 1;
+      if (this.pianoDryMuteGain) {
+        this.pianoDryMuteGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+      }
+      if (this.pianoWetMuteGain) {
+        this.pianoWetMuteGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+      }
     }
   }
 
   public playPreviewNote(midi = 60, velocity = 0.78): void {
     const ctx = this.ensureContext();
-    if (!this.dryBus || !this.wetBus) return;
+    if (!this.playbackDryBus || !this.playbackWetBus) return;
     const play = () => {
-      if (!this.ctx || !this.dryBus || !this.wetBus) return;
+      if (!this.ctx || !this.playbackDryBus || !this.playbackWetBus) return;
       scheduleInstrumentNote(
         this.ctx,
-        this.dryBus,
-        this.wetBus,
+        this.playbackDryBus,
+        this.playbackWetBus,
         this.instrumentId,
         {
           id: 0,
@@ -1081,15 +1108,15 @@ export class LivePianoAudioEngine {
     durationSec = 0.35
   ): void {
     const ctx = this.ensureContext();
-    if (!this.dryBus || !this.wetBus) return;
+    if (!this.playbackDryBus || !this.playbackWetBus) return;
     if (SAMPLED_SPECS[this.instrumentId] && !getLoadedInstrumentSamples(this.instrumentId)) {
       void preloadInstrumentSamples(this.instrumentId, ctx);
     }
     const startTime = ctx.currentTime + Math.max(0, delaySec);
     scheduleInstrumentNote(
       ctx,
-      this.dryBus,
-      this.wetBus,
+      this.playbackDryBus,
+      this.playbackWetBus,
       this.instrumentId,
       {
         id: 0,
@@ -1772,7 +1799,69 @@ export async function renderMidiToAudioBuffer(
 
 // ── CustomAudioTrackPlayer (User-Attached Acoustic/Original Audio Track) ──────
 
+function detectAudioMimeType(bytes: Uint8Array): string {
+  if (bytes.length >= 12) {
+    // RIFF....WAVE
+    if (
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x41 &&
+      bytes[10] === 0x56 &&
+      bytes[11] === 0x45
+    ) {
+      return 'audio/wav';
+    }
+    // ftyp (M4A / MP4)
+    if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+      return 'audio/mp4';
+    }
+  }
+  if (bytes.length >= 4) {
+    // OggS
+    if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+      return 'audio/ogg';
+    }
+    // fLaC
+    if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+      return 'audio/flac';
+    }
+    // EBML / WebM
+    if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+      return 'audio/webm';
+    }
+    // ID3 or MPEG sync word
+    if (
+      (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+      (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
+    ) {
+      return 'audio/mpeg';
+    }
+  }
+  return 'audio/mpeg';
+}
+
+function applyPreservesPitch(el: HTMLAudioElement): void {
+  const extended = el as HTMLAudioElement & {
+    preservesPitch?: boolean;
+    mozPreservesPitch?: boolean;
+    webkitPreservesPitch?: boolean;
+  };
+  extended.preservesPitch = true;
+  extended.mozPreservesPitch = true;
+  extended.webkitPreservesPitch = true;
+}
+
 export class CustomAudioTrackPlayer {
+  // Primary pitch-preserving HTMLAudioElement backend
+  private audioEl: HTMLAudioElement | null = null;
+  private objectUrl: string | null = null;
+  private audioDuration = 0;
+  private delayTimer: number | null = null;
+
+  // WebAudio fallback (if browser cannot load blob in <audio>)
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
   private buffer: AudioBuffer | null = null;
@@ -1780,12 +1869,13 @@ export class CustomAudioTrackPlayer {
 
   private isPlaying = false;
   private songTime = 0;
-  private startAudioCtxTime = 0;
+  private startClockSec = 0;
   private startSongTime = 0;
   private speed = 1;
   private volume = 0.85;
   private muted = false;
   private offsetSec = 0;
+  private loadSeq = 0;
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -1803,31 +1893,146 @@ export class CustomAudioTrackPlayer {
     return this.ctx;
   }
 
+  private clearAudioElement(): void {
+    if (this.delayTimer !== null) {
+      window.clearTimeout(this.delayTimer);
+      this.delayTimer = null;
+    }
+    if (this.audioEl) {
+      try {
+        this.audioEl.pause();
+        this.audioEl.removeAttribute('src');
+        this.audioEl.load();
+      } catch {
+        // Ignore cleanup errors
+      }
+      this.audioEl = null;
+    }
+    if (this.objectUrl) {
+      URL.revokeObjectURL(this.objectUrl);
+      this.objectUrl = null;
+    }
+    this.audioDuration = 0;
+  }
+
   public async loadBytes(bytes: Uint8Array | null | undefined): Promise<number | null> {
+    const mySeq = ++this.loadSeq;
     this.stop();
+    this.clearAudioElement();
+    this.buffer = null;
+
     if (!bytes || bytes.byteLength === 0) {
-      this.buffer = null;
       return null;
     }
-    const ctx = this.ensureContext();
+
+    // Prefer HTMLAudioElement with preservesPitch=true so 0.5x-2.0x speed changes keep natural pitch
+    const mime = detectAudioMimeType(bytes);
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
-    this.buffer = await ctx.decodeAudioData(copy.buffer);
-    return this.buffer.duration;
+    const blobUrl = URL.createObjectURL(new Blob([copy], { type: mime }));
+
+    const loadedViaHtmlAudio = await new Promise<number | null>((resolve) => {
+      const el = new Audio();
+      el.preload = 'auto';
+      el.volume = Math.max(0, Math.min(1, this.volume));
+      el.muted = this.muted;
+      el.playbackRate = this.speed;
+      applyPreservesPitch(el);
+
+      let settled = false;
+      const finish = (dur: number | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        el.onloadedmetadata = null;
+        el.onerror = null;
+        if (dur !== null && Number.isFinite(dur) && dur > 0 && mySeq === this.loadSeq) {
+          this.audioEl = el;
+          this.objectUrl = blobUrl;
+          this.audioDuration = dur;
+          resolve(dur);
+        } else {
+          try {
+            el.pause();
+            el.removeAttribute('src');
+          } catch {
+            // ignore
+          }
+          URL.revokeObjectURL(blobUrl);
+          resolve(null);
+        }
+      };
+
+      const timeoutId = window.setTimeout(() => finish(null), 5000);
+      el.onloadedmetadata = () => finish(Number.isFinite(el.duration) ? el.duration : null);
+      el.onerror = () => finish(null);
+      el.src = blobUrl;
+      el.load();
+    });
+
+    if (mySeq !== this.loadSeq) return null;
+    if (loadedViaHtmlAudio !== null) {
+      return loadedViaHtmlAudio;
+    }
+
+    // Fallback: decode into WebAudio AudioBuffer
+    const ctx = this.ensureContext();
+    const fallbackCopy = new Uint8Array(bytes.byteLength);
+    fallbackCopy.set(bytes);
+    const decoded = await ctx.decodeAudioData(fallbackCopy.buffer);
+    if (mySeq !== this.loadSeq) return null;
+    this.buffer = decoded;
+    this.audioDuration = decoded.duration;
+    return decoded.duration;
   }
 
   public hasBuffer(): boolean {
-    return this.buffer !== null;
+    return this.audioEl !== null || this.buffer !== null;
   }
 
   public getDuration(): number {
+    if (this.audioEl) return this.audioDuration;
     return this.buffer?.duration ?? 0;
   }
 
   public setSpeed(speed: number): void {
     const nextSpeed = Math.max(0.25, Math.min(2.5, speed));
     if (Math.abs(nextSpeed - this.speed) < 0.001) return;
+
+    const oldSpeed = this.speed;
+    if (this.isPlaying) {
+      if (this.audioEl) {
+        const nowSec = performance.now() / 1000;
+        const currentSong = this.startSongTime + (nowSec - this.startClockSec) * oldSpeed;
+        this.startSongTime = currentSong;
+        this.startClockSec = nowSec;
+        this.speed = nextSpeed;
+        this.audioEl.playbackRate = nextSpeed;
+        applyPreservesPitch(this.audioEl);
+        // If waiting on a pre-roll offset delay, reschedule timer at the new speed
+        if (this.delayTimer !== null) {
+          this.start(currentSong);
+        }
+        return;
+      }
+      if (this.ctx) {
+        const now = this.ctx.currentTime;
+        const currentSong = this.startSongTime + (now - this.startClockSec) * oldSpeed;
+        this.startSongTime = currentSong;
+        this.startClockSec = now;
+        this.speed = nextSpeed;
+        if (this.source) {
+          this.source.playbackRate.setValueAtTime(nextSpeed, now);
+        }
+        return;
+      }
+    }
+
     this.speed = nextSpeed;
+    if (this.audioEl) {
+      this.audioEl.playbackRate = nextSpeed;
+      applyPreservesPitch(this.audioEl);
+    }
     if (this.source && this.ctx) {
       this.source.playbackRate.setValueAtTime(nextSpeed, this.ctx.currentTime);
     }
@@ -1836,6 +2041,10 @@ export class CustomAudioTrackPlayer {
   public setVolume(vol: number, muted: boolean): void {
     this.volume = vol;
     this.muted = muted;
+    if (this.audioEl) {
+      this.audioEl.volume = Math.max(0, Math.min(1, vol));
+      this.audioEl.muted = muted;
+    }
     if (this.gainNode && this.ctx) {
       this.gainNode.gain.setTargetAtTime(muted ? 0 : vol, this.ctx.currentTime, 0.02);
     }
@@ -1854,12 +2063,55 @@ export class CustomAudioTrackPlayer {
     this.stopSourceOnly();
     this.songTime = fromSongTimeSec;
     this.isPlaying = true;
+
+    const audioPos = fromSongTimeSec - this.offsetSec;
+
+    if (this.audioEl) {
+      const dur = this.audioDuration || this.audioEl.duration || 0;
+      const nowSec = performance.now() / 1000;
+      this.startClockSec = nowSec;
+      this.startSongTime = fromSongTimeSec;
+
+      if (dur > 0 && audioPos >= dur) {
+        return;
+      }
+
+      this.audioEl.volume = Math.max(0, Math.min(1, this.volume));
+      this.audioEl.muted = this.muted;
+      this.audioEl.playbackRate = this.speed;
+      applyPreservesPitch(this.audioEl);
+
+      if (audioPos >= 0) {
+        try {
+          this.audioEl.currentTime = audioPos;
+        } catch {
+          // Ignore seek-before-ready errors
+        }
+        void this.audioEl.play().catch(() => {});
+      } else {
+        const delayMs = Math.max(0, (-audioPos / this.speed) * 1000);
+        const el = this.audioEl;
+        this.delayTimer = window.setTimeout(() => {
+          this.delayTimer = null;
+          if (!this.isPlaying || this.audioEl !== el) return;
+          try {
+            el.currentTime = 0;
+          } catch {
+            // ignore
+          }
+          el.playbackRate = this.speed;
+          applyPreservesPitch(el);
+          void el.play().catch(() => {});
+        }, delayMs);
+      }
+      return;
+    }
+
     if (!this.buffer) return;
 
     const ctx = this.ensureContext();
     if (!this.gainNode) return;
 
-    const audioPos = fromSongTimeSec - this.offsetSec;
     if (audioPos >= this.buffer.duration) {
       return;
     }
@@ -1877,15 +2129,45 @@ export class CustomAudioTrackPlayer {
       src.start(now + delayReal, 0);
     }
     this.source = src;
-    this.startAudioCtxTime = now;
+    this.startClockSec = now;
     this.startSongTime = fromSongTimeSec;
   }
 
   public syncSongTime(currentSongTime: number): void {
     this.songTime = currentSongTime;
-    if (!this.isPlaying || !this.ctx || !this.buffer) return;
+    if (!this.isPlaying) return;
+
+    if (this.audioEl) {
+      const audioPos = currentSongTime - this.offsetSec;
+      const dur = this.audioDuration || this.audioEl.duration || 0;
+      if (dur > 0 && audioPos >= dur) {
+        if (!this.audioEl.paused) {
+          this.audioEl.pause();
+        }
+        return;
+      }
+      if (this.delayTimer !== null) {
+        const nowSec = performance.now() / 1000;
+        const expectedSong = this.startSongTime + (nowSec - this.startClockSec) * this.speed;
+        if (Math.abs(expectedSong - currentSongTime) > 0.22) {
+          this.start(currentSongTime);
+        }
+        return;
+      }
+      if (audioPos >= 0 && !this.audioEl.paused) {
+        const actualSongTime = this.audioEl.currentTime + this.offsetSec;
+        if (Math.abs(actualSongTime - currentSongTime) > 0.22) {
+          this.start(currentSongTime);
+        }
+      } else if (audioPos >= 0 && this.audioEl.paused && (dur === 0 || audioPos < dur - 0.1)) {
+        this.start(currentSongTime);
+      }
+      return;
+    }
+
+    if (!this.ctx || !this.buffer) return;
     const expectedSongTime =
-      this.startSongTime + (this.ctx.currentTime - this.startAudioCtxTime) * this.speed;
+      this.startSongTime + (this.ctx.currentTime - this.startClockSec) * this.speed;
     if (Math.abs(expectedSongTime - currentSongTime) > 0.18) {
       this.start(currentSongTime);
     }
@@ -1899,6 +2181,17 @@ export class CustomAudioTrackPlayer {
   }
 
   private stopSourceOnly(): void {
+    if (this.delayTimer !== null) {
+      window.clearTimeout(this.delayTimer);
+      this.delayTimer = null;
+    }
+    if (this.audioEl && !this.audioEl.paused) {
+      try {
+        this.audioEl.pause();
+      } catch {
+        // ignore
+      }
+    }
     if (this.source) {
       try {
         this.source.stop();
@@ -1916,7 +2209,9 @@ export class CustomAudioTrackPlayer {
   }
 
   public dispose(): void {
+    this.loadSeq++;
     this.stop();
+    this.clearAudioElement();
     this.buffer = null;
     if (this.ctx) {
       void this.ctx.close();

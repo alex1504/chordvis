@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Disc,
   Download,
   Headphones,
@@ -124,7 +126,10 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
     structuredClone(VISUALIZER_PRESETS[0].config)
   );
   const [rightTab, setRightTab] = useState<'loop' | 'visual'>('loop');
-  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth < 1024
+  );
+  const [compactHeader, setCompactHeader] = useState(false);
 
   // Hardware WebMIDI & input state
   const [midiStatus, setMidiStatus] = useState<'idle' | 'ready' | 'unsupported' | 'denied'>('idle');
@@ -1584,56 +1589,58 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
 
   return (
     <div className="h-[100dvh] bg-[#08090D] text-zinc-100 flex flex-col overflow-hidden">
-      <TopNavHeader
-        currentView="live-play"
-        projectCount={projectCount}
-        activeProject={activeProject}
-        onNavigate={(view, options) => {
-          const proceed = () => {
-            handleStopTransport();
-            onNavigate(view, options);
-          };
-          if (hasUnsavedRecording) {
-            setPendingNavAction(() => proceed);
-          } else {
-            proceed();
-          }
-        }}
-        onReturnToProject={(proj) => {
-          const proceed = () => {
-            handleStopTransport();
-            onReturnToProject?.(proj);
-          };
-          if (hasUnsavedRecording) {
-            setPendingNavAction(() => proceed);
-          } else {
-            proceed();
-          }
-        }}
-        rightSlot={
-          <button
-            type="button"
-            disabled={recordedNotes.length === 0 && !recordedWavBytes}
-            onClick={handleSaveAsStudioProject}
-            className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              recordedNotes.length > 0 || recordedWavBytes
-                ? 'bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531]'
-                : 'bg-white/[0.06] text-zinc-500 cursor-not-allowed'
-            }`}
-            title={
-              recordedNotes.length > 0 || recordedWavBytes
-                ? L(
-                    '将录音（含 MIDI 与硬件原声）保存为可视化工程并前往工作室导出 MP4',
-                    'Save recording (MIDI + hardware audio) as a Studio project to export MP4'
-                  )
-                : L('请先在循环工作站录制一段演奏', 'Record a take in the Loop Station first')
+      {!isFullscreen && !compactHeader && (
+        <TopNavHeader
+          currentView="live-play"
+          projectCount={projectCount}
+          activeProject={activeProject}
+          onNavigate={(view, options) => {
+            const proceed = () => {
+              handleStopTransport();
+              onNavigate(view, options);
+            };
+            if (hasUnsavedRecording) {
+              setPendingNavAction(() => proceed);
+            } else {
+              proceed();
             }
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            {L('保存为可视化作品', 'Save to Studio')}
-          </button>
-        }
-      />
+          }}
+          onReturnToProject={(proj) => {
+            const proceed = () => {
+              handleStopTransport();
+              onReturnToProject?.(proj);
+            };
+            if (hasUnsavedRecording) {
+              setPendingNavAction(() => proceed);
+            } else {
+              proceed();
+            }
+          }}
+          rightSlot={
+            <button
+              type="button"
+              disabled={recordedNotes.length === 0 && !recordedWavBytes}
+              onClick={handleSaveAsStudioProject}
+              className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                recordedNotes.length > 0 || recordedWavBytes
+                  ? 'bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531]'
+                  : 'bg-white/[0.06] text-zinc-500 cursor-not-allowed'
+              }`}
+              title={
+                recordedNotes.length > 0 || recordedWavBytes
+                  ? L(
+                      '将录音（含 MIDI 与硬件原声）保存为可视化工程并前往工作室导出 MP4',
+                      'Save recording (MIDI + hardware audio) as a Studio project to export MP4'
+                    )
+                  : L('请先在循环工作站录制一段演奏', 'Record a take in the Loop Station first')
+              }
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {L('保存为可视化作品', 'Save to Studio')}
+            </button>
+          }
+        />
+      )}
 
       {/* Main Split Workspace: Stage + Collapsible Loop/Settings Sidebar */}
       <div className="relative flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
@@ -1872,6 +1879,27 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
                 <Keyboard className="w-3.5 h-3.5" />
               </button>
 
+              {!isFullscreen && (
+                <button
+                  type="button"
+                  onClick={() => setCompactHeader((v) => !v)}
+                  className={`flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    compactHeader
+                      ? 'border-[#F2B705] bg-[#F2B705]/15 text-[#F2B705]'
+                      : 'border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06]'
+                  }`}
+                  title={
+                    compactHeader
+                      ? L('恢复顶部全局导航栏', 'Show top navigation bar')
+                      : L('专注顶栏：收起全局导航栏，释放更多舞台高度', 'Focus header: hide top nav for more stage space')
+                  }
+                  aria-label={compactHeader ? L('恢复顶部导航栏', 'Show top nav') : L('收起顶部导航栏', 'Hide top nav')}
+                >
+                  {compactHeader ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+                  <span className="hidden sm:inline">{compactHeader ? L('展顶栏', 'Show Nav') : L('收顶栏', 'Focus')}</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={toggleFullscreen}
@@ -2045,11 +2073,10 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
         <button
           type="button"
           onClick={() => setRightPanelCollapsed((v) => !v)}
-          style={{ right: rightPanelCollapsed ? 0 : 360 }}
           className={`hidden lg:flex items-center justify-center absolute top-1/2 -translate-y-1/2 z-30 h-14 rounded-l-xl border border-r-0 backdrop-blur-md shadow-lg transition-[right,background-color,border-color,color,width] duration-300 ease-out group ${
             rightPanelCollapsed
-              ? 'w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
-              : 'w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
+              ? 'right-0 w-7 bg-[#11131B]/95 border-[#F2B705]/40 text-[#F2B705] hover:bg-[#F2B705]/15 hover:border-[#F2B705]'
+              : 'lg:right-[312px] 2xl:right-[356px] w-5 bg-[#0E1017]/95 border-white/[0.12] text-zinc-400 hover:w-6 hover:text-[#F2B705] hover:border-[#F2B705]/50 hover:bg-[#141722]'
           }`}
           title={
             rightPanelCollapsed
@@ -2070,17 +2097,30 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
           )}
         </button>
 
-        {/* Right Dock: Loop Station & Live Visual Settings (Smooth Rightward Collapse on Desktop, Split Scroll on < lg) */}
+        {/* Mobile Floating Drawer Trigger when Collapsed */}
+        {rightPanelCollapsed && (
+          <button
+            type="button"
+            onClick={() => setRightPanelCollapsed(false)}
+            className="lg:hidden fixed bottom-4 right-4 z-30 flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#11131B]/95 border border-[#F2B705]/50 text-[#F2B705] text-xs font-semibold shadow-2xl backdrop-blur-md"
+            aria-label={L('展开循环与设置面板', 'Open loop & visual controls')}
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            <span>{L('循环与设置', 'Controls')}</span>
+          </button>
+        )}
+
+        {/* Right Dock: Loop Station & Live Visual Settings (312px laptop / 356px wide desktop, Collapsible Drawer on < lg) */}
         <div
           className={`transition-[width] duration-300 ease-out ${
             rightPanelCollapsed
               ? 'hidden lg:block lg:w-0 lg:shrink-0 overflow-hidden'
-              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[360px] lg:h-full overflow-hidden lg:overflow-visible'
+              : 'flex-1 min-h-0 w-full lg:flex-none lg:shrink-0 lg:w-[312px] 2xl:w-[356px] lg:h-full overflow-hidden lg:overflow-visible'
           }`}
         >
         <aside
           aria-hidden={rightPanelCollapsed}
-          className={`w-full lg:w-[360px] h-full bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
+          className={`w-full lg:w-[312px] 2xl:w-[356px] h-full bg-[#0E1017] border-t lg:border-t-0 lg:border-l border-white/[0.08] flex flex-col transition-[transform,opacity] duration-300 ease-out ${
             rightPanelCollapsed
               ? 'lg:translate-x-full lg:opacity-0 lg:pointer-events-none'
               : 'translate-x-0 opacity-100'
@@ -2114,7 +2154,7 @@ export const LivePlayView: React.FC<LivePlayViewProps> = ({
             </button>
           </div>
 
-          <div className="flex-1 lg:overflow-y-auto overflow-x-hidden studio-scroll p-5 space-y-5">
+          <div className="flex-1 overflow-y-auto overflow-x-hidden studio-scroll p-4 2xl:p-5 space-y-5">
             {rightTab === 'loop' ? (
               <>
                 {/* Metronome Card */}

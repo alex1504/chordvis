@@ -40,7 +40,7 @@ import {
   getExportDimensions,
   probeExportCapabilities,
 } from '../lib/mp4Exporter';
-import { VisualizerEngine } from '../lib/visualizerEngine';
+import { VisualizerEngine, preloadPackagingAssets } from '../lib/visualizerEngine';
 import { InstrumentSelector } from './InstrumentSelector';
 
 export type ExportAudioChoice = 'synth' | 'custom' | 'none';
@@ -244,37 +244,52 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   // Render an accurate WYSIWYG framing preview at the user's chosen previewTimeSec
   useEffect(() => {
     if (!isOpen) return;
-    const canvas = previewCanvasRef.current;
-    if (!canvas) return;
-    if (!previewEngineRef.current) {
-      previewEngineRef.current = new VisualizerEngine();
+    let cancelled = false;
+    const drawPreview = () => {
+      if (cancelled) return;
+      const canvas = previewCanvasRef.current;
+      if (!canvas) return;
+      if (!previewEngineRef.current) {
+        previewEngineRef.current = new VisualizerEngine();
+      }
+      const w = aspectRatio === '9:16' ? 270 : aspectRatio === '1:1' ? 320 : 480;
+      const h = aspectRatio === '9:16' ? 480 : aspectRatio === '1:1' ? 320 : 270;
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) return;
+      const clampedTime = Math.max(0, Math.min(parsedMidi.duration, previewTimeSec));
+      // Warm up 10 frames leading into clampedTime so sparks & glow trails appear naturally
+      const warmupSteps = 10;
+      const stepDt = 1 / 30;
+      const startT = Math.max(0, clampedTime - warmupSteps * stepDt);
+      for (let i = 0; i <= warmupSteps; i++) {
+        const t = startT + ((clampedTime - startT) * i) / warmupSteps;
+        previewEngineRef.current.renderFrame(
+          ctx,
+          w,
+          h,
+          parsedMidi,
+          config,
+          t,
+          stepDt,
+          i === 0,
+          undefined,
+          pipVideo
+        );
+      }
+    };
+
+    drawPreview();
+    if (
+      config.creatorPackaging?.backgroundMode === 'image' &&
+      config.creatorPackaging.backgroundImageDataUrl
+    ) {
+      void preloadPackagingAssets(config).then(drawPreview);
     }
-    const w = aspectRatio === '9:16' ? 270 : aspectRatio === '1:1' ? 320 : 480;
-    const h = aspectRatio === '9:16' ? 480 : aspectRatio === '1:1' ? 320 : 270;
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) return;
-    const clampedTime = Math.max(0, Math.min(parsedMidi.duration, previewTimeSec));
-    // Warm up 10 frames leading into clampedTime so sparks & glow trails appear naturally
-    const warmupSteps = 10;
-    const stepDt = 1 / 30;
-    const startT = Math.max(0, clampedTime - warmupSteps * stepDt);
-    for (let i = 0; i <= warmupSteps; i++) {
-      const t = startT + ((clampedTime - startT) * i) / warmupSteps;
-      previewEngineRef.current.renderFrame(
-        ctx,
-        w,
-        h,
-        parsedMidi,
-        config,
-        t,
-        stepDt,
-        i === 0,
-        undefined,
-        pipVideo
-      );
-    }
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, aspectRatio, parsedMidi, config, previewTimeSec, pipVideo]);
 
   const handleJumpToClimaxFrame = () => {
@@ -305,6 +320,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setIsExportingCover(true);
     setCoverExportDone(false);
     try {
+      await preloadPackagingAssets(config);
       const dims = getExportDimensions(resolution, aspectRatio);
       const offscreen = document.createElement('canvas');
       offscreen.width = dims.width;

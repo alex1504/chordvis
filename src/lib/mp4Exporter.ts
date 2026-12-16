@@ -1095,8 +1095,8 @@ export async function exportMidiToWav(
     onProgress?.(0.25);
     audioBuffer = await decodeCustomAudioTo48kStereoBuffer(
       customAudioBytes,
-      totalDur,
       leadIn,
+      totalDur,
       customAudioOffsetSec - clipStartSec
     );
     onProgress?.(0.85);

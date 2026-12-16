@@ -235,7 +235,32 @@ export const SheetExportModal: React.FC<SheetExportModalProps> = ({
                 `${summary.renderedBars} bars · ${summary.pageCount} A4 page(s)`
               )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {pageUrls.length > 1 && pageUrls[clampedPageIdx] && (
+              <button
+                type="button"
+                onClick={() => {
+                  const safeName = (title.trim() || parsedMidi.name || 'chordvis-score').replace(
+                    /[\\/:*?"<>|]/g,
+                    '_'
+                  );
+                  const a = document.createElement('a');
+                  a.href = pageUrls[clampedPageIdx];
+                  a.download = `${safeName}_page${clampedPageIdx + 1}.png`;
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  onExported?.(
+                    `已保存第 ${clampedPageIdx + 1} 页高清乐谱 (PNG)`,
+                    `Saved Page ${clampedPageIdx + 1} HD sheet (PNG)`
+                  );
+                }}
+                className="px-3 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-xs font-medium text-zinc-100 flex items-center gap-1.5 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5 text-sky-400" />
+                {L(`保存第 ${clampedPageIdx + 1} 页 PNG`, `Save Page ${clampedPageIdx + 1} PNG`)}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -245,7 +270,7 @@ export const SheetExportModal: React.FC<SheetExportModalProps> = ({
               className="px-3.5 py-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.12] text-xs font-medium text-white flex items-center gap-1.5 transition-colors"
             >
               <Download className="w-3.5 h-3.5 text-emerald-400" />
-              {L('下载长图 PNG', 'Download PNG')}
+              {L('下载长图 PNG', 'Download Full PNG')}
             </button>
             <button
               type="button"

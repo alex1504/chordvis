@@ -726,6 +726,34 @@ function buildBarBoundaryTimes(
   return boundaries;
 }
 
+export function getMidiBarBoundaries(parsedMidi: ParsedMidi): number[] {
+  const bpm = Math.max(30, parsedMidi.bpm || 120);
+  const beatsPerBar = Math.max(1, parsedMidi.timeSignature?.[0] || 4);
+  const beatUnit = Math.max(1, parsedMidi.timeSignature?.[1] || 4);
+  const fallbackBarDuration = Math.max(0.5, (60 / bpm) * (4 / beatUnit) * beatsPerBar);
+  return buildBarBoundaryTimes(parsedMidi, beatsPerBar, beatUnit, fallbackBarDuration);
+}
+
+export function findBarIndexForTime(boundaries: number[], timeSec: number): number {
+  if (boundaries.length <= 1) return 0;
+  const maxBarIdx = Math.max(0, boundaries.length - 2);
+  if (timeSec <= boundaries[0]) return 0;
+  if (timeSec >= boundaries[maxBarIdx]) return maxBarIdx;
+  let lo = 0;
+  let hi = maxBarIdx;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (timeSec < boundaries[mid]) {
+      hi = mid - 1;
+    } else if (timeSec >= boundaries[mid + 1]) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return Math.max(0, Math.min(maxBarIdx, lo));
+}
+
 export function analyzeMidiMeasureScore(
   parsedMidi: ParsedMidi,
   tonicPc: number,

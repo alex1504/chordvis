@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-**A browser-native MIDI piano visualizer, teaching studio, and 4K MP4 exporter.** Drop a `.mid` file—or plug in a USB MIDI keyboard—to drive 21 particle and score engines, display real-time chords, grand staff, and dual-line Jianpu notation, practice with wait-mode and adaptive sight-reading drills, and render frame-accurate MP4 videos up to 4K 60fps.
+**A browser-native MIDI piano visualizer, teaching studio, and 4K MP4 exporter.** Drop a `.mid` file—or plug in a USB MIDI keyboard—to drive 24 particle and score engines, display real-time chords, grand staff, and dual-line Jianpu notation, practice with wait-mode and adaptive sight-reading drills, and render frame-accurate MP4 videos up to 4K 60fps.
 
 Everything runs 100% locally in one browser tab. No install, no upload, no server, no watermark.
 
@@ -13,8 +13,8 @@ Everything runs 100% locally in one browser tab. No install, no upload, no serve
 ## Features
 
 **Visualizer & Studio**
-- **21 visual engines, 65 curated presets** across four categories (*Teaching*, *Stage*, *Ambient*, *Cosmic*)—including Pure Teaching Mode, Waterfall, Mirror, Radial, Aurora, Fountain, Constellation, Orbit, Scroll, Tunnel, Cascade, Ripple, Prism, Strings, Lightning, Spectrum, Kaleidoscope, Fireworks, Vortex, Ribbon, and Laser Stage.
-- **88 / 76 / 61-key or Auto-fit piano keyboard** with adjustable height ratio, four note styles (`solid-glow`, `hollow-neon`, `capsule`, `led-bar`), four color modes (`dual-hand`, `pitch-spectrum`, `monochrome-glow`, `velocity-heat`), and five particle shapes with full physics controls.
+- **24 visual engines, 74 curated presets** across four categories (*Teaching*, *Stage*, *Ambient*, *Cosmic*)—including Pure Teaching Mode, Waterfall, Mirror, Radial, Aurora, Fountain, Constellation, Orbit, Scroll, Tunnel, Cascade, Ripple, Prism, Strings, Lightning, Spectrum, Kaleidoscope, Fireworks, Vortex, Ribbon, Laser Stage, Stained Glass, Ink Wash, and Harmonic Helix.
+- **88 / 76 / 61 / 49 / 37 / 25-key, Auto-fit, or custom 12–88 key piano range** with adjustable height ratio, four note styles (`solid-glow`, `hollow-neon`, `capsule`, `led-bar`), four color modes (`dual-hand`, `pitch-spectrum`, `monochrome-glow`, `velocity-heat`), and five particle shapes with full physics controls.
 - **Zero-banding stage backgrounds**—defaults to `pure-solid` for crisp dark output under H.264 compression, with optional dithered `smooth-glow` and `horizon-wash` ambience.
 - **WYSIWYG stage aspect ratios** (`16:9`, `9:16`, `1:1`, `auto`), smooth rightward collapsible inspector panel, A–B clip brackets, undo/redo history, and portable JSON preset import/export.
 
@@ -123,7 +123,7 @@ src/
 │   └── visualizer.ts         # Core MIDI, preset, teaching widget, export & drill types
 ├── components/
 │   ├── GalleryView.tsx       # Landing stage, quick actions, local project library
-│   ├── PresetGalleryView.tsx # 21-family / 65-variant live-preview style gallery
+│   ├── PresetGalleryView.tsx # 24-family / 74-variant live-preview style gallery
 │   ├── StudioEditorView.tsx  # Main MIDI studio, collapsible inspector, timeline, undo/redo, A-B clips
 │   ├── VisualizerCanvas.tsx  # Real-time 2D Canvas loop + rAF-coalesced ResizeObserver
 │   ├── InstrumentSelector.tsx# 13-voice HD sampled & synthesized instrument picker
@@ -134,7 +134,7 @@ src/
 │   ├── StudioLoadingScreen.tsx # Piano-waterfall animated loading screen
 │   └── ExportModal.tsx       # 720p–4K, 30/60fps, aspect ratio, audio mix & progress UI
 └── lib/
-    ├── visualizerEngine.ts   # 21-mode 2D Canvas engine, particles, keyboard & key labels
+    ├── visualizerEngine.ts   # 24-mode 2D Canvas engine, particles, keyboard & key labels
     ├── stageWidgetsCanvas.ts # Shared Canvas renderer for Chord, Staff & dual-line Jianpu
     ├── scoreNotation.ts      # Chord detection, key signatures, staff spelling & Jianpu engine
     ├── instruments.ts        # 13-instrument registry, lazy HD sample loader & decoded buffer cache
