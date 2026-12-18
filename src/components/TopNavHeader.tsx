@@ -1,7 +1,7 @@
 import React from 'react';
 import { ArrowUpRight, FolderOpen, Upload } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
-import { buildAppHref } from '../lib/seoData';
+import { buildAppHref, UNMIXER_URL } from '../lib/seoData';
 import { AppView, SavedProject } from '../types/visualizer';
 import { GITHUB_REPO_URL, GitHubIcon } from './GitHubIcon';
 import { LanguageToggle } from './LanguageToggle';
@@ -82,7 +82,7 @@ export const TopNavHeader: React.FC<TopNavHeaderProps> = ({
                 href={item.href}
                 onClick={(e) => handleLinkClick(e, item.id)}
                 aria-current={active ? 'page' : undefined}
-                className={`px-3 py-1.5 rounded-lg font-medium whitespace-nowrap shrink-0 transition-colors ${
+                className={`px-2.5 lg:px-3 py-1.5 rounded-lg font-medium whitespace-nowrap shrink-0 transition-colors ${
                   active
                     ? 'bg-[#F2B705]/12 text-[#F2B705]'
                     : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
@@ -96,13 +96,25 @@ export const TopNavHeader: React.FC<TopNavHeaderProps> = ({
           <a
             href={projectsHref}
             onClick={(e) => handleLinkClick(e, 'gallery', { scrollToProjects: true })}
-            className="px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.04] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            className="px-2.5 lg:px-3 py-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.04] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             title={L('跳转到我的本地作品库', 'Jump to My Local Projects')}
           >
             <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
             <span className="tabular-nums">
               {L(`本地作品 (${projectCount})`, `Projects (${projectCount})`)}
             </span>
+          </a>
+
+          <span className="h-3.5 w-px bg-white/[0.1] mx-0.5 shrink-0" aria-hidden="true" />
+
+          <a
+            href={UNMIXER_URL}
+            target="_blank"
+            className="px-2.5 lg:px-3 py-1.5 rounded-lg text-zinc-300 hover:text-[#F2B705] hover:bg-white/[0.04] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+            title={L('Chordvis 人声与伴奏分离工具 (Unmixer)', 'Chordvis Vocal & Stem Remover (Unmixer)')}
+          >
+            <span>{L('人声分离', 'Vocal Remover')}</span>
+            <ArrowUpRight className="w-3.5 h-3.5 text-zinc-500" />
           </a>
         </nav>
 
@@ -181,6 +193,14 @@ export const TopNavHeader: React.FC<TopNavHeaderProps> = ({
           className="px-2.5 py-1 rounded-md text-zinc-400 hover:text-white font-medium whitespace-nowrap shrink-0 tabular-nums"
         >
           {L(`作品 (${projectCount})`, `Projects (${projectCount})`)}
+        </a>
+        <a
+          href={UNMIXER_URL}
+          target="_blank"
+          className="px-2.5 py-1 rounded-md text-zinc-300 hover:text-[#F2B705] font-medium inline-flex items-center gap-0.5 whitespace-nowrap shrink-0"
+        >
+          <span>{L('人声分离', 'Vocal Remover')}</span>
+          <ArrowUpRight className="w-3 h-3 text-zinc-500" />
         </a>
         {activeProject && onReturnToProject && (
           <button

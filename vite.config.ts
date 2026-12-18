@@ -9,6 +9,7 @@ import {
   PUBLIC_SEO_VIEWS,
   SEO_ROUTE_COPY,
   STATIC_SEO_PAGES,
+  UNMIXER_URL,
   type PublicSeoView,
   type SeoLocale,
 } from './src/lib/seoData';
@@ -199,6 +200,7 @@ ${faqsHtml}
         <nav aria-label="${isCn ? '站点导航' : 'Site Navigation'}">
           <ul>
 ${navLinks}
+            <li><a href="${UNMIXER_URL}">${isCn ? '人声分离 — 在线人声与伴奏提取 (Unmixer)' : 'Vocal Remover & Stem Splitter (Unmixer)'}</a></li>
             <li><a href="${getPublicRoutePath(view, otherLocale)}">${isCn ? 'English Version' : '中文版本'}</a></li>
           </ul>
         </nav>

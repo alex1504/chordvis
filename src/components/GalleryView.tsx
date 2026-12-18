@@ -22,7 +22,7 @@ import {
 import { MidiAudioEngine } from '../lib/audioEngine';
 import { DEMO_MIDI_TRACKS, getParsedDemoMidi } from '../lib/demoMidis';
 import { useI18n } from '../lib/i18n';
-import { buildAppHref, SEO_ROUTE_COPY } from '../lib/seoData';
+import { buildAppHref, SEO_ROUTE_COPY, UNMIXER_URL } from '../lib/seoData';
 import {
   getDemoTrackDisplay,
   getFamilyDisplayName,
@@ -1354,6 +1354,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     {item.label}
                   </a>
                 ))}
+                <a
+                  href={UNMIXER_URL}
+                  target="_blank"
+                  className="text-zinc-300 hover:text-[#F2B705] transition-colors underline underline-offset-4 decoration-white/15 hover:decoration-[#F2B705]/60"
+                >
+                  {L('在线人声分离与伴奏提取', 'Online Vocal Remover & Stem Splitter')}
+                </a>
                 <a
                   href={GITHUB_REPO_URL}
                   target="_blank"

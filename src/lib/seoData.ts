@@ -30,6 +30,8 @@ export interface StaticSeoPageEntry {
   priority: string;
 }
 
+export const UNMIXER_URL = 'https://unmixer.chordvis.com';
+
 export const PUBLIC_SEO_VIEWS: PublicSeoView[] = [
   'gallery',
   'preset-gallery',
