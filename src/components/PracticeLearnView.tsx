@@ -44,6 +44,11 @@ import {
   resolveEffectiveParsedMidi,
 } from '../lib/midiParser';
 import {
+  parseMusicFile,
+  stripMusicFileExtension,
+  SUPPORTED_MUSIC_ACCEPT,
+} from '../lib/scoreFileParser';
+import {
   KEY_SIGNATURE_OPTIONS,
   PRESET_FAMILIES,
   VISUALIZER_PRESETS,
@@ -1880,20 +1885,18 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     handleMultiTouchUp(e.pointerId);
   };
 
-  // Load local MIDI file directly into Practice
+  // Load local score / MIDI file directly into Practice
   const handleMidiFile = async (file: File) => {
     setUploadError(null);
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const parsed = parseMidiFile(bytes, file.name.replace(/\.(mid|midi)$/i, ''));
-      setUploadedTrack({ name: file.name, bytes, parsed });
+      const { parsedMidi, midiBytes } = await parseMusicFile(file);
+      setUploadedTrack({ name: file.name, bytes: midiBytes, parsed: parsedMidi });
       setSourceKey('uploaded');
     } catch (err) {
       setUploadError(
         err instanceof Error
           ? { cn: err.message, en: err.message }
-          : { cn: '无法解析该 MIDI 文件', en: 'Unable to parse this MIDI file' }
+          : { cn: '无法解析该乐谱文件', en: 'Unable to parse this score file' }
       );
     }
   };
@@ -1924,7 +1927,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
     const now = Date.now();
     const project: SavedProject = {
       id: `proj_practice_${now}_${Math.random().toString(36).slice(2, 7)}`,
-      name: uploadedTrack.parsed.name || uploadedTrack.name.replace(/\.(mid|midi)$/i, ''),
+      name: uploadedTrack.parsed.name || stripMusicFileExtension(uploadedTrack.name),
       presetId: selectedPresetId,
       midiSourceType: 'upload',
       midiFileName: uploadedTrack.name,
@@ -1980,7 +1983,7 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".mid,.midi"
+        accept={SUPPORTED_MUSIC_ACCEPT}
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = '';
@@ -2461,8 +2464,16 @@ export const PracticeLearnView: React.FC<PracticeLearnViewProps> = ({
                 )}
 
                 {dragOver && (
-                  <div className="absolute inset-0 bg-[#08090D]/80 border-2 border-dashed border-[#F2B705] flex items-center justify-center text-sm font-medium text-[#F2B705] pointer-events-none">
-                    {L('松开即可载入本地 .mid 文件进行练习', 'Drop a local .mid file to start practicing')}
+                  <div className="absolute inset-0 bg-[#08090D]/80 border-2 border-dashed border-[#F2B705] flex flex-col items-center justify-center gap-1 text-sm font-medium text-[#F2B705] pointer-events-none px-4 text-center">
+                    <span>
+                      {L(
+                        '松开即可载入本地乐谱文件进行练习',
+                        'Drop a local score file to start practicing'
+                      )}
+                    </span>
+                    <span className="text-[11px] font-mono text-zinc-400">
+                      .mid · .musicxml · .mxl · .mscz · .gp · .abc
+                    </span>
                   </div>
                 )}
 

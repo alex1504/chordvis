@@ -155,10 +155,14 @@ export const TopNavHeader: React.FC<TopNavHeaderProps> = ({
             <button
               type="button"
               onClick={onOpenUploadModal}
+              title={L(
+                '导入 MIDI / MusicXML / MXL / MuseScore / Guitar Pro / ABC 乐谱',
+                'Import MIDI, MusicXML, MXL, MuseScore, Guitar Pro, or ABC score'
+              )}
               className="px-3.5 py-1.5 rounded-lg bg-[#F2B705] text-[#08090D] hover:bg-[#F5C531] text-xs sm:text-sm font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>{L('导入 MIDI', 'Import MIDI')}</span>
+              <span>{L('导入乐谱', 'Import Score')}</span>
             </button>
           ) : null}
         </div>

@@ -4,6 +4,11 @@ import { DEMO_MIDI_TRACKS } from '../lib/demoMidis';
 import { useI18n } from '../lib/i18n';
 import { parseMidiFile } from '../lib/midiParser';
 import {
+  parseMusicFile,
+  stripMusicFileExtension,
+  SUPPORTED_MUSIC_ACCEPT,
+} from '../lib/scoreFileParser';
+import {
   getDemoTrackDisplay,
   getFamilyDisplayName,
   getPresetDisplayName,
@@ -49,6 +54,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const [hasCustomName, setHasCustomName] = useState(false);
 
   const [uploadedFileName, setUploadedFileName] = useState('');
+  const [uploadedFormatLabel, setUploadedFormatLabel] = useState('');
   const [uploadedBytes, setUploadedBytes] = useState<Uint8Array | null>(null);
   const [uploadedParsed, setUploadedParsed] = useState<ParsedMidi | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -79,6 +85,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
       setUploadedBytes(null);
       setUploadedParsed(null);
       setUploadedFileName('');
+      setUploadedFormatLabel('');
       setUploadError(null);
       setPresetImportMsg(null);
       setSelectedFamilyFilter(preset.isCustom ? 'custom' : preset.familyId ?? 'all');
@@ -157,7 +164,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
             setProjectName(`${disp.title.split(' · ')[0]} · ${imported.name}`);
           }
         } else if (uploadedFileName) {
-          const base = uploadedFileName.replace(/\.(mid|midi)$/i, '');
+          const base = stripMusicFileExtension(uploadedFileName);
           setProjectName(`${base} · ${imported.name}`);
         }
       }
@@ -182,25 +189,28 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const processFile = async (file: File) => {
     setUploadError(null);
     try {
-      const buffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-      const parsed = parseMidiFile(bytes, file.name.replace(/\.(mid|midi)$/i, ''));
-      setUploadedBytes(bytes);
-      setUploadedParsed(parsed);
+      const { parsedMidi, midiBytes, formatLabel } = await parseMusicFile(file);
+      setUploadedBytes(midiBytes);
+      setUploadedParsed(parsedMidi);
       setUploadedFileName(file.name);
+      setUploadedFormatLabel(formatLabel);
       setMidiSourceType('upload');
       if (!hasCustomName) {
-        const base = file.name.replace(/\.(mid|midi)$/i, '');
+        const base = stripMusicFileExtension(file.name) || parsedMidi.name;
         setProjectName(`${base} · ${selectedPresetDisplayName}`);
       }
     } catch (err) {
       setUploadError(
         err instanceof Error
           ? err.message
-          : L('MIDI 文件解析失败，请确认文件格式', 'Failed to parse MIDI file. Please verify the file format.')
+          : L(
+              '乐谱文件解析失败，请确认格式有效',
+              'Failed to parse score file. Please verify the file format.'
+            )
       );
       setUploadedBytes(null);
       setUploadedParsed(null);
+      setUploadedFormatLabel('');
     }
   };
 
@@ -226,7 +236,12 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
 
     if (midiSourceType === 'upload') {
       if (!uploadedBytes || !uploadedParsed) {
-        setUploadError(L('请先上传一个有效的 .mid / .midi 文件', 'Please upload a valid .mid / .midi file first.'));
+        setUploadError(
+          L(
+            '请先上传一个有效的 MIDI / MusicXML / MuseScore / GP / ABC 乐谱文件',
+            'Please upload a valid MIDI, MusicXML, MuseScore, Guitar Pro, or ABC file first.'
+          )
+        );
         return;
       }
       finalBytes = uploadedBytes;
@@ -271,7 +286,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
   const renderMidiSourceSection = () => (
     <div>
       <div className="flex items-center justify-between mb-3">
-        <span className="text-sm font-medium text-zinc-200">{L('MIDI 音源数据', 'MIDI Source')}</span>
+        <span className="text-sm font-medium text-zinc-200">{L('乐谱 / MIDI 数据源', 'Score / MIDI Source')}</span>
         <div className="flex items-center gap-1 p-1 rounded-lg bg-[#090A0F] border border-white/[0.07]">
           <button
             type="button"
@@ -357,18 +372,24 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".mid,.midi,audio/midi,audio/x-midi"
+              accept={SUPPORTED_MUSIC_ACCEPT}
               onChange={handleFileChange}
               className="hidden"
             />
             <Upload className="w-6 h-6 text-zinc-400 mx-auto mb-2" />
             <p className="text-sm font-medium text-zinc-200">
-              {L('点击选择或拖拽 .mid / .midi 文件到此处', 'Click or drag a .mid / .midi file here')}
-            </p>
-            <p className="text-xs text-zinc-500 mt-1">
               {L(
-                '纯浏览器本地解析 Standard MIDI Format 0 / 1 多音轨文件，不上传至任何服务器',
-                'Parsed locally in your browser (Standard MIDI Format 0 / 1 multi-track); never uploaded'
+                '点击选择或拖拽 MIDI / MusicXML / MuseScore / GP / ABC 乐谱到此处',
+                'Click or drag a MIDI, MusicXML, MuseScore, Guitar Pro, or ABC file here'
+              )}
+            </p>
+            <p className="text-xs text-zinc-500 mt-1.5 font-mono">
+              .mid · .midi · .kar · .rmi · .musicxml · .xml · .mxl · .mscz · .mscx · .gp · .abc
+            </p>
+            <p className="text-[11px] text-zinc-500 mt-1">
+              {L(
+                '100% 纯浏览器本地解析并自动转为标准多音轨数据，不上传至任何服务器',
+                '100% parsed locally in your browser into multi-track visual data; never uploaded'
               )}
             </p>
           </div>
@@ -382,7 +403,14 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
               <div className="flex items-center gap-3 min-w-0">
                 <FileMusic className="w-5 h-5 text-emerald-400 shrink-0" />
                 <div className="min-w-0">
-                  <div className="text-sm font-medium text-white truncate">{uploadedFileName}</div>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-sm font-medium text-white truncate">{uploadedFileName}</span>
+                    {uploadedFormatLabel && (
+                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#F2B705]/15 text-[#F2B705] shrink-0">
+                        {uploadedFormatLabel}
+                      </span>
+                    )}
+                  </div>
                   <div className="text-xs text-zinc-400 font-mono mt-0.5 flex items-center gap-2">
                     <span>{L(`${uploadedParsed.notes.length} 音符`, `${uploadedParsed.notes.length} notes`)}</span>
                     <span aria-hidden="true">·</span>

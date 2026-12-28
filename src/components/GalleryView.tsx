@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { MidiAudioEngine } from '../lib/audioEngine';
 import { DEMO_MIDI_TRACKS, getParsedDemoMidi } from '../lib/demoMidis';
+import { isSupportedMusicFileName } from '../lib/scoreFileParser';
 import { useI18n } from '../lib/i18n';
 import { buildAppHref, SEO_ROUTE_COPY, UNMIXER_URL } from '../lib/seoData';
 import {
@@ -847,17 +848,22 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     setIsDraggingMidi(false);
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    if (!/\.(mid|midi)$/i.test(file.name)) {
-      setDropError(L('请拖入标准 .mid 或 .midi 钢琴文件', 'Please drop a standard .mid or .midi file'));
-      window.setTimeout(() => setDropError(null), 3200);
+    if (!isSupportedMusicFileName(file.name)) {
+      setDropError(
+        L(
+          '支持拖入 .mid/.midi/.kar/.rmi、MusicXML (.musicxml/.xml/.mxl)、MuseScore (.mscz/.mscx)、Guitar Pro (.gp) 或 ABC (.abc)',
+          'Supported files: MIDI (.mid/.midi/.kar/.rmi), MusicXML (.musicxml/.xml/.mxl), MuseScore (.mscz/.mscx), Guitar Pro (.gp), or ABC (.abc)'
+        )
+      );
+      window.setTimeout(() => setDropError(null), 3800);
       return;
     }
     stopHeroAudio();
     try {
       await onQuickDropMidi(file, auditionPresetId);
     } catch (err) {
-      setDropError(err instanceof Error ? err.message : L('MIDI 解析失败', 'Failed to parse MIDI file'));
-      window.setTimeout(() => setDropError(null), 3500);
+      setDropError(err instanceof Error ? err.message : L('乐谱解析失败', 'Failed to parse score file'));
+      window.setTimeout(() => setDropError(null), 3800);
     }
   };
 
@@ -870,15 +876,18 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       onDrop={(e) => void handlePageDrop(e)}
     >
       {isDraggingMidi && (
-        <div className="fixed inset-0 z-50 bg-[#08090D]/85 backdrop-blur-sm border-2 border-dashed border-[#F2B705] flex flex-col items-center justify-center gap-3 pointer-events-none">
+        <div className="fixed inset-0 z-50 bg-[#08090D]/85 backdrop-blur-sm border-2 border-dashed border-[#F2B705] flex flex-col items-center justify-center gap-3 pointer-events-none px-4 text-center">
           <Upload className="w-10 h-10 text-[#F2B705]" />
           <div className="text-lg font-display font-semibold text-white">
-            {L('松开鼠标，立即载入 MIDI 进入工作室', 'Drop MIDI file to open directly in Studio')}
+            {L(
+              '松开鼠标，立即载入乐谱进入工作室',
+              'Drop MIDI / MusicXML / MuseScore / GP / ABC file to open in Studio'
+            )}
           </div>
           <div className="text-xs text-zinc-400">
             {L(
-              `将自动套用当前试听风格「${getPresetDisplayName(auditionPreset, locale)}」`,
-              `Will apply active preview preset "${getPresetDisplayName(auditionPreset, locale)}"`
+              `将自动套用当前试听风格「${getPresetDisplayName(auditionPreset, locale)}」 · 支持 .mid / .musicxml / .mxl / .mscz / .gp / .abc`,
+              `Will apply active preview preset "${getPresetDisplayName(auditionPreset, locale)}" · Supports .mid / .musicxml / .mxl / .mscz / .gp / .abc`
             )}
           </div>
         </div>

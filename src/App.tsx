@@ -5,6 +5,7 @@ import { StudioLoadingScreen } from './components/StudioLoadingScreen';
 import { DEMO_MIDI_TRACKS } from './lib/demoMidis';
 import { useI18n } from './lib/i18n';
 import { parseMidiFile } from './lib/midiParser';
+import { parseMusicFile, stripMusicFileExtension } from './lib/scoreFileParser';
 import {
   SharedPresetRecipe,
   clearRecipeParamFromUrl,
@@ -337,18 +338,16 @@ export default function App() {
   };
 
   const handleQuickDropMidi = async (file: File, presetId: string) => {
-    const buffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-    const parsedMidi = parseMidiFile(bytes, file.name);
+    const { parsedMidi, midiBytes } = await parseMusicFile(file);
     const preset = getPresetById(presetId, customPresets);
-    const cleanName = file.name.replace(/\.(mid|midi)$/i, '').trim() || L('未命名 MIDI', 'Untitled MIDI');
+    const cleanName = stripMusicFileExtension(file.name) || parsedMidi.name || L('未命名乐谱', 'Untitled Score');
     const now = Date.now();
     const project: SavedProject = {
       id: `proj-${now}-${Math.random().toString(36).slice(2, 7)}`,
       name: cleanName,
       midiFileName: file.name,
       midiSourceType: 'upload',
-      midiBytes: bytes,
+      midiBytes,
       parsedMidi,
       presetId: preset.id,
       config: structuredClone(preset.config),

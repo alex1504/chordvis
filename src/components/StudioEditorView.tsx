@@ -45,9 +45,13 @@ import {
   getGmProgramLabel,
   getTrackInfosFromParsedMidi,
   midiToNoteLabel,
-  parseMidiFile,
   resolveEffectiveParsedMidi,
 } from '../lib/midiParser';
+import {
+  isSupportedMusicFileName,
+  parseMusicFile,
+  SUPPORTED_MUSIC_ACCEPT,
+} from '../lib/scoreFileParser';
 import { encodePresetRecipeToUrl } from '../lib/presetShare';
 const SheetExportModal = lazy(() =>
   import('./SheetExportModal').then((m) => ({ default: m.SheetExportModal }))
@@ -312,6 +316,7 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     w: 0,
     h: 0,
   });
+  const [stageDragOver, setStageDragOver] = useState(false);
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const timelineBarRef = useRef<StudioTimelineBarHandle | null>(null);
   const saveTimeoutRef = useRef<number | null>(null);
@@ -1089,14 +1094,9 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
     });
   };
 
-  const handleReplaceMidiFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const replaceTrackWithFile = async (file: File) => {
     try {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const parsed = parseMidiFile(bytes, file.name);
+      const { parsedMidi, midiBytes, formatLabel } = await parseMusicFile(file);
       stopAllAudio();
       setIsPlaying(false);
       setCurrentTime(0);
@@ -1116,16 +1116,29 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
         ...projectRef.current,
         midiFileName: file.name,
         midiSourceType: 'upload',
-        midiBytes: bytes,
-        parsedMidi: parsed,
+        midiBytes,
+        parsedMidi,
         config: cleanedConfig,
         updatedAt: Date.now(),
       });
       setSaveStatus('saved');
-      showNotice(`已替换 MIDI 曲目：${file.name}`, `Replaced MIDI track: ${file.name}`);
-    } catch {
-      showNotice('MIDI 文件解析失败，请确认格式有效', 'Failed to parse MIDI file');
+      showNotice(
+        `已替换曲目 (${formatLabel})：${file.name}`,
+        `Replaced track (${formatLabel}): ${file.name}`
+      );
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : '乐谱文件解析失败，请确认格式有效',
+        err instanceof Error ? err.message : 'Failed to parse score file'
+      );
     }
+  };
+
+  const handleReplaceMidiFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await replaceTrackWithFile(file);
   };
 
   const teachingWidgets = ensureTeachingWidgets(config.teachingWidgets);
@@ -1699,11 +1712,11 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
 
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-[#08090D] text-zinc-100 overflow-hidden">
-      {/* Hidden Replace MIDI File Input */}
+      {/* Hidden Replace Score / MIDI File Input */}
       <input
         ref={replaceMidiInputRef}
         type="file"
-        accept=".mid,.midi"
+        accept={SUPPORTED_MUSIC_ACCEPT}
         onChange={handleReplaceMidiFile}
         className="hidden"
       />
@@ -2084,7 +2097,43 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
               : 'h-[45vh] min-h-[250px] shrink-0 lg:h-auto lg:min-h-0 lg:flex-1 lg:shrink'
           }`}
         >
-          <div className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden p-0 sm:p-2">
+          <div
+            className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden p-0 sm:p-2"
+            onDragOver={(e) => {
+              if (!e.dataTransfer.types.includes('Files')) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              setStageDragOver(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              setStageDragOver(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setStageDragOver(false);
+              const file = e.dataTransfer.files?.[0];
+              if (!file) return;
+              if (!isSupportedMusicFileName(file.name)) {
+                showNotice(
+                  '支持拖放 .mid/.midi/.kar/.rmi/.musicxml/.xml/.mxl/.mscz/.mscx/.gp/.abc 替换曲目',
+                  'Drop MIDI, MusicXML, MXL, MuseScore, Guitar Pro, or ABC to swap track'
+                );
+                return;
+              }
+              void replaceTrackWithFile(file);
+            }}
+          >
+            {stageDragOver && (
+              <div className="absolute inset-2 z-40 rounded-xl bg-[#08090D]/85 backdrop-blur-sm border-2 border-dashed border-[#F2B705] flex flex-col items-center justify-center gap-1.5 pointer-events-none px-4 text-center">
+                <div className="text-sm font-semibold text-[#F2B705]">
+                  {L('松开以替换当前乐谱曲目', 'Drop to replace current score track')}
+                </div>
+                <div className="text-[11px] text-zinc-400 font-mono">
+                  .mid · .musicxml · .mxl · .mscz · .gp · .abc
+                </div>
+              </div>
+            )}
             {/* Inner measurable viewport frame so aspect-ratio math matches exact inner content area */}
             <div ref={stageOuterRef} className="w-full h-full flex items-center justify-center">
               {/* Aspect-Ratio Locked Stage Box */}
@@ -2166,7 +2215,10 @@ export const StudioEditorView: React.FC<StudioEditorViewProps> = ({
                   {L('2. 乐谱浮层可在舞台直接拖拽与磁吸缩放', '2. Drag & resize score widgets directly on stage')}
                 </span>
                 <span className="hidden xl:inline truncate">
-                  {L('3. 拖放任意 .mid 文件至舞台即可替换曲目', '3. Drop any .mid onto stage to swap track')}
+                  {L(
+                    '3. 拖放 .mid / MusicXML / MuseScore / GP / ABC 至舞台即可替换曲目',
+                    '3. Drop MIDI / MusicXML / MuseScore / GP / ABC onto stage to swap track'
+                  )}
                 </span>
               </div>
               <button
