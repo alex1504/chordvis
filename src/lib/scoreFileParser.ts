@@ -147,18 +147,20 @@ function buildParsedMidiFromQuarterTimeline(input: ScoreTimelineInput): ParsedMi
   }
   const shiftQ = minQ < 0 ? -minQ : 0;
 
-  // Build sorted tempo map (quarter-note domain)
-  const rawTempos: ScoreRawTempo[] = [
-    { q: 0, bpm: 120 },
-    ...input.tempos
-      .filter((t) => Number.isFinite(t.q) && Number.isFinite(t.bpm) && t.bpm > 10 && t.bpm < 480)
-      .map((t) => ({ q: Math.max(0, t.q + shiftQ), bpm: t.bpm })),
-  ];
+  // Build sorted tempo map (quarter-note domain).
+  // Keep initial tempos at q=0 anchored at 0 even when shiftQ > 0 (e.g. bar 1 starts with a grace note).
+  const normalizedTempos = input.tempos
+    .filter((t) => Number.isFinite(t.q) && Number.isFinite(t.bpm) && t.bpm >= 10 && t.bpm <= 600)
+    .map((t) => ({ q: t.q <= 1e-6 ? 0 : Math.max(0, t.q + shiftQ), bpm: t.bpm }));
+  const hasTempoAtZero = normalizedTempos.some((t) => t.q <= 1e-4);
+  const rawTempos: ScoreRawTempo[] = hasTempoAtZero
+    ? normalizedTempos
+    : [{ q: 0, bpm: 120 }, ...normalizedTempos];
   rawTempos.sort((a, b) => a.q - b.q);
 
   const tempoSegs: Array<{ q: number; tick: number; startSec: number; usPerQuarter: number }> = [];
   for (const ev of rawTempos) {
-    const us = Math.round(60_000_000 / Math.max(20, Math.min(360, ev.bpm)));
+    const us = Math.round(60_000_000 / Math.max(10, Math.min(480, ev.bpm)));
     const prev = tempoSegs[tempoSegs.length - 1];
     if (prev && Math.abs(prev.q - ev.q) < 1e-4) {
       prev.usPerQuarter = us;
@@ -462,18 +464,158 @@ function extractRiffMidiBytes(bytes: Uint8Array): Uint8Array {
 // 2. MusicXML (.musicxml / .xml) & MXL (.mxl) Parser
 // ---------------------------------------------------------------------------
 
-function expandMusicXmlMeasureOrder(measures: Element[]): number[] {
+const MUSICXML_TYPE_QUARTERS: Record<string, number> = {
+  maxima: 32,
+  long: 16,
+  breve: 8,
+  whole: 4,
+  half: 2,
+  quarter: 1,
+  eighth: 0.5,
+  '16th': 0.25,
+  '32nd': 0.125,
+  '64th': 0.0625,
+  '128th': 0.03125,
+  '256th': 0.015625,
+};
+
+function parseMusicXmlPerMinute(raw: string): number | null {
+  const cleaned = raw.replace(/,/g, '.').trim();
+  // Support ranges like "60-66" or "60–66" (take midpoint)
+  const rangeMatch = cleaned.match(/(\d+(?:\.\d+)?)\s*[-–—~]\s*(\d+(?:\.\d+)?)/);
+  if (rangeMatch) {
+    const a = parseFloat(rangeMatch[1]);
+    const b = parseFloat(rangeMatch[2]);
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) {
+      return (a + b) / 2;
+    }
+  }
+  const numMatch = cleaned.match(/(\d+(?:\.\d+)?)/);
+  if (!numMatch) return null;
+  const val = parseFloat(numMatch[1]);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function parseMusicXmlMetronomeBpm(metro: Element): number | null {
+  const perMinEl = firstChild(metro, 'per-minute');
+  if (!perMinEl) return null; // metric modulation (e.g. quarter = dotted-quarter) without numeric BPM
+  const perMin = parseMusicXmlPerMinute(perMinEl.textContent || '');
+  if (!perMin || perMin < 10) return null;
+  const beatUnit = childText(metro, 'beat-unit').toLowerCase();
+  const unitMult = MUSICXML_TYPE_QUARTERS[beatUnit] ?? 1;
+  const dotCount = directChildren(metro, 'beat-unit-dot').length;
+  const dotMult = dotCount === 1 ? 1.5 : dotCount === 2 ? 1.75 : dotCount >= 3 ? 1.875 : 1;
+  return perMin * unitMult * dotMult;
+}
+
+const TEMPO_WORDS_BPM: Array<[RegExp, number]> = [
+  [/\blarghissimo\b/i, 24],
+  [/\bgrave\b/i, 36],
+  [/\blarghetto\b/i, 58],
+  [/\blargo\b|广板/i, 46],
+  [/\blento\b|慢板/i, 52],
+  [/\badagietto\b/i, 72],
+  [/\badagio\b|柔板/i, 64],
+  [/\bandantino\b|小行板/i, 88],
+  [/\bandante\b|行板/i, 80],
+  [/\bmarcia\s+moderato\b/i, 84],
+  [/\ballegro\s+moderato\b/i, 118],
+  [/\bmoderato\b|中板/i, 104],
+  [/\ballegretto\b|小快板/i, 112],
+  [/\ballegro\b|快板/i, 132],
+  [/\bvivacissimo\b/i, 168],
+  [/\bvivace\b|活板/i, 156],
+  [/\bprestissimo\b|最急板/i, 200],
+  [/\bpresto\b|急板/i, 176],
+  [/^(?:very\s+)?slow(?:ly)?$/i, 64],
+];
+
+function parseMusicXmlTempoWords(raw: string): number | null {
+  const text = raw.trim();
+  if (!text || text.length > 64) return null;
+
+  // Explicit metronome expressions inside <words>: "♩ = 68", "♩. = 60", "𝅗𝅥 = 54", "♪ = 120", "q = 72", "BPM 68"
+  const symMatch = text.match(
+    /([♩♪𝅝𝅗𝅥𝅘𝅥𝅘𝅥𝅮𝅘𝅥𝅯]|(?:dotted\s+)?(?:whole|half|quarter|eighth|16th)|(?:^|\b)(?:q|bpm|mm))(\.)?\s*(?:=|:|\s)\s*(?:ca\.?\s*)?(\d+(?:\.\d+)?)(?:\s*[-–—]\s*(\d+(?:\.\d+)?))?/i
+  );
+  if (symMatch) {
+    const unitToken = symMatch[1].trim().toLowerCase();
+    const hasDot = Boolean(symMatch[2]) || unitToken.startsWith('dotted');
+    const v1 = parseFloat(symMatch[3]);
+    const v2 = symMatch[4] ? parseFloat(symMatch[4]) : v1;
+    const rate = Number.isFinite(v1) && Number.isFinite(v2) ? (v1 + v2) / 2 : v1;
+    if (Number.isFinite(rate) && rate >= 15 && rate <= 400) {
+      let mult = 1;
+      if (unitToken === '𝅝' || unitToken.includes('whole')) mult = 4;
+      else if (unitToken === '𝅗𝅥' || unitToken.includes('half')) mult = 2;
+      else if (unitToken === '♪' || unitToken === '𝅘𝅥𝅮' || unitToken.includes('eighth')) mult = 0.5;
+      else if (unitToken === '𝅘𝅥𝅯' || unitToken.includes('16th')) mult = 0.25;
+      return rate * mult * (hasDot ? 1.5 : 1);
+    }
+  }
+
+  for (const [re, bpm] of TEMPO_WORDS_BPM) {
+    if (re.test(text)) return bpm;
+  }
+  return null;
+}
+
+function resolveMusicXmlNoteDurationQ(
+  noteEl: Element,
+  divisions: number,
+  fallbackMeasureQ: number
+): number {
+  const durRaw = parseFloat(childText(noteEl, 'duration'));
+  if (Number.isFinite(durRaw) && durRaw > 0 && divisions > 0) {
+    return durRaw / divisions;
+  }
+  const restEl = firstChild(noteEl, 'rest');
+  if (restEl && restEl.getAttribute('measure') === 'yes') {
+    return fallbackMeasureQ;
+  }
+  const typeText = childText(noteEl, 'type').toLowerCase();
+  const baseQ = MUSICXML_TYPE_QUARTERS[typeText];
+  if (!baseQ) return 0;
+  const dotCount = directChildren(noteEl, 'dot').length;
+  const dotMult = dotCount === 1 ? 1.5 : dotCount === 2 ? 1.75 : dotCount >= 3 ? 1.875 : 1;
+  let tupletMult = 1;
+  const tmEl = firstChild(noteEl, 'time-modification');
+  if (tmEl) {
+    const actual = parseFloat(childText(tmEl, 'actual-notes'));
+    const normal = parseFloat(childText(tmEl, 'normal-notes'));
+    if (Number.isFinite(actual) && Number.isFinite(normal) && actual > 0 && normal > 0) {
+      tupletMult = normal / actual;
+    }
+  }
+  return baseQ * dotMult * tupletMult;
+}
+
+function expandMusicXmlMeasureOrderFromParts(
+  partEntries: Array<{ id: string; measures: Element[] }>
+): number[] {
+  const maxMeasures = partEntries.reduce((m, p) => Math.max(m, p.measures.length), 0);
+  if (maxMeasures === 0) return [];
+
+  const getBarlinesAt = (idx: number): Element[] => {
+    const out: Element[] = [];
+    for (const p of partEntries) {
+      const m = p.measures[idx];
+      if (!m) continue;
+      for (const bl of directChildren(m, 'barline')) out.push(bl);
+    }
+    return out;
+  };
+
   const indices: number[] = [];
   let repeatStartIdx = 0;
   let repeatCountForStart = 0;
   let i = 0;
-  const maxSteps = Math.max(measures.length * 3, 256);
+  const maxSteps = Math.max(maxMeasures * 3, 256);
   let steps = 0;
 
-  while (i < measures.length && steps < maxSteps) {
+  while (i < maxMeasures && steps < maxSteps) {
     steps++;
-    const m = measures[i];
-    const barlines = directChildren(m, 'barline');
+    const barlines = getBarlinesAt(i);
 
     let hasForwardRepeat = false;
     let hasBackwardRepeat = false;
@@ -503,8 +645,8 @@ function expandMusicXmlMeasureOrder(measures: Element[]): number[] {
     // Skip 1st ending on the 2nd pass
     if (isFirstEnding && repeatCountForStart > 0) {
       let skipIdx = i;
-      while (skipIdx < measures.length) {
-        const skipBars = directChildren(measures[skipIdx], 'barline');
+      while (skipIdx < maxMeasures) {
+        const skipBars = getBarlinesAt(skipIdx);
         const endsFirst = skipBars.some((bl) => {
           const end = firstChild(bl, 'ending');
           return end && (end.getAttribute('type') === 'stop' || end.getAttribute('type') === 'discontinue');
@@ -612,12 +754,141 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
     throw new Error(tl('MusicXML 中未找到任何声部数据', 'No parts found in MusicXML file'));
   }
 
+  // Pass 1: Linear pre-scan in score order to compute repeat-safe per-measure attributes
+  // (divisions, time signature, transpose, clefs) and canonical shared measure durations across all parts.
+  const maxMeasures = partEntries.reduce((m, p) => Math.max(m, p.measures.length), 0);
+  interface MeasureInitState {
+    divisions: number;
+    timeNum: number;
+    timeDen: number;
+    transpose: number;
+    clefs: Map<number, string>;
+  }
+  const partMeasureInit: MeasureInitState[][] = [];
+  const sharedTimeNum: number[] = new Array(maxMeasures).fill(4);
+  const sharedTimeDen: number[] = new Array(maxMeasures).fill(4);
+  const sharedTimeSet: boolean[] = new Array(maxMeasures).fill(false);
+  const sharedImplicit: boolean[] = new Array(maxMeasures).fill(false);
+  const maxMeasureContentQ: number[] = new Array(maxMeasures).fill(0);
+  let globalTimeSig: [number, number] = [4, 4];
+  let hasSetGlobalTimeSig = false;
+
+  for (let pIdx = 0; pIdx < partEntries.length; pIdx++) {
+    const entry = partEntries[pIdx];
+    let curDiv = 1;
+    let curTimeNum = 4;
+    let curTimeDen = 4;
+    let curTranspose = 0;
+    const curClefs = new Map<number, string>();
+    const states: MeasureInitState[] = [];
+
+    for (let mIdx = 0; mIdx < entry.measures.length; mIdx++) {
+      const mEl = entry.measures[mIdx];
+      if (mEl.getAttribute('implicit') === 'yes') {
+        sharedImplicit[mIdx] = true;
+      }
+
+      // Inherit shared time signature from Part 1 if this part omits <time>
+      if (pIdx > 0 && sharedTimeSet[mIdx]) {
+        curTimeNum = sharedTimeNum[mIdx];
+        curTimeDen = sharedTimeDen[mIdx];
+      }
+
+      states.push({
+        divisions: curDiv,
+        timeNum: curTimeNum,
+        timeDen: curTimeDen,
+        transpose: curTranspose,
+        clefs: new Map(curClefs),
+      });
+
+      let scanCursorQ = 0;
+      let scanMaxQ = 0;
+      const expectedMeasureQ = () => curTimeNum * (4 / curTimeDen);
+
+      for (const child of directChildren(mEl)) {
+        const tag = child.localName;
+        if (tag === 'attributes') {
+          const divVal = parseFloat(childText(child, 'divisions'));
+          if (Number.isFinite(divVal) && divVal > 0) curDiv = divVal;
+
+          const timeEl = firstChild(child, 'time');
+          if (timeEl) {
+            const beats = parseInt(childText(timeEl, 'beats'), 10);
+            const beatType = parseInt(childText(timeEl, 'beat-type'), 10);
+            if (beats > 0 && beatType > 0) {
+              curTimeNum = beats;
+              curTimeDen = beatType;
+              if (!hasSetGlobalTimeSig) {
+                globalTimeSig = [beats, beatType];
+                hasSetGlobalTimeSig = true;
+              }
+            }
+          }
+
+          const transposeEl = firstChild(child, 'transpose');
+          if (transposeEl) {
+            const chrom = parseInt(childText(transposeEl, 'chromatic'), 10) || 0;
+            const octChange = parseInt(childText(transposeEl, 'octave-change'), 10) || 0;
+            curTranspose = chrom + octChange * 12;
+          }
+
+          for (const clefEl of directChildren(child, 'clef')) {
+            const stNum = parseInt(clefEl.getAttribute('number') || '1', 10) || 1;
+            const sign = childText(clefEl, 'sign');
+            if (sign) curClefs.set(stNum, sign);
+          }
+        } else if (tag === 'backup') {
+          const dur = parseFloat(childText(child, 'duration')) || 0;
+          scanCursorQ = Math.max(0, scanCursorQ - dur / curDiv);
+        } else if (tag === 'forward') {
+          const dur = parseFloat(childText(child, 'duration')) || 0;
+          scanCursorQ += dur / curDiv;
+          if (scanCursorQ > scanMaxQ) scanMaxQ = scanCursorQ;
+        } else if (tag === 'note') {
+          const isGrace = Boolean(firstChild(child, 'grace'));
+          const isChord = Boolean(firstChild(child, 'chord'));
+          if (!isGrace && !isChord) {
+            const durQ = resolveMusicXmlNoteDurationQ(child, curDiv, expectedMeasureQ());
+            scanCursorQ += durQ;
+            if (scanCursorQ > scanMaxQ) scanMaxQ = scanCursorQ;
+          }
+        }
+      }
+
+      if (!sharedTimeSet[mIdx] || pIdx === 0) {
+        sharedTimeNum[mIdx] = curTimeNum;
+        sharedTimeDen[mIdx] = curTimeDen;
+        sharedTimeSet[mIdx] = true;
+      }
+      if (scanMaxQ > maxMeasureContentQ[mIdx]) {
+        maxMeasureContentQ[mIdx] = scanMaxQ;
+      }
+    }
+
+    partMeasureInit.push(states);
+  }
+
+  // Canonical shared measure durations (prevents sparse measures from collapsing and keeps all parts in lockstep)
+  const canonicalMeasureQ: number[] = new Array(maxMeasures).fill(4);
+  for (let mIdx = 0; mIdx < maxMeasures; mIdx++) {
+    const expectedQ = sharedTimeNum[mIdx] * (4 / sharedTimeDen[mIdx]);
+    const contentQ = maxMeasureContentQ[mIdx];
+    const isAnacrusisOrFinal =
+      sharedImplicit[mIdx] ||
+      ((mIdx === 0 || mIdx === maxMeasures - 1) && contentQ > 1e-3 && contentQ < expectedQ - 1e-3);
+    canonicalMeasureQ[mIdx] = isAnacrusisOrFinal
+      ? contentQ
+      : Math.max(expectedQ, contentQ);
+  }
+
+  // Unified score-level repeat expansion across all parts
+  const measureOrder = expandMusicXmlMeasureOrderFromParts(partEntries);
+
   const allNotes: ScoreRawNote[] = [];
   const allTempos: ScoreRawTempo[] = [];
   const allSustain: ScoreRawSustain[] = [];
   const trackMetaMap = new Map<number, ScoreTrackMeta>();
-  let globalTimeSig: [number, number] = [4, 4];
-  let hasSetGlobalTimeSig = false;
   let nextTrackId = 0;
 
   for (let pIdx = 0; pIdx < partEntries.length; pIdx++) {
@@ -632,8 +903,7 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
     // Detect if this part uses multiple staves (e.g. piano grand staff 1 & 2)
     const staffSet = new Set<number>();
     for (const mEl of entry.measures) {
-      const attr = firstChild(mEl, 'attributes');
-      if (attr) {
+      for (const attr of directChildren(mEl, 'attributes')) {
         const stCount = parseInt(childText(attr, 'staves'), 10);
         if (stCount >= 2) {
           for (let s = 1; s <= stCount; s++) staffSet.add(s);
@@ -661,7 +931,13 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
         : clefSign === 'G'
         ? 'right'
         : undefined;
-      const suffix = isMultiStaff ? (staffNum === 1 ? ' (RH)' : staffNum === 2 ? ' (LH)' : ` (Staff ${staffNum})`) : '';
+      const suffix = isMultiStaff
+        ? staffNum === 1
+          ? ' (RH)'
+          : staffNum === 2
+          ? ' (LH)'
+          : ` (Staff ${staffNum})`
+        : '';
       trackMetaMap.set(id, {
         track: id,
         name: `${pMeta.name}${suffix}`,
@@ -672,22 +948,26 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
       return id;
     };
 
-    const measureOrder = expandMusicXmlMeasureOrder(entry.measures);
-
-    let divisions = 1;
-    let timeNum = 4;
-    let timeDen = 4;
-    let transposeSemitones = 0;
     let currentVelocity = 0.74;
     let measureStartQ = 0;
-    const staffClefs = new Map<number, string>();
     const openTies = new Map<string, ScoreRawNote>();
 
     for (const mIdx of measureOrder) {
+      const measureLenQ = canonicalMeasureQ[mIdx] ?? 4;
       const mEl = entry.measures[mIdx];
-      let cursorDiv = 0;
-      let prevNoteStartDiv = 0;
-      let maxCursorDiv = 0;
+      if (!mEl) {
+        measureStartQ += measureLenQ;
+        continue;
+      }
+
+      // Restore repeat-safe linear state at the start of this measure
+      const init = partMeasureInit[pIdx]?.[mIdx];
+      let divisions = init?.divisions ?? 1;
+      let transposeSemitones = init?.transpose ?? 0;
+      const staffClefs = new Map<number, string>(init?.clefs ?? []);
+
+      let cursorQ = 0;
+      let prevNoteStartQ = 0;
 
       for (const child of directChildren(mEl)) {
         const tag = child.localName;
@@ -695,20 +975,6 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
         if (tag === 'attributes') {
           const divVal = parseFloat(childText(child, 'divisions'));
           if (Number.isFinite(divVal) && divVal > 0) divisions = divVal;
-
-          const timeEl = firstChild(child, 'time');
-          if (timeEl) {
-            const beats = parseInt(childText(timeEl, 'beats'), 10);
-            const beatType = parseInt(childText(timeEl, 'beat-type'), 10);
-            if (beats > 0 && beatType > 0) {
-              timeNum = beats;
-              timeDen = beatType;
-              if (!hasSetGlobalTimeSig) {
-                globalTimeSig = [beats, beatType];
-                hasSetGlobalTimeSig = true;
-              }
-            }
-          }
 
           const transposeEl = firstChild(child, 'transpose');
           if (transposeEl) {
@@ -724,42 +990,48 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
           }
         } else if (tag === 'sound') {
           const tempoAttr = parseFloat(child.getAttribute('tempo') || '');
-          if (Number.isFinite(tempoAttr) && tempoAttr > 10 && tempoAttr < 480) {
-            allTempos.push({ q: measureStartQ + cursorDiv / divisions, bpm: tempoAttr });
+          if (Number.isFinite(tempoAttr) && tempoAttr >= 10 && tempoAttr <= 600) {
+            allTempos.push({ q: measureStartQ + cursorQ, bpm: tempoAttr });
           }
           const dynAttr = parseFloat(child.getAttribute('dynamics') || '');
           if (Number.isFinite(dynAttr) && dynAttr > 0) {
             currentVelocity = Math.max(0.18, Math.min(1, (dynAttr / 100) * 0.72));
           }
         } else if (tag === 'direction') {
-          const soundEl = firstChild(child, 'sound');
-          if (soundEl) {
+          const offsetDiv = parseFloat(childText(child, 'offset')) || 0;
+          const dirQ = Math.max(0, measureStartQ + cursorQ + offsetDiv / divisions);
+
+          // Check ALL <sound> children inside <direction> (not just the first)
+          let directionHasExplicitTempo = false;
+          for (const soundEl of directChildren(child, 'sound')) {
             const tempoAttr = parseFloat(soundEl.getAttribute('tempo') || '');
-            if (Number.isFinite(tempoAttr) && tempoAttr > 10 && tempoAttr < 480) {
-              allTempos.push({ q: measureStartQ + cursorDiv / divisions, bpm: tempoAttr });
+            if (Number.isFinite(tempoAttr) && tempoAttr >= 10 && tempoAttr <= 600) {
+              allTempos.push({ q: dirQ, bpm: tempoAttr });
+              directionHasExplicitTempo = true;
             }
             const dynAttr = parseFloat(soundEl.getAttribute('dynamics') || '');
             if (Number.isFinite(dynAttr) && dynAttr > 0) {
               currentVelocity = Math.max(0.18, Math.min(1, (dynAttr / 100) * 0.72));
             }
           }
+
+          let wordsTempoCandidate: number | null = null;
           for (const dt of directChildren(child, 'direction-type')) {
             const metro = firstChild(dt, 'metronome');
-            if (metro && !soundEl?.getAttribute('tempo')) {
-              const perMin = parseFloat(childText(metro, 'per-minute'));
-              const beatUnit = childText(metro, 'beat-unit');
-              const hasDot = Boolean(firstChild(metro, 'beat-unit-dot'));
-              if (Number.isFinite(perMin) && perMin > 10) {
-                const unitMult =
-                  beatUnit === 'half'
-                    ? 2
-                    : beatUnit === 'eighth'
-                    ? 0.5
-                    : beatUnit === 'whole'
-                    ? 4
-                    : 1;
-                const bpm = perMin * unitMult * (hasDot ? 1.5 : 1);
-                allTempos.push({ q: measureStartQ + cursorDiv / divisions, bpm });
+            if (metro && !directionHasExplicitTempo) {
+              const bpm = parseMusicXmlMetronomeBpm(metro);
+              if (bpm && bpm >= 10 && bpm <= 600) {
+                allTempos.push({ q: dirQ, bpm });
+                directionHasExplicitTempo = true;
+              }
+            }
+            if (!directionHasExplicitTempo && wordsTempoCandidate === null) {
+              for (const wEl of directChildren(dt, 'words')) {
+                const candidate = parseMusicXmlTempoWords(wEl.textContent || '');
+                if (candidate && candidate >= 10 && candidate <= 600) {
+                  wordsTempoCandidate = candidate;
+                  break;
+                }
               }
             }
             const dynEl = firstChild(dt, 'dynamics');
@@ -769,36 +1041,38 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
             const pedalEl = firstChild(dt, 'pedal');
             if (pedalEl) {
               const pType = pedalEl.getAttribute('type') || '';
-              const qPos = measureStartQ + cursorDiv / divisions;
               if (pType === 'start') {
-                allSustain.push({ q: qPos, value: 1 });
+                allSustain.push({ q: dirQ, value: 1 });
               } else if (pType === 'stop') {
-                allSustain.push({ q: qPos, value: 0 });
+                allSustain.push({ q: dirQ, value: 0 });
               } else if (pType === 'change') {
-                allSustain.push({ q: Math.max(0, qPos - 0.02), value: 0 });
-                allSustain.push({ q: qPos, value: 1 });
+                allSustain.push({ q: Math.max(0, dirQ - 0.02), value: 0 });
+                allSustain.push({ q: dirQ, value: 1 });
               }
             }
           }
+
+          if (!directionHasExplicitTempo && wordsTempoCandidate !== null) {
+            allTempos.push({ q: dirQ, bpm: wordsTempoCandidate });
+          }
         } else if (tag === 'backup') {
           const dur = parseFloat(childText(child, 'duration')) || 0;
-          cursorDiv = Math.max(0, cursorDiv - dur);
+          cursorQ = Math.max(0, cursorQ - dur / divisions);
         } else if (tag === 'forward') {
           const dur = parseFloat(childText(child, 'duration')) || 0;
-          cursorDiv += dur;
-          if (cursorDiv > maxCursorDiv) maxCursorDiv = cursorDiv;
+          cursorQ += dur / divisions;
         } else if (tag === 'note') {
           const isGrace = Boolean(firstChild(child, 'grace'));
           const isChord = Boolean(firstChild(child, 'chord'));
           const isRest = Boolean(firstChild(child, 'rest'));
-          const durDiv = parseFloat(childText(child, 'duration')) || 0;
-          const durQ = isGrace ? 0.14 : durDiv / divisions;
+          const durQ = isGrace
+            ? 0.14
+            : resolveMusicXmlNoteDurationQ(child, divisions, measureLenQ);
 
-          const startDiv = isChord ? prevNoteStartDiv : cursorDiv;
+          const noteStartOffsetQ = isChord ? prevNoteStartQ : cursorQ;
           if (!isChord && !isGrace) {
-            prevNoteStartDiv = cursorDiv;
-            cursorDiv += durDiv;
-            if (cursorDiv > maxCursorDiv) maxCursorDiv = cursorDiv;
+            prevNoteStartQ = cursorQ;
+            cursorQ += durQ;
           }
 
           if (isRest) continue;
@@ -826,7 +1100,7 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
             hand = 'right';
           }
 
-          const startQ = measureStartQ + startDiv / divisions - (isGrace ? 0.14 : 0);
+          const startQ = measureStartQ + noteStartOffsetQ - (isGrace ? 0.14 : 0);
           const endQ = startQ + Math.max(0.05, durQ);
 
           // Check ties (<tie type="start|stop"/>)
@@ -872,9 +1146,7 @@ function parseMusicXmlText(xmlText: string, fallbackName: string): ParsedMidi {
         }
       }
 
-      const expectedMeasureQ = timeNum * (4 / timeDen);
-      const measuredQ = maxCursorDiv > 0 ? maxCursorDiv / divisions : expectedMeasureQ;
-      measureStartQ += measuredQ;
+      measureStartQ += measureLenQ;
     }
   }
 
@@ -1185,8 +1457,8 @@ function parseMuseScoreXmlText(xmlText: string, fallbackName: string): ParsedMid
         }
       });
 
-      const fallbackMeasureQ = explicitMeasureQ ?? timeNum * (4 / timeDen);
-      measureStartQ += maxVoiceQ > 0 ? maxVoiceQ : fallbackMeasureQ;
+      const expectedMeasureQ = explicitMeasureQ ?? timeNum * (4 / timeDen);
+      measureStartQ += explicitMeasureQ !== null ? explicitMeasureQ : Math.max(expectedMeasureQ, maxVoiceQ);
     }
   });
 
